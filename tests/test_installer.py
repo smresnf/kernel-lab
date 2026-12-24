@@ -1,0 +1,391 @@
+"""Exercise the standalone CLI with private fixtures, no cluster and no sudo."""
+
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from kernel_lab.config import Settings
+
+ROOT = Path(__file__).resolve().parents[1]
+ENDPOINT = "https://lab.example.test:6443"
+VERSION = "v1.35.12+k3s1"
+# An inert format fixture, not a cluster credential.
+INVITATION = "K10" + "b" * 64 + "::" + "x" * 6 + "." + "z" * 16
+
+
+def executable(path, body):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/bash\nset -eu\n" + body + "\n")
+    path.chmod(0o700)
+
+
+@pytest.fixture()
+def installer(tmp_path):
+    # Clients must be usable with this one file outside the checkout.
+    script = tmp_path / "install.sh"
+    shutil.copyfile(ROOT / "install.sh", script)
+    tools = tmp_path / "bin"
+    executable(
+        tools / "uname",
+        """case "$1" in
+        -s) echo Linux ;;
+        -m) echo x86_64 ;;
+        -r) echo "$KERNEL" ;;
+    esac""",
+    )
+    executable(
+        tools / "cat", 'if [[ "$1" == /proc/1/comm ]]; then echo "$INIT"; else exec /bin/cat "$@"; fi'
+    )
+    for tool in ("sudo", "systemctl", "curl", "python3"):
+        executable(tools / tool, 'touch "$HOME/unexpected"; exit 99')
+
+    def invoke(*args, kernel="6.8.0-ubuntu", init="systemd", ok=True):
+        env = dict(HOME=str(tmp_path), PATH=f"{tools}:/usr/bin:/bin", KERNEL=kernel, INIT=init)
+        result = subprocess.run(
+            ["/bin/bash", str(script), *args], env=env, cwd=tmp_path, capture_output=True, text=True
+        )
+        output = result.stdout + result.stderr
+        assert INVITATION not in output
+        assert WORKER_PRIVATE not in output
+        assert (result.returncode == 0) is ok, output
+        assert not (tmp_path / "unexpected").exists()
+        return output
+
+    return invoke
+
+
+def test_invite_and_standalone_client(tmp_path, installer):
+    cfg = tmp_path / ".config/kernel-lab/k3s"
+    cfg.parent.mkdir(parents=True)
+    cfg.touch()
+    executable(
+        tmp_path / ".local/share/kernel-lab/cluster-setup/bin/k3s",
+        f"""case "$1" in
+        kubectl) echo '{{"gitVersion":"{VERSION}"}}' ;;
+        token)
+            [[ "$2" == create && "$3" == --kubeconfig && "$4" == "$HOME/.config/kernel-lab/k3s" ]]
+            [[ "$5" == --ttl && "$6" == 1h ]]
+            echo '{INVITATION}' ;;
+        *) exit 2 ;;
+        esac""",
+    )
+    dest = tmp_path / "new node.join"
+    args = ("invite", "--url", ENDPOINT, "--out", dest)
+    installer(*args, "--check")
+    assert not dest.exists()
+    installer(*args)
+    assert dest.stat().st_mode & 0o777 == 0o600
+    assert dest.read_text().splitlines() == [VERSION, ENDPOINT, INVITATION]
+    installer(*args, ok=False)
+    plan = installer("client", "--join", dest, "--name", "lab-wsl", "--check", kernel="6.6-WSL2")
+    assert "WSL2/amd64" in plan
+    assert f"agent --server {ENDPOINT}" in plan
+    assert "--node-name lab-wsl" in plan and "kernel-lab.dev/worker=true" in plan
+    assert "--token-file " in plan and "kubeconfig" not in plan
+    assert not (tmp_path / ".local/share/kernel-lab/server").exists()
+    assert "server configuration exists" in installer("client", "--join", dest, ok=False)
+
+
+@pytest.mark.parametrize(
+    "url,token",
+    [
+        ("http://lab.example.test:6443", INVITATION),
+        ("https://bad:password@lab.example.test:6443", INVITATION),
+        ("https://127.0.0.1:6443", INVITATION),
+        (ENDPOINT, "K10" + "b" * 64 + "::server:do-not-use"),
+        (ENDPOINT, INVITATION + "\ntouch unexpected"),
+        (ENDPOINT, "$(touch unexpected)"),
+    ],
+)
+def test_invalid_join_never_executes_input(tmp_path, installer, url, token):
+    path = tmp_path / "untrusted"
+    path.write_text(f"{VERSION}\n{url}\n{token}\n")
+    path.chmod(0o600)
+    installer("client", "--join", path, ok=False)
+
+
+def test_platform_and_owner_guards(installer, tmp_path):
+    assert "Linux/amd64" in installer("client", "--check")
+    assert "WSL1" in installer("client", "--check", kernel="4.4-Microsoft", ok=False)
+    assert "PID 1" in installer(
+        "client", "--check", kernel="6.1-microsoft-standard-WSL2", init="init", ok=False
+    )
+    path = tmp_path / "open"
+    path.write_text(f"{VERSION}\n{ENDPOINT}\n{INVITATION}\n")
+    path.chmod(0o644)
+    assert "chmod 600" in installer("client", "--join", path, ok=False)
+    path.chmod(0o600)
+    installer("client", "--join", path, "--name", "--unsafe", ok=False)
+    installer("client", "--local", ok=False)
+    installer("server", "--local", "--existing", ok=False)
+
+
+@pytest.mark.parametrize("mode", ["local", "new", "existing"])
+def test_first_install_config(mode, tmp_path):
+    home = tmp_path / 'Operator "lab"'
+    config = home / ".config/kernel-lab/config.toml"
+    config.parent.mkdir(parents=True)
+    command = [sys.executable, ROOT / "deploy/init-server.py", mode]
+    env = dict(os.environ, HOME=str(home))
+    subprocess.run(command, env=env, check=True)
+    settings = Settings.load(config)
+    assert settings.projects["vector"].repo == home / ".local/share/kernel-lab/vector"
+    assert settings.projects["vector"].use_pool == (mode != "local")
+    if mode != "local":
+        assert settings.pool.key_file == config.parent / "pool.key"
+    else:
+        assert settings.pool is None
+    config.write_text("# user configuration\n")
+    assert subprocess.run(command, env=env, capture_output=True).returncode != 0
+    assert config.read_text() == "# user configuration\n"
+
+
+# WireGuard base64 fixtures are format-only. No WireGuard binary or privileges needed.
+WIRE_URL = "https://10.85.35.1:6443"
+SERVER_PUB = "s" * 42 + "A="
+WORKER_PUB = "w" * 42 + "A="
+WORKER_PRIVATE = "p" * 42 + "A="
+
+
+def wire_file(path, *, url=WIRE_URL, ip="10.85.35.2", pub=SERVER_PUB, key=WORKER_PRIVATE):
+    path.write_text(f"{VERSION}\n{url}\n{INVITATION}\n{ip}\n{pub}\n{key}\n")
+    path.chmod(0o600)
+    return path
+
+
+@pytest.mark.parametrize("kernel", ["6.8.0", "6.6-microsoft-standard-WSL2"])
+def test_wireguard_standalone_client(installer, tmp_path, kernel):
+    join = wire_file(tmp_path / "new.join")
+    output = installer(
+        "client", "--server", "lab.example.test", "--join", join, "--check", kernel=kernel
+    )
+    assert "agent --server " + WIRE_URL in output
+    assert "--flannel-iface klwg --node-ip 10.85.35.2 --bind-address 10.85.35.2" in output
+    assert "--node-name lab-worker-2" in output
+    assert not (tmp_path / ".config").exists()
+
+
+@pytest.mark.parametrize(
+    "domain",
+    [
+        "127.0.0.1",
+        "[2001:db8::1]",
+        "host",
+        "a..b",
+        ".a.b",
+        "bad-.b",
+        "host.test:51885",
+        "https://host.test",
+        "host.test\nPostUp = touch unexpected",
+        "$(touch unexpected).test",
+    ],
+)
+def test_wireguard_requires_dns_name(installer, tmp_path, domain):
+    join = wire_file(tmp_path / "bad.join")
+    installer("client", "--server", domain, "--join", join, "--check", ok=False)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"ip": "10.85.35.1"},
+        {"ip": "10.85.35.255"},
+        {"ip": "10.85.36.2"},
+        {"ip": "10.85.35.02"},
+        {"ip": "10.85.35.2/0"},
+        {"ip": "10.85.35.$(touch unexpected)"},
+        {"url": ENDPOINT},
+        {"key": "not-a-key"},
+        {"pub": "A" * 43 + "="},
+        {"key": WORKER_PRIVATE + "\nPostUp = touch unexpected"},
+    ],
+)
+def test_wireguard_rejects_untrusted_settings(installer, tmp_path, changes):
+    join = wire_file(tmp_path / "bad.join", **changes)
+    installer("client", "--server", "lab.example.test", "--join", join, "--check", ok=False)
+
+
+def test_wireguard_is_explicit_and_exclusive(installer, tmp_path):
+    join = wire_file(tmp_path / "test.join")
+    installer("client", "--join", join, "--check", ok=False)
+    client = ("client", "--join", join, "--server", "lab.example.test", "--check")
+    installer(*client, "--interface", "wg0", ok=False)
+    join.write_text(f"{VERSION}\n{ENDPOINT}\n{INVITATION}\n")
+    installer(*client, ok=False)
+    for flags in (("--existing",), ("--local",), ("--interface", "wg0")):
+        installer("server", "--wireguard", *flags, "--check", ok=False)
+    installer("invite", "--wireguard", "--url", ENDPOINT, "--out", tmp_path / "out", ok=False)
+
+
+@pytest.mark.parametrize("one_line", [True, False])
+def test_wireguard_issuer_preserves_live_peers(installer, tmp_path, one_line):
+    config = tmp_path / ".config/kernel-lab"
+    cluster = config / "cluster"
+    cluster.mkdir(parents=True)
+    (config / "k3s").touch()
+    (cluster / "compose.yaml").touch()
+    file = cluster / "klwg.conf"
+    old_peer = "b" * 42 + "A="
+    existing = f"[Interface]\nAddress = 10.85.35.1/24\nListenPort = 51885\n\n[Peer]\nPublicKey = {old_peer}\nAllowedIPs = 10.85.35.2/32\n"
+    file.write_text(existing)
+    executable(
+        tmp_path / ".local/share/kernel-lab/cluster-setup/bin/k3s",
+        f"""case "$*" in
+        *--raw=/version) echo '{{"gitVersion":"{VERSION}"}}' ;;
+        *"get node lab-server"*) echo 10.85.35.1 ;;
+        "token create"*) touch "$HOME/issued"; echo '{INVITATION}' ;;
+        *) exit 2 ;;
+        esac""",
+    )
+    executable(
+        tmp_path / "bin/docker",
+        f"""[[ "$1" = compose && "$4 $5 $6 $7" = "exec -T vpn wg" ]]
+        shift 7
+        case "$*" in
+            "show klwg listen-port") echo 51885 ;;
+            "show klwg public-key") echo '{SERVER_PUB}' ;;
+            "show klwg allowed-ips") printf '%s\\t%s\\n' '{old_peer}' '10.85.35.2/32' ;;
+            genkey) echo '{WORKER_PRIVATE}' ;;
+            pubkey) read -r key; [[ $key = '{WORKER_PRIVATE}' ]]; echo '{WORKER_PUB}' ;;
+            "set klwg peer {WORKER_PUB} allowed-ips 10.85.35.3/32")
+                if [[ -e $HOME/fail ]]; then exit 1; fi
+                touch "$HOME/registered" ;;
+            *) exit 2 ;;
+        esac""",
+    )
+    out = tmp_path / "new worker.join"
+    args = ("invite", "--wireguard", "--out", out)
+    if one_line:
+        args += ("--server", "lab.example.test", "--name", "lab-worker-30")
+    assert "10.85.35.3" in installer(*args, "--check")
+    assert not out.exists() and not (tmp_path / "issued").exists()
+    assert file.read_text() == existing
+    fail = tmp_path / "fail"
+    fail.touch()
+    installer(*args, ok=False)
+    assert not out.exists() and file.read_text() == existing
+    assert not list(tmp_path.glob(".kl-join.*"))
+    assert not list(cluster.glob("klwg.conf.*"))
+    fail.unlink()
+    installer(*args)
+    assert (tmp_path / "registered").exists()
+    assert (
+        file.read_text()
+        == existing + f"\n[Peer]\nPublicKey = {WORKER_PUB}\nAllowedIPs = 10.85.35.3/32\n"
+    )
+    assert out.stat().st_mode & 0o777 == file.stat().st_mode & 0o777 == 0o600
+    if one_line:
+        assert out.read_text().startswith("KL1-")
+        assert len(out.read_text().splitlines()) == 1
+        result = installer("client", "--join", out, "--check")
+        assert "--node-name lab-worker-30" in result and "10.85.35.3" in result
+    else:
+        assert out.read_text().splitlines() == [
+            VERSION,
+            WIRE_URL,
+            INVITATION,
+            "10.85.35.3",
+            SERVER_PUB,
+            WORKER_PRIVATE,
+        ]
+    installer("client", "--join", out, "--server", "lab.example.test", "--check")
+    installer(*args, ok=False)
+    # The fake live interface still reports only the old peer. Never reuse its next address.
+    result = installer("invite", "--wireguard", "--out", tmp_path / "second", ok=False)
+    assert "peers differ" in result
+
+
+def encoded_invitation(tmp_path, *fields):
+    import base64
+
+    text = wire_file(tmp_path / "plain.join").read_text() + "\n".join(fields) + "\n"
+    return "KL1-" + base64.b64encode(text.encode()).decode()
+
+
+def test_compact_key_roundtrip(installer, tmp_path):
+    path = tmp_path / "node.join"
+    key = encoded_invitation(tmp_path, "lab.example.test", "worker-22")
+    path.write_text(key + "\n")
+    path.chmod(0o600)
+    plan = installer("client", "--join", path, "--check")
+    assert key not in plan
+    assert "lab-worker-2" not in plan and "--node-name worker-22" in plan
+    installer("client", "--join", path, "--server", "other.test", "--check", ok=False)
+    installer("client", "--join", path, "--name", "other-name", "--check", ok=False)
+    installer("client", "--join", path, "--prepare", "--check", ok=False)
+    installer("client", "--prepare", "--check")
+    for bad in (
+        "KL1-???",
+        key + "\nextra",
+        encoded_invitation(tmp_path, "bad domain"),
+        encoded_invitation(tmp_path, "a.test", "--flag"),
+        encoded_invitation(tmp_path, "a.test", "ok", "unexpected"),
+    ):
+        path.write_text(bad)
+        installer("client", "--join", path, "--check", ok=False)
+
+
+def menu(tmp_path, *steps):
+    """Use a real controlling terminal while bash reads the program from a pipe."""
+    import pty
+    import select
+    import signal
+
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(tmp_path)
+        script = os.open(tmp_path / "install.sh", os.O_RDONLY)
+        os.dup2(script, 0)
+        os.execve(
+            "/bin/bash",
+            ["bash", "-s", "--", "menu", "--check"],
+            dict(HOME=str(tmp_path), PATH=f"{tmp_path}/bin:/usr/bin:/bin", KERNEL="6.8", INIT="systemd"),
+        )
+    output = b""
+    done = False
+    try:
+        for question, answer in steps:
+            while question.encode() not in output:
+                if not select.select([fd], [], [], 5)[0]:
+                    pytest.fail("No installer prompt")
+                output += os.read(fd, 4096)
+            os.write(fd, answer.encode() + b"\n")
+        while select.select([fd], [], [], 5)[0]:
+            try:
+                part = os.read(fd, 4096)
+            except OSError:
+                break
+            if not part:
+                break
+            output += part
+        else:
+            pytest.fail("Interactive installer did not finish")
+        _, status = os.waitpid(pid, 0)
+        done = True
+        assert os.waitstatus_to_exitcode(status) == 0, output.decode()
+        assert not (tmp_path / "unexpected").exists()
+        return output.decode()
+    finally:
+        if not done:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+        os.close(fd)
+
+
+def test_interactive_install_from_stdin(installer, tmp_path):
+    prompt = "选择安装角色"
+    key = encoded_invitation(tmp_path, "lab.example.test")
+    assert "Client only" in menu(tmp_path, (prompt, "2"), ("粘贴密钥", ""))
+    result = menu(tmp_path, (prompt, "client"), ("粘贴密钥", key))
+    assert key not in result and WORKER_PRIVATE not in result and INVITATION not in result
+    assert "--node-name lab-worker-2" in result
+    path = tmp_path / "kernel-lab.join"
+    path.write_text(key)
+    path.chmod(0o600)
+    assert "Invitation format OK" in menu(tmp_path, (prompt, "2"), ("这份密钥", "y"))
+    assert "Client only" in menu(tmp_path, (prompt, "2"), ("这份密钥", "n"), ("粘贴密钥", ""))
+    assert "server" in menu(tmp_path, (prompt, "0"))

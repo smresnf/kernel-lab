@@ -1,0 +1,68 @@
+# Only kubelet/containerd on this node connects to the read-only loopback registry.
+# Its storage uses the existing encrypted, read-only SMB share. The sandbox never
+# sees the registry credentials, directory or image of any other task.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kernel-lab-reader
+  namespace: opensandbox
+spec:
+  selector:
+    matchLabels: {app: kernel-lab-reader}
+  template:
+    metadata:
+      labels: {app: kernel-lab-reader}
+    spec:
+      automountServiceAccountToken: false
+      nodeSelector: {kernel-lab.dev/worker: "true"}
+      hostNetwork: true
+      containers:
+        - name: registry
+          image: localhost/kernel-lab-registry@sha256:5899cc96578f6bebce9d7cf8a910ced5f15b42ca5914544d2552ba8e89cfb92a
+          imagePullPolicy: Never
+          command: [registry, serve, /etc/reader/config.yaml]
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+            seccompProfile: {type: RuntimeDefault}
+          env:
+            - {name: OTEL_TRACES_EXPORTER, value: none}
+          resources:
+            requests: {cpu: 10m, memory: 24Mi}
+            limits: {cpu: "1", memory: 256Mi}
+          readinessProbe:
+            tcpSocket: {host: 127.0.0.1, port: 17951}
+            periodSeconds: 3
+          volumeMounts:
+            - {name: images, mountPath: /var/lib/registry, subPath: inputs/oci, readOnly: true}
+            - {name: auth, mountPath: /auth, readOnly: true}
+            - {name: config, mountPath: /etc/reader, readOnly: true}
+      volumes:
+        - name: images
+          persistentVolumeClaim: {claimName: kernel-lab-zm-ro, readOnly: true}
+        - name: auth
+          secret: {secretName: kernel-lab-reader}
+        - name: config
+          configMap: {name: kernel-lab-reader}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kernel-lab-reader
+  namespace: opensandbox
+data:
+  config.yaml: |
+    version: 0.1
+    log: {level: warn}
+    http: {addr: "127.0.0.1:17951"}
+    auth:
+      htpasswd: {realm: kernel-lab, path: /auth/htpasswd}
+    storage:
+      filesystem: {rootdirectory: /var/lib/registry}
+      maintenance:
+        readonly: {enabled: true}
+        uploadpurging: {enabled: false}

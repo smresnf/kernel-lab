@@ -1,0 +1,67 @@
+# Only nodes with the confirmed Ubuntu stacked-peer defect are opted in.
+# Load the backported runtime policy into the kernel once per node boot.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kernel-lab-apparmor
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels:
+      app: kernel-lab-apparmor
+  template:
+    metadata:
+      labels:
+        app: kernel-lab-apparmor
+    spec:
+      nodeSelector:
+        kernel-lab.dev/stacked-apparmor: containerd-2.2.10
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      automountServiceAccountToken: false
+      initContainers:
+        - name: load
+          image: localhost/kernel-lab-zm@sha256:fe1dcf8152b3f37f238d5a3666596dbe21d3492d90873bfdf7cf3ee5be54439a
+          imagePullPolicy: Never
+          # Use the node's own AppArmor parser, libraries and distribution includes.
+          command: [/usr/sbin/apparmor_parser, -Kr, -f, /apparmor, --kernel-features, /apparmor/features, /policy/cri-containerd.apparmor.d]
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL], add: [MAC_ADMIN]}
+            seccompProfile: {type: RuntimeDefault}
+            # Only the loader can write AppArmor policy. Workload profiles stay enforced.
+            appArmorProfile: {type: Unconfined}
+          volumeMounts:
+            - {name: parser, mountPath: /usr/sbin/apparmor_parser, readOnly: true}
+            - {name: libs, mountPath: /usr/lib/x86_64-linux-gnu, readOnly: true}
+            - {name: includes, mountPath: /etc/apparmor.d, readOnly: true}
+            - {name: settings, mountPath: /etc/apparmor, readOnly: true}
+            - {name: policy, mountPath: /policy, readOnly: true}
+            - {name: apparmor, mountPath: /apparmor}
+      containers:
+        - name: ready
+          image: docker.io/rancher/mirrored-pause:3.10.2
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65535
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+            seccompProfile: {type: RuntimeDefault}
+      volumes:
+        - name: parser
+          hostPath: {path: /usr/sbin/apparmor_parser, type: File}
+        - name: libs
+          hostPath: {path: /usr/lib/x86_64-linux-gnu, type: Directory}
+        - name: settings
+          hostPath: {path: /etc/apparmor, type: Directory}
+        - name: includes
+          hostPath: {path: /etc/apparmor.d, type: Directory}
+        - name: policy
+          configMap: {name: kernel-lab-apparmor}
+        - name: apparmor
+          hostPath: {path: /sys/kernel/security/apparmor, type: Directory}

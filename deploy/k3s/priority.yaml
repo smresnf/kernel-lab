@@ -1,0 +1,46 @@
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata:
+  name: kernel-lab-review
+value: 1000
+globalDefault: false
+preemptionPolicy: Never
+description: Prefer queued review Pods without evicting development sandboxes.
+---
+# Set the class on the template before the controller submits the Pod. Kubernetes
+# resolves the priority and preemption policy during normal Pod admission.
+apiVersion: admissionregistration.k8s.io/v1beta1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: kernel-lab-review
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: opensandbox
+    objectSelector:
+      matchLabels:
+        client: kernel-lab
+        role: review
+    resourceRules:
+      - operations: ["CREATE"]
+        apiGroups: ["sandbox.opensandbox.io"]
+        apiVersions: ["v1alpha1"]
+        resources: ["batchsandboxes"]
+  matchConditions:
+    - name: opensandbox-server
+      expression: "request.userInfo.username == 'system:serviceaccount:opensandbox-system:opensandbox-server'"
+  mutations:
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          [JSONPatch{op: "add", path: "/spec/template/spec/priorityClassName", value: "kernel-lab-review"}]
+---
+apiVersion: admissionregistration.k8s.io/v1beta1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: kernel-lab-review
+spec:
+  policyName: kernel-lab-review

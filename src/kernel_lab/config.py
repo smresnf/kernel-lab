@@ -1,0 +1,265 @@
+"""Local operator configuration. The HTTP API never accepts a filesystem path or a command."""
+
+import os
+import re
+import tomllib
+from pathlib import Path
+from typing import Annotated
+from uuid import UUID
+
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    TypeAdapter,
+    model_validator,
+)
+
+from .models import Choices, Effort
+
+# OpenSandbox can wait 600 s for scheduling. Leave time for endpoint publication.
+POD_START_SECONDS = 660
+
+Slug = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z][a-zA-Z0-9_-]{0,39}$")]
+Goal = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class Service(Strict):
+    domain: str = Field(pattern=r"^127\.0\.0\.1:[0-9]{1,5}$")
+    key_file: Path
+
+
+class PodCheck(Strict):
+    image: str
+    run_uid: int = Field(default=1000, ge=1)
+    baseline_library: str | None = None
+    cpu: int = Field(default=1, ge=1, le=64)
+    memory_mb: int = Field(default=1024, ge=256)
+    command: Goal
+    verifier: Path | None = None
+    test_timings: bool = False
+    parallel_review: bool = False
+    suites: dict[
+        Slug, Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16384)]
+    ] = {}
+    lane_suites: list[Slug] = []
+    seconds: int = Field(default=90, ge=1, le=1800)
+
+    @model_validator(mode="after")
+    def source_mode(self):
+        if self.verifier and not self.verifier.is_absolute():
+            raise ValueError("验收脚本需要绝对路径")
+        if self.baseline_library is not None:
+            path = Path(self.baseline_library)
+            if (
+                not path.parts
+                or path.is_absolute()
+                or ".." in path.parts
+                or str(path) != self.baseline_library
+            ):
+                raise ValueError("基线库必须是 /out 中的相对路径")
+        if not set(self.lane_suites) <= self.suites.keys():
+            raise ValueError("按任务选择反例的套件必须已配置")
+        return self
+
+
+class CacheRelease(Strict):
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    dependencies: str = Field(pattern=r"^[0-9a-f]{64}$")
+    resources: list[Slug]
+    claims: dict[
+        Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{0,252}$")],
+        Annotated[str, StringConstraints(pattern=r"^kl-cache-[0-9a-f]{32}$")],
+    ] = Field(min_length=1)
+
+
+class ImageRepository(Strict):
+    # Private, operator-controlled repositories. The two endpoints share storage.
+    publisher: str = Field(pattern=r"^127\.0\.0\.1:[0-9]{1,5}/[a-z0-9][a-z0-9/_-]*$")
+    reader: str = Field(pattern=r"^127\.0\.0\.1:[0-9]{1,5}/[a-z0-9][a-z0-9/_-]*$")
+    crane: Path
+    auth: Path
+
+
+class ImageCache(ImageRepository):
+    base: str = Field(pattern=r"^sha256:[a-f0-9]{64}$")
+    cache_sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+    git_cache: bool = False
+
+
+class PodInputs(Strict):
+    frozen_refs: list[Slug] = []
+    node_cache: Path | None = None
+    ccache_ref: str | None = Field(default=None, pattern=r"^refs/heads/[a-zA-Z0-9_./-]+$")
+    image_inputs: ImageCache | None = None
+    claim: str = Field(pattern=r"^[a-z0-9][a-z0-9.-]{0,62}$")
+    staging: Path
+    aliases: dict[Slug, str] = {}
+    image: str | None = None
+    probe: Goal | None = None
+    before_commit: Goal | None = None
+    hook_env: Goal | None = None
+    hooks: str | None = Field(default=None, pattern=r"^[.a-zA-Z0-9_-]+$")
+
+
+class Project(Strict):
+    name: str
+    repo: Path
+    brief: Goal
+    resources: dict[Slug, Path] = {}
+    checks: dict[str, Goal] = {}
+    use_pool: bool = False
+    pod_development: bool = False
+    inputs: PodInputs | None = None
+    pod_check: PodCheck | None = None
+
+    @model_validator(mode="after")
+    def validate_paths(self):
+        if self.pod_development and self.resources and not self.inputs:
+            raise ValueError("远程资料挂载需要配置只读 PVC")
+        if self.pod_check and not self.inputs:
+            raise ValueError("Pod 快照需要配置只读 PVC")
+        paths = [self.repo, *self.resources.values()]
+        if self.inputs:
+            if not self.pod_development or self.inputs.hooks in (".", "..", ".git"):
+                raise ValueError("无效的 Pod 或 Git hooks 配置")
+            paths.append(self.inputs.staging)
+            if self.inputs.frozen_refs and not (
+                self.inputs.image_inputs
+                and self.inputs.image_inputs.git_cache
+                and set(self.inputs.frozen_refs) <= self.resources.keys()
+            ):
+                raise ValueError("固定资料需要 Git 镜像缓存和已授权的文件")
+            if self.inputs.ccache_ref and not self.pod_check:
+                raise ValueError("编译缓存需要非特权 Pod 快照验收")
+            if channel := self.inputs.image_inputs:
+                if not self.inputs.node_cache or not self.pod_check:
+                    raise ValueError("镜像卷需要已发布的依赖和 Pod 快照")
+                paths.extend([channel.crane, channel.auth])
+            if self.inputs.node_cache:
+                paths.append(self.inputs.node_cache)
+                if not self.inputs.image:
+                    raise ValueError("节点缓存需要项目镜像")
+            for key, dest in self.inputs.aliases.items():
+                path = Path(dest)
+                if (
+                    key not in self.resources
+                    or path.as_posix() != dest
+                    or any(p in ("..", ".git") for p in path.parts)
+                    or not (dest.startswith("/usr/local/") or dest.startswith("/work/"))
+                ):
+                    raise ValueError("非法的只读挂载目标")
+        for path in paths:
+            if not path.is_absolute() or path.resolve() in [Path("/"), Path.home()]:
+                raise ValueError(f"需要单独授权的绝对路径 {path}")
+        return self
+
+
+class Pool(Service):
+    image: str
+    name: Slug | None = None
+    capacity: int = Field(default=2, ge=1, le=64)
+
+
+class Executor(Strict):
+    image: str = Field(min_length=1)
+    kubectl: Path
+    kubeconfig: Path
+    cpu: int | None = Field(default=None, ge=1, le=64)
+    memory_mb: int | None = Field(default=None, ge=256)
+    namespace: str = Field(default="opensandbox", pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+
+class Settings(Strict):
+    projects: dict[Slug, Project] = Field(min_length=1)
+    max_agents: int = Field(default=8, ge=1, le=64)
+    max_slots: int = Field(default=6, ge=1, le=64)
+    cpu: int = Field(default=2, ge=1, le=64)
+    memory_mb: int = Field(default=4096, ge=256)
+    max_command_seconds: int = Field(default=900, ge=5, le=3600)
+    model: str | None = None
+    role_models: Choices = {}
+    reasoning_effort: Effort | None = Field(default=None, exclude=True)
+    pool: Pool | None = None
+    executor: Executor | None = None
+
+    @property
+    def pod_cpu(self):
+        return (self.executor and self.executor.cpu) or self.cpu
+
+    @property
+    def pod_memory_mb(self):
+        return (self.executor and self.executor.memory_mb) or self.memory_mb
+
+    @model_validator(mode="after")
+    def check_pool(self):
+        if any(p.pod_development for p in self.projects.values()) and not (self.pool and self.executor):
+            raise ValueError("Pod 开发需要 OpenSandbox 和 executor 配置")
+        if any(p.use_pool for p in self.projects.values()) and not self.pool:
+            raise ValueError("项目启用了 OpenSandbox，但没有配置 pool")
+        return self
+
+    @classmethod
+    def load(cls, path: Path):
+        return cls.model_validate(tomllib.loads(path.read_text()))
+
+
+Minutes = Annotated[int, Field(ge=1)]
+
+
+class Launch(Strict):
+    request_id: UUID
+    project: Slug
+    revision: str = Field(default="HEAD", pattern=r"^(HEAD|[a-f0-9]{40,64})$")
+    goal: Goal
+    coordinated: bool = False
+    role_models: Choices | None = None
+    check_suite: Slug | None = Field(
+        default=None, validation_alias=AliasChoices("check_suite", "harbor_suite")
+    )
+    developers: int = Field(ge=1, le=64, default=2)
+    reviewers: int = Field(ge=0, le=64, default=1)
+    minutes: Minutes | None = None
+    slots: int = Field(ge=1, le=64, default=2)
+    per_agent: int = Field(ge=1, le=16, default=2)
+
+    @model_validator(mode="before")
+    @classmethod
+    def legacy_minutes(cls, data):
+        """Read old requests and records without modifying their stored parameters."""
+        if not isinstance(data, dict) or "review_minutes" not in data:
+            return data
+        params = data.copy()
+        minute = TypeAdapter(Minutes)
+        review = minute.validate_python(params.pop("review_minutes"))
+        if params.get("reviewers") not in (0, "0"):
+            dev = minute.validate_python(params["minutes"]) if "minutes" in params else 0
+            params["minutes"] = dev + review
+        return params
+
+    def validate_limits(self, settings: Settings):
+        if self.project not in settings.projects:
+            raise ValueError("没有配置该项目")
+        if self.coordinated and not self.reviewers:
+            raise ValueError("主 Agent 模式需要独立验收")
+        check = settings.projects[self.project].pod_check
+        if self.check_suite and (not check or self.check_suite not in check.suites):
+            raise ValueError("没有配置选定的 Pod 测试")
+        if max(self.developers, self.reviewers) > settings.max_agents:
+            raise ValueError("Agent 数超过服务上限")
+        if self.per_agent > self.slots or self.slots > settings.max_slots:
+            raise ValueError("单个 Agent 沙箱数 ≤ 本轮沙箱总数 ≤ 服务上限")
+
+
+def state_dir():
+    return Path(os.getenv("XDG_DATA_HOME", Path.home() / ".local/share")) / "kernel-lab"
+
+
+def valid_id(value: str):
+    return bool(re.fullmatch(r"[0-9a-f]{32}", value))

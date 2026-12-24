@@ -1,0 +1,13 @@
+[Unit]
+Description=Kernel Lab control plane
+
+[Service]
+WorkingDirectory=%h/projects/kernel-lab
+ExecStart=%h/projects/kernel-lab/.venv/bin/kernel-lab --port 7820
+Environment=PATH=%h/.local/bin:%h/.codex/packages/standalone/current/codex-path:/usr/local/bin:/usr/bin:/bin
+UMask=0077
+KillMode=mixed
+TimeoutStopSec=1d
+
+[Install]
+WantedBy=default.target

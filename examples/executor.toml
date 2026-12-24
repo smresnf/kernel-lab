@@ -1,0 +1,9 @@
+# Add this table to the operator config alongside [pool].
+# Under each project explicitly authorized for full source transfer, set pod_development = true.
+[executor]
+cpu = 4
+memory_mb = 6144
+image = "localhost/kernel-lab-executor:0.177.3"
+kubectl = "/home/USER/.local/share/kernel-lab/kubectl"
+kubeconfig = "/home/USER/.config/kernel-lab/kind"
+namespace = "opensandbox"

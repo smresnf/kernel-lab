@@ -1,0 +1,8 @@
+[Unit]
+Description=Local port to the OpenSandbox service
+
+[Service]
+ExecStart=%h/.local/share/kernel-lab/kubectl --kubeconfig=%h/.config/kernel-lab/kind port-forward --address=127.0.0.1 -n opensandbox-system service/opensandbox-server 17829:80
+Restart=on-failure
+RestartSec=8
+UMask=0077

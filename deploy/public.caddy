@@ -1,0 +1,29 @@
+{$KERNEL_LAB_PUBLIC_ORIGIN} {
+    header {
+        Strict-Transport-Security "max-age=15552000"
+        X-Content-Type-Options nosniff
+        Referrer-Policy same-origin
+        -Server
+    }
+    route {
+        request_header -X-Authentik-*
+        request_header -X-Forwarded-*
+        request_header -X-Kernel-Lab-Gateway
+        request_header -Authorization
+        request_header -Remote-User
+        reverse_proxy /outpost.goauthentik.io/* 127.0.0.1:19000 {
+            header_up X-Forwarded-Proto https
+        }
+        forward_auth 127.0.0.1:19000 {
+            uri /outpost.goauthentik.io/auth/caddy
+            copy_headers X-Authentik-Uid
+            header_up X-Forwarded-Proto https
+        }
+        @wrong_user not header X-Authentik-Uid {$KERNEL_LAB_AUTHENTIK_UID}
+        respond @wrong_user 403
+        reverse_proxy 127.0.0.1:7820 {
+            header_up -Cookie
+            header_up X-Kernel-Lab-Gateway {env.KERNEL_LAB_GATEWAY_KEY}
+        }
+    }
+}

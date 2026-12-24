@@ -1,0 +1,12 @@
+[projects.zm]
+name = "ZMProject"
+repo = "/home/USER/projects/ZMProject"
+brief = """唯一开发主体为 ZMProject。先阅读 AGENTS.md 和 /refs/guidelines，后者是原项目的 .codex/AGENTS.md。源码和改动在 /work。优先通过真实工业模型寻找并复现差异，主动留下小型 Catch2 回归测试。
+/refs/models 是真实模型集合，按需选取，避免全盘扫描。记录选用输入的相对路径、SHA-256、操作、单位、预处理与容差。严禁修改或提交私有模型、SDK 和参考实现。/refs/occt 为 OCCT 源码，/refs/occtSdk 为安装目录，/refs/parasolid 为本机 SDK。
+可比且有效求解的工业结果优先采信 Parasolid，用 OCCT 交叉核验，保留项目明确的兼容语义。区分原始输入与修复后输入，解释分歧。参考不可用或条件不可比时如实报告。源码只用本地沙箱；构建写到 /out。"""
+[projects.zm.resources]
+guidelines = "/home/USER/projects/ZMProject/.codex/AGENTS.md"
+occt = "/home/USER/projects/ZMProject/.codex/tool/OCCT-7.9.3"
+occtSdk = "/home/USER/.local/opt/sdf-occt-7.9.3"
+parasolid = "/home/USER/.local/opt/sdf-parasolid-v350-rv1000"
+models = "/srv/models"

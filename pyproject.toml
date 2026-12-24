@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kernel-lab"
+version = "0.1.0"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["fastapi>=0.126,<1","uvicorn>=0.35,<1","mcp>=1.25,<2","pydantic>=2.11,<3","httpx>=0.28,<1"]
+[project.optional-dependencies]
+pool = ["opensandbox==1.3.1"]
+dev = ["pytest>=8", "httpx2", "ruff", "build", "bcrypt>=4,<6"]
+
+[project.scripts]
+kernel-lab = "kernel_lab.web:main"
+
+[tool.setuptools.package-data]
+kernel_lab = ["static/*", "skills/*/SKILL.md"]
+
+[tool.ruff]
+line-length = 105
+
+[tool.ruff.lint]
+select = ["F", "E4", "E7", "E9", "I", "B", "ASYNC", "UP"]
+ignore = ["ASYNC230", "ASYNC240"]

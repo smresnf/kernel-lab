@@ -1,0 +1,62 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: kernel-lab-zm-ro
+spec:
+  storageClassName: ""
+  accessModes: [ReadOnlyMany]
+  capacity: {storage: 10Gi}
+  persistentVolumeReclaimPolicy: Retain
+  claimRef:
+    namespace: opensandbox
+    name: kernel-lab-zm-ro
+  mountOptions:
+    - ro
+    - vers=3.1.1
+    - seal
+    - uid=1000
+    - gid=1000
+    - posix
+    - file_mode=0444
+    - dir_mode=0555
+    - nodev
+    - nosuid
+    - cache=strict
+    # Revalidate POSIX permissions even after open. Cached DOS attributes change Git modes.
+    - actimeo=0
+    - nolease
+    - nosharesock
+  csi:
+    driver: smb.csi.k8s.io
+    volumeHandle: kernel-lab-zm-ro
+    readOnly: true
+    volumeAttributes:
+      source: "//10.85.35.1/zm"
+    nodeStageSecretRef:
+      name: kernel-lab-inputs
+      namespace: opensandbox
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kernel-lab-zm-ro
+  namespace: opensandbox
+spec:
+  storageClassName: ""
+  accessModes: [ReadOnlyMany]
+  volumeName: kernel-lab-zm-ro
+  resources:
+    requests: {storage: 10Gi}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kernel-lab-inputs
+  namespace: opensandbox
+spec:
+  podSelector:
+    matchExpressions:
+      - key: kernel-lab.dev/inputs
+        operator: In
+        values: [source, cache]
+  policyTypes: [Ingress, Egress]

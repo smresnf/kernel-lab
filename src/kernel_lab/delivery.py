@@ -1,0 +1,168 @@
+"""Project-local, verified Git tips. The upstream checkout is read-only."""
+
+import hashlib
+import json
+import tempfile
+from pathlib import Path
+
+from . import repo
+
+REF = "refs/heads/lab/delivery"
+
+
+def verified_patch(folder, base, sha):
+    work = folder / "work"
+    if repo.revision(work) != sha:
+        raise ValueError("历史提交与保存的工作区不一致")
+    repo.git(work, "merge-base", "--is-ancestor", base, sha)
+    patch = repo.git(work, "diff", "--binary", "--no-ext-diff", base, sha, binary=True)
+    if not patch or patch != (folder / "change.patch").read_bytes():
+        raise ValueError("历史补丁与提交不一致")
+    return patch
+
+
+class Delivery:
+    def __init__(self, root, key, project):
+        self.root = root
+        self.key = key
+        self.upstream = project.repo.resolve()
+        identity = hashlib.sha256(str(self.upstream).encode()).hexdigest()
+        self.path = root / ".deliveries" / key / (identity + ".git")
+
+    def head(self):
+        if not self.path.exists():
+            return None
+        return repo.git(self.path, "for-each-ref", "--format=%(objectname)", REF) or None
+
+    def restore(self, records):
+        """Bootstrap once from the newest completed, reviewed delivery for this repository."""
+        if self.head():
+            return
+        for record in sorted(records, key=lambda r: r.get("ended") or 0, reverse=True):
+            if (
+                record.get("spec", {}).get("project") != self.key
+                or record["state"] != "completed"
+                or not record.get("integration")
+                or record.get("replay")
+            ):
+                continue
+            config = self.root / record["id"] / "project.json"
+            if Path(json.loads(config.read_bytes())["repo"]).resolve() != self.upstream:
+                continue
+            sha = self.stage(record, record["integration"])
+            self.advance(sha, None)
+            return
+
+    def stage(self, record, task):
+        """Import the exact reviewed objects without publishing an unverified branch."""
+        candidate = next(a for a in record["agents"] if a["id"] == task)
+        check = next((a for a in reversed(record["agents"]) if a.get("candidate_of") == task), None)
+        sha = (candidate.get("candidate") or {}).get("sha")
+        base = record["base"]
+        if not (
+            record["spec"]["project"] == self.key
+            and record["spec"].get("coordinated")
+            and not record.get("replay")
+            and candidate["role"] == "integration"
+            and candidate["state"] == "completed"
+            and candidate.get("sources")
+            and sha
+            and check
+            and check["role"] == "review"
+            and check.get("integrated")
+            and check.get("base") == base
+            and check.get("sha") == sha
+            and check["state"] == "completed"
+            and check.get("verdict") == "pass"
+            and (
+                not record.get("settings", {}).get("parallel_review") or len(check.get("peers", [])) == 3
+            )
+            and all(p["state"] == "completed" and p["verdict"] == "pass" for p in check.get("peers", []))
+        ):
+            raise ValueError("交付版本与独立整体验收回执不一致")
+        folder = self.root / record["id"] / task
+        verified_patch(folder, base, sha)
+        self.path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not (self.path / "HEAD").exists():
+            fmt = repo.git(folder / "work", "rev-parse", "--show-object-format")
+            repo.git(self.path, "init", "--bare", "-q", "--template=", "--object-format=" + fmt)
+        # The first archived delivery can have a shallow root. Import the root once,
+        # then extend the existing graph with only the objects above the pinned base.
+        if not self.head():
+            repo.git(
+                self.path,
+                "fetch",
+                "-q",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--depth=1",
+                folder / "work",
+                base,
+            )
+        repo.git(self.path, "unpack-objects", "-q", data=repo.delta(folder / "work", base, sha))
+        repo.git(self.path, "merge-base", "--is-ancestor", base, sha)
+        return sha
+
+    def advance(self, sha, expected):
+        """Compare and swap, including simultaneous first deliveries."""
+        try:
+            repo.git(self.path, "update-ref", REF, sha, expected or "0" * len(sha))
+        except RuntimeError as exc:
+            raise ValueError("项目已有更新交付，本次未覆盖。请接续并在新基线上重新验收") from exc
+
+    def transplant(self, original, prior, sha, base, dest, protected=()):
+        """Three-way merge a saved delta onto this round's immutable delivery."""
+        head = repo.revision(base)
+        repo.git(self.path, "merge-base", "--is-ancestor", prior, head)
+        patch = verified_patch(original, prior, sha)
+        with tempfile.TemporaryDirectory(dir=dest) as tmp:
+            scratch = Path(tmp) / "merge"
+            repo.branch(original / "work", scratch)
+            repo.git(scratch, "fetch", "-q", "--depth=1", "--no-tags", base, head)
+            # Each sandbox has shallow history. Supply the exact, verified common base.
+            code, output = repo.git(
+                scratch,
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "-z",
+                "--merge-base=" + prior,
+                head,
+                sha,
+                merge_result=True,
+            )
+            tree, *paths = output.split("\0\0", 1)[0].strip("\0").split("\0")
+            diff = repo.git(scratch, "diff", "--binary", "--no-ext-diff", head, tree, binary=True)
+            if code:
+                if not paths:
+                    raise ValueError("历史修改与交付基线无法合并")
+                (dest / "previous-candidate.patch").write_bytes(patch)
+                if diff:
+                    (dest / "merge-preview.patch").write_bytes(diff)
+                return None, paths
+        candidate = repo.import_patch(
+            base, head, dest, diff, tree, f"Carry {sha} onto {head}", protected=protected
+        )
+        return candidate, []
+
+
+def apply_preview(work, folder):
+    preview = folder / "merge-preview.patch"
+    if preview.exists():
+        repo.git(work, "apply", "--binary", "--whitespace=nowarn", preview)
+
+
+def check_resolution(work, base):
+    # Let Git identify unremoved conflict markers, independent of whitespace conventions.
+    try:
+        repo.git(
+            work,
+            "-c",
+            "core.whitespace=-blank-at-eol,-blank-at-eof,-space-before-tab",
+            "diff",
+            "--check",
+            base,
+            "HEAD",
+        )
+    except RuntimeError as exc:
+        raise ValueError("合并冲突标记尚未清除，不能提交验收") from exc

@@ -1,0 +1,146 @@
+# 安装 Kernel Lab
+
+## 一条命令安装
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/smresnf/kernel-lab/main/install.sh | bash
+```
+
+同一个入口可以在每台机器上反复运行。选择 `1` 安装 server，已有 server 会直接进入签发步骤。输入客户端可达的域名，脚本将单行密钥保存到家目录的私有 `.join` 文件。选择 `2` 安装 client，按提示粘贴密钥或填写文件路径。若已放在 `~/kernel-lab.join`，确认使用即可。密钥输入不回显。留空只在 `~/.local/share/kernel-lab/client/` 安装经过校验的 K3s 程序和安装文件，不创建网卡或启动服务。重新运行即可加入。
+
+若要锁定版本或先审阅脚本，在空目录执行以下命令。
+
+```bash
+release=https://github.com/smresnf/kernel-lab/releases/download/v0.1.0
+curl -fsSLO "$release/install.sh"
+curl -fsSLO "$release/SHA256SUMS"
+sha256sum -c --ignore-missing SHA256SUMS && bash install.sh
+```
+
+独立脚本选择 server 时会下载并校验对应版本的源码包。解压源码包后也可在根目录直接运行。选择 client 不下载项目源码。
+
+### 非交互用法
+
+```bash
+# server 在本机生成一份独立的单行密钥
+bash install.sh invite --wireguard --server lab.example.com --out "$HOME/client.join"
+
+# client 仅安装，之后再用私下收到的文件加入
+bash install.sh client --prepare
+bash install.sh client --join "$HOME/kernel-lab.join" --check
+bash install.sh client --join "$HOME/kernel-lab.join"
+```
+
+### 从旧工作站迁移
+
+已安装新版时，重复使用同一份配置会保留原服务。若检测到由旧版工作站脚本安装的 client，先在 server 上排空旧节点，正常卸载共享卷，迁移或清理本机卷，撤销旧 WireGuard 对端并删除旧节点登记。为原地址重新签发邀请，可用 `--name` 保留节点名。请确认旧节点无法重新连接，且本地需要保存的内容已备份。安装器只在识别出旧版标记、确认同一私网地址、没有剩余本机卷或外部挂载、用户输入 `REINSTALL` 后才调用 K3s 原生卸载器。它会删除本机旧容器数据。其他来源的 K3s 不会被覆盖。
+
+对使用离线镜像的现有资源池，可把经过核对的 `*.tar.zst` 和匹配的 `SHA256SUMS` 放到 `~/.local/share/kernel-lab/client/images/`。首次加入前安装器会按清单校验，并交给 K3s 自带的镜像导入机制。只使用可信管理员提供的归档。
+
+## 先选机器
+
+指定一台 server，可以自动建立 WireGuard 私网，也可以沿用已有私网。它运行主程序、面板、OpenSandbox 和原生 K3s，也可以承接工作。每台 client 只运行 K3s agent 和集群分配的 Pod。客户端无需 Python、Docker、项目仓库或 Codex 登录文件。
+
+- 支持使用 systemd 的 Linux 与 WSL2。新资源池和现有项目镜像使用 x86-64。ARM64 可安装 K3s agent，但现有开发模板只会把任务分给 amd64 节点。
+- WSL2 需要在发行版内启动 systemd，检查 `ps -p 1 -o comm=` 的结果。若还没启用，按 [微软的 systemd 说明](https://learn.microsoft.com/windows/wsl/systemd) 设置。WSL 实例停机或宿主休眠时，节点也会离线。
+- server 需要普通用户的 systemd 会话、Python 3.12 以上版本、venv、Git、bubblewrap、g++ 和 curl。使用 apt 的系统会安装缺少的依赖。其他系统请先安装发行版对应的包。使用 LFS 的项目另需 Git LFS。server 和 client 都要能使用 Bash、curl、CA 证书、sha256sum 和管理员权限。
+- 节点名需唯一。按 [K3s 网络要求](https://docs.k3s.io/installation/requirements) 配置私网和防火墙。client 要能访问 server 的 TCP 6443，节点之间需要 UDP 8472 和 TCP 10250。只允许集群内部通信。脚本不改公网入站防火墙或反代。K3s 默认的 Pod 和 Service 网段分别是 `10.42.0.0/16` 和 `10.43.0.0/16`，不能与实际内网冲突。
+- 当前版本使用 K3s v1.35.12+k3s1、Helm v3.19.4 和 OpenSandbox 1.3.1。安装时下载这些固定版本并校验 SHA-256。还需能访问 Python 包源和容器镜像仓库。离线环境可以预置校验一致的下载缓存、Python wheel 和 [K3s 镜像包](https://docs.k3s.io/installation/airgap)。
+
+## 使用域名和密钥自动组网
+
+1. 给 server 准备一个能从 client 访问的域名，允许 UDP 51885 入站。对动态 IPv6，使用路由器或 DDNS 服务更新 AAAA 记录。推荐使用指向这台机器的独立域名，避免不可达的 A 记录和 HTTP 代理。client 必须有能到达该地址的网络，WSL2 也要在发行版内验证。脚本不需要域名服务商的账号。
+2. 预留 `klwg` 和 `10.85.35.0/24`。两端需要内核支持 WireGuard、VXLAN 和 systemd。在 apt 系统上安装器会补齐 wireguard-tools、iproute2、iptables。其他系统请预装，server 还需要 flock。只允许私网访问 K3s 端口，确保 server 防火墙允许 klwg 内部转发。不要将 UDP 8472 暴露到公网。
+3. 在新 server 上用日后登录 Codex 的普通用户安装。已有容器化 Kernel Lab 工作站可以直接签发，无需重装 server 或已有节点。
+
+```bash
+bash install.sh server --wireguard
+```
+
+每台 client 在 server 上单独签发。加 `--check` 只检查服务和可用地址。已有工作站需有原来的 `~/.config/kernel-lab/cluster/compose.yaml` 以及运行中的 vpn 服务。
+
+```bash
+bash install.sh invite --wireguard --out "$HOME/client.join"
+```
+
+签发使用 `wg genkey` 为该机器生成一对密钥。server 依次分配 `10.85.35.2` 到 `10.85.35.254`，把新公钥及唯一的 /32 写进 WireGuard 配置，用 `wg set` 在线添加，无需断开已有节点。密钥文件权限为 0600，内含该机器的私钥、server 公钥、私网信息和绑定集群 CA 的 [K3s 临时令牌](https://docs.k3s.io/cli/token)。server 的私钥和集群管理凭据留在 server。
+
+通过受信任的私有连接把 `install.sh` 和 `client.join` 放到 client 自己的家目录。WSL2 请使用 Linux 家目录。下方是旧格式邀请的用法，域名在客户端指定。使用包含域名的新密钥时省略 `--server`。
+
+```bash
+cd "$HOME"
+chmod 600 client.join
+bash install.sh client --server lab.example.com --join client.join
+```
+
+client 先用 `wg-quick` 建立隧道，握手成功后再连接 `https://10.85.35.1:6443`。节点名默认为 `lab-worker-<地址末段>`，可用 `--name` 覆盖。K3s 和 Flannel 使用 klwg，原来的上网默认路由不变。服务由 systemd 管理，重启时先启动隧道。中途网络断开时，恢复后可以用同一条命令重试。
+
+- **一小时内完成首次注册**。K3s 临时令牌到期后，已经加入的节点使用自己的证书。WireGuard 对端一直保留。每份文件只能交给一台可信机器，复制到另一台会争用同一地址。确认加入后删除两端的邀请文件。令牌过期不会自动释放地址，也不会撤销 WireGuard 权限。
+- 撤销权限时，对已加入节点先排空工作并移除 K3s 节点。在 server 上按地址核对 `sudo wg show klwg allowed-ips`，把相应的公钥保存到变量 `peer`，用 `sudo wg set klwg peer "$peer" remove` 移除该对端，同时从 `/etc/wireguard/klwg.conf` 删除相应的 `[Peer]` 段。容器化工作站在 vpn 服务内运行 wg，持久配置位于 `~/.config/kernel-lab/cluster/klwg.conf`。若邀请泄露，立即撤销对端并用 [K3s token delete](https://docs.k3s.io/cli/token) 删除尚未过期的入群令牌。不要粘贴令牌或私钥。
+- 使用动态 IPv6 时，配置始终保留域名。client 每 30 秒调用 [WireGuard 官方 DNS 脚本](https://git.zx2c4.com/wireguard-tools/tree/contrib/reresolve-dns/reresolve-dns.sh)，距上次握手超过 135 秒才重新解析。恢复时间也受 DNS 缓存、DDNS 更新和握手重试影响。使用系统随附的脚本，缺少时下载固定版本并校验 SHA-256。
+- 在 client 查看 `systemctl is-active wg-quick@klwg kernel-lab-wg-dns.timer k3s-agent`、`sudo wg show klwg endpoints` 及 `sudo wg show klwg latest-handshakes`。在 server 按下文检查节点状态。IPv6 改变后无需重装 K3s。
+
+## 沿用已有私网新建 server
+
+在源码包根目录，用日后登录 Codex 的普通用户执行。只有系统安装步骤调用 sudo。
+
+```bash
+bash install.sh server --check
+bash install.sh server
+```
+
+多网卡机器可在两条命令末尾加 `--interface klwg`，以这块已有网卡的首个 IPv4 地址作为节点地址并供 Flannel 使用。选择各机器可以互通的网卡。WSL2 使用 NAT 时通常需要另行准备私网。
+
+server 启用 `kernel-lab.service` 和本机的 OpenSandbox 隧道，并为当前账号开启 systemd linger，使退出 SSH 后服务继续运行。面板绑定 [127.0.0.1:7820](http://127.0.0.1:7820/)。开放 HTTPS 请按 [网关配置](../README.md#可选的-https-入口) 单独设置身份验证。
+
+首次生成独立的向量示例仓库。示例允许 Agent 向 OpenSandbox 提交单独的远程命令，使用 `docker.io/library/gcc:14-bookworm`，可按需改为已分发的工具镜像。完整的每会话独立 Pod 还需项目执行器镜像、授权的只读资料和项目配置，见 [Pod 配置](../README.md#独立的开发和验收-pod)。安装不会接入任意本地仓库、上传资料或启动模型任务。安装 Codex CLI 后在 server 上运行 `codex login status` 核对登录。
+
+## 已有私网签发邀请并加入
+
+在 server 上执行，使用节点可达的 K3s HTTPS 地址。面板地址和 server 本机的管理转发端口都不能用于入群。
+
+```bash
+bash install.sh invite --url https://10.85.35.1:6443 --out "$HOME/client.join"
+```
+
+新安装的 server 也保留了独立脚本 `~/.local/share/kernel-lab/server/install.sh`。输出文件权限为 0600，包含版本、地址和 [K3s 临时入群令牌](https://docs.k3s.io/cli/token)。令牌绑定集群 CA，一小时后过期，在有效期内可以重复使用。建议每台机器单独签发，私下传输，加入后删除两端的邀请文件。不要放入仓库或聊天记录。客户端的管理员可以控制其承载的工作负载，只给可信机器发邀请。
+
+把脚本和邀请文件放到 client 的家目录，在 client 上执行。
+
+```bash
+cd "$HOME"
+chmod 600 client.join
+bash install.sh client --join client.join --check
+bash install.sh client --join client.join --name worker-01
+```
+
+`--name` 可省略，默认使用本机名。client 有多张网卡时同样使用 `--interface`。仅需判断 Linux、WSL2 和 systemd 环境时，使用 `bash install.sh client --check`。检查不会连接集群，实际加入时由 K3s 验证令牌和集群身份。首次启动可能需要数分钟。排查可查看 `journalctl -u k3s-agent`，不要在聊天中粘贴凭据。
+
+## 核对与维护
+
+新 server 上运行以下命令，两端的节点都应显示 Ready。面板接口与 OpenSandbox 隧道均应返回成功。
+
+```bash
+systemctl --user status kernel-lab kernel-lab-tunnel
+export KUBECONFIG="$HOME/.config/kernel-lab/k3s"
+~/.local/share/kernel-lab/server/bin/kubectl get nodes -o wide
+curl -fsS http://127.0.0.1:7820/api/projects
+curl -fsS http://127.0.0.1:17829/health
+```
+
+换地址后，节点可能先恢复 `Ready`，稍后才能执行 Pod 命令。可以在 server 上检查 K3s 到该节点的连接。将示例节点名换成实际名称，预期返回 `ok`。若刚恢复时出现 502，稍后复查。若仍失败，在 client 查看 `journalctl -u k3s-agent` 和 `journalctl -u kernel-lab-wg-dns`。
+
+```bash
+~/.local/share/kernel-lab/server/bin/kubectl get --raw /api/v1/nodes/lab-worker-2/proxy/healthz
+```
+
+| 场景 | 操作 |
+| --- | --- |
+| 现有容器化 K3s 工作站 | 运行 `bash install.sh server --existing --check` 只读核对。需要新节点时直接使用 `invite`，不重装现有服务。 |
+| 已有 Kernel Lab 资源池的新面板主机 | 准备私有的 `~/.config/kernel-lab/k3s`、`pool.key` 和 kubectl，运行 `bash install.sh server --existing`。沿用部署好的 OpenSandbox 服务，不改集群。签发邀请还需要同版本 K3s CLI。 |
+| 仅运行本地示例 | `bash install.sh server --local` 不安装 K3s 或 OpenSandbox。 |
+| 暂不启动面板 | 给 server 加 `--no-start`。新建集群时 K3s 与集群组件仍会启动。只检查请用 `--check`。 |
+| 更新安装器管理的 server | 先排空实验，停止面板和隧道，再用原模式和网卡参数安装。保留配置、运行记录和项目。 |
+| 已有其他安装 | 发现未托管的服务、不同的集群或不同的安装参数时会停止。旧部署的维护方法见 [工作站说明](k3s/README.md)。 |
+
+应用配置保存在 `~/.config/kernel-lab/`，程序位于 `~/.local/share/kernel-lab/server/`，用户服务位于 `~/.config/systemd/user/`。K3s 使用系统服务及其原生数据目录。安装器不会自动清理已有数据。

@@ -1,0 +1,5 @@
+registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.17.0
+registry.k8s.io/sig-storage/csi-provisioner:v6.3.0
+registry.k8s.io/sig-storage/csi-resizer:v2.2.1
+registry.k8s.io/sig-storage/livenessprobe:v2.19.0
+registry.k8s.io/sig-storage/smbplugin:v1.20.4

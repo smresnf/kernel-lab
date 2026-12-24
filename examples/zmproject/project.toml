@@ -1,0 +1,198 @@
+[projects.zm]
+name = "ZMProject"
+pod_development = true
+repo = "/home/USER/projects/ZMProject"
+brief = """先读 /work/AGENTS.md 和 /refs/guidelines（本轮固定的 .codex/AGENTS.md），按需查 /refs/decisions、/refs/todo。委派时写清要修的行为和完成条件，勿重复项目规范。
+开发自测用 ctest --test-dir /out/build -R '<相关用例>' --no-tests=error --output-on-failure 或 Catch2 过滤器。检查实际运行的用例和退出码。
+只读资料在 /refs 下，models 为真实模型库，occt、occtSdk、parasolid 为参考内核。开发 Pod 用 source .codex/env/linux.sh 和 bash /refs/build <目标>，验收 Pod 用 source .codex/env/linux.sh，基线库在 /out/base，候选库在 /out/build/zmkernel，编译探针时选择对应头文件，通过 LD_LIBRARY_PATH 分别加载。"""
+[projects.zm.resources]
+guidelines = "/home/USER/projects/ZMProject/.codex/AGENTS.md"
+occt = "/home/USER/projects/ZMProject/.codex/tool/OCCT-7.9.3"
+occtSdk = "/home/USER/.local/opt/sdf-occt-7.9.3"
+parasolid = "/home/USER/.local/opt/sdf-parasolid-v350-rv1000"
+models = "/mnt/models"
+
+env = "/home/USER/projects/ZMProject/.codex/env"
+llvm = "/home/USER/projects/ZMProject/.codex/tool/llvm19"
+cuda = "/usr/local/cuda-12.8"
+todo = "/home/USER/projects/ZMProject/.codex/TODO.md"
+decisions = "/home/USER/projects/ZMProject/.codex/项目特性与决策.md"
+build = "/home/USER/.config/kernel-lab/zm-build.sh"
+cache = "/home/USER/.local/share/kernel-lab/compile-cache"
+
+[projects.zm.inputs]
+# K3s Git image cache only
+# frozen_refs = ["guidelines", "decisions", "todo", "build"]
+ccache_ref = "refs/heads/main"
+claim = "kernel-lab-zm-ro"
+staging = "/home/USER/.local/share/kernel-lab/inputs"
+image = "localhost/kernel-lab-zm:0.177.3-r2"
+hooks = ".githooks"
+hook_env = "source .codex/env/linux.sh"
+probe = '''
+set -e
+sha256sum /refs/occt/src/BRepCheck/BRepCheck_Analyzer.hxx /refs/occtSdk/include/opencascade/BRepCheck_Analyzer.hxx /refs/parasolid/parasolid/intel_linux/base/parasolid_kernel.h /refs/models/NIST/step/nist_ctc_01_asme1_ap242-e1.stp
+git submodule status --recursive | wc -l
+git lfs version
+source .codex/env/linux.sh
+clang-format --version
+'''
+before_commit = '''
+set -eo pipefail
+source .codex/env/linux.sh
+targets=()
+if [[ ${KL_INDEPENDENT_CHECK:-0} == 1 ]]; then
+  echo "Core tests run in the independent verification Pod."
+else
+  targets=(diagnostic_contract_tests diagnostic_detect_tests diagnostic_repair_tests vector_length_test)
+fi
+for name in tri_contact_degenerate_test tri_distance_witness_test; do
+  if test -f zmkernel/test/simple/$name.cpp; then targets+=("$name"); fi
+done
+if [[ ${#targets[@]} == 0 ]]; then exit 0; fi
+bash /refs/build "${targets[@]}" > /out/build-test.log 2>&1 || { tail -35 /out/build-test.log; exit 100; }
+tail -3 /out/build-test.log
+for exe in "${targets[@]}"; do
+  echo "Running $exe"
+  (cd /out/build/zmkernel/test/diagnostic && /out/build/bin/Release/"$exe") >"/out/$exe.log" 2>&1 || { tail -25 "/out/$exe.log"; exit 101; }
+  grep "All tests passed" "/out/$exe.log" || { tail -15 "/out/$exe.log"; exit 102; }
+done
+'''
+
+[projects.zm.inputs.aliases]
+env = "/work/.codex/env"
+decisions = "/work/.codex/项目特性与决策.md"
+todo = "/work/.codex/TODO.md"
+guidelines = "/work/.codex/AGENTS.md"
+llvm = "/work/.codex/tool/llvm19"
+occt = "/work/.codex/tool/OCCT-7.9.3"
+cuda = "/usr/local/cuda"
+
+[projects.zm.pod_check]
+test_timings = true
+parallel_review = true
+lane_suites = ["triangles"]
+baseline_library = "build/zmkernel/libzmkernel.so"
+cpu = 4
+memory_mb = 10240
+run_uid = 1000
+seconds = 1800
+image = "localhost/kernel-lab-zm:0.177.3-r2"
+verifier = "/home/USER/.config/kernel-lab/zm-verify.py"
+command = '''
+set -eo pipefail
+uname -n
+source .codex/env/linux.sh
+export CCACHE_STATSLOG=/out/ccache.stats
+python3 -I -u /tests/verify.py
+ccache --show-log-stats || echo "ccache statistics unavailable"
+unset CCACHE_STATSLOG
+'''
+
+[projects.zm.pod_check.suites]
+triangles = '''
+cat >/out/independent.cpp <<'CPP'
+#include <zmkernel/math/contact.h>
+#include <zmkernel/math/dist.h>
+#include <iostream>
+using namespace ZMK;
+int main(int argc,char** argv) {
+    if (argc!=2) return 90;
+    if (std::string(argv[1])=="d1") {
+        Vec3 a(2,-1,5),b(4,-1,5),c(7,-1,5),d(10,-1,5),e(3,-1,5);
+        bool separate=triContact(a,e,b,c,d,d);
+        bool same=triContact(a,a,a,a,a,a);
+        bool apart=triContact(a,a,a,c,c,c);
+        bool touch=triContact(a,b,b,c,b,c);
+        bool off=triContact(a,b,b,e+Vec3(0,1,0),c,d);
+        std::cout<<"collinearSeparated="<<separate<<" samePoint="<<same<<" apart="<<apart<<" touch="<<touch<<" off="<<off<<std::endl;
+        return (separate || !same || apart || !touch || off) ? 21 : 0;
+    }
+    if (std::string(argv[1])!="d2") return 91;
+    Vec3 a(-1,-1,3),b(9,-1,3),c(-1,9,3),d(1,1,3),e(2,1,3),f(1,2,3);
+    for (int i=0;i<2;i++) {
+        Vec3 p,q;
+        double v=i ? triDist(f,e,d,a,c,b,p,q) : triDist(a,b,c,d,e,f,p,q);
+        double gap=(p-q).length();
+        std::cout<<"contained distance="<<v<<" witnessGap="<<gap<<" P="<<p.x<<","<<p.y<<","<<p.z<<std::endl;
+        if (!(v==0 && gap<1e-10 && p.x>=1-1e-10 && p.y>=1-1e-10 && p.x+p.y<=3+1e-10 && std::abs(p.z-3)<1e-10)) return 22;
+    }
+}
+CPP
+g++ -std=c++20 -O2 -Izmkernel/include /out/independent.cpp -L/out/build/zmkernel -Wl,-rpath,/out/build/zmkernel -lzmkernel -o /out/independent || exit 104
+original=0
+/out/independent "$LAB_CANDIDATE" || original=$?
+echo "Initial check exit=$original"
+case "$LAB_CANDIDATE" in
+d1)
+cat >/out/probe.cpp <<'CPPSOURCE'
+#include <zmkernel/math/contact.h>
+#include <cstdio>
+using namespace ZMK;
+void test(const char* label,Vec3 a,Vec3 b,Vec3 c,Vec3 d,bool expect){
+ printf("%s expected=%d AB/CD=%d CD/AB=%d BA/CD=%d CD/BA=%d\n", label,expect,triContact(a,b,b,c,d,d),triContact(c,d,d,a,b,b),triContact(b,a,a,c,d,d),triContact(c,d,d,b,a,a));
+}
+int main(){
+ Vec3 o{},a{-.03,-.09,0},b{1,3,0};
+ printf("exact slope=%d residual=%a\n",3.L*a.x==a.y,(b-a).cross(o-a).z);
+ test("point",a,b,o,o,true);
+ test("overlap",a,b,o,-a,true);
+ test("endpoint",a,b,b,b+b,true);
+ test("points",o,o,b,b,false);
+ test("gap",a,o,b,b+b,false);
+ test("skew",{-1,-1,-1},{1,1,1},{-1,1,0},{1,-1,1},false);
+ test("cross",{-1,-1,-1},{1,1,1},{-1,1,-1},{1,-1,1},true);
+}
+CPPSOURCE
+echo '64a781df9609c8100f3c0146bf87e18ebaebf84f4376bddcd691d84985c87f0c  /out/probe.cpp' | sha256sum -c -
+g++ -std=c++20 -O3 -DNDEBUG -Izmkernel/include /out/probe.cpp -L/out/build/zmkernel -Wl,-rpath,/out/build/zmkernel -lzmkernel -o /out/probe
+/out/probe | tee /out/output
+python3 - <<'PY'
+lines=open('/out/output').read().splitlines()
+cases=[row for row in lines if row.startswith(("point ","overlap "))]
+assert len(cases)==2
+if any([int(x.split("=")[1]) for x in line.split()[2:]]!=[1,1,1,1] for line in cases): raise SystemExit(31)
+PY
+
+;;
+d2)
+cat >/out/probe.cpp <<'CPPSOURCE'
+#include <zmkernel/math/dist.h>
+#include <cstdio>
+#include <cmath>
+using namespace ZMK;
+void run(double a,double x,double y,double h,int slope){
+ Vec3 A{0,0,0},B{a,0,a*slope},C{0,a,a*slope};
+ Vec3 U{x,y,(x+y)*slope+h},V{x+0.25,y,(x+y+0.25)*slope+h},W{x,y+0.25,(x+y+0.25)*slope+h};
+ for(int i:{0,1}){
+ Vec3 p,q;
+ double d=i?triDist(U,V,W,A,B,C,q,p):triDist(A,B,C,U,V,W,p,q);
+ printf("rev=%d d2=%.17g outer=(%.17g %.17g %.17g) inner=(%.17g %.17g %.17g) gap=%.17g\n",i,d,p.x,p.y,p.z,q.x,q.y,q.z,std::hypot(p.x-q.x,p.y-q.y,p.z-q.z));
+ }
+}
+int main(){
+ run(1,.125,.125,0,0);
+ run(1,.125,.125,2,0);
+ run(1,.125,.125,0,1);
+ for(int k=13;k<=17;k++){
+ printf("k=%d\n",k);
+ run(1+0x1p-20,.25+std::ldexp(1.,-k),.25+std::ldexp(1.,-k),0,1);
+ }
+}
+CPPSOURCE
+echo 'd940e8bfa4f2c10d1cdac90aef2a9409424205b091bad7cf918bd0ed7c7e9c6f  /out/probe.cpp' | sha256sum -c -
+g++ -std=c++20 -O3 -DNDEBUG -Izmkernel/include /out/probe.cpp -L/out/build/zmkernel -Wl,-rpath,/out/build/zmkernel -lzmkernel -o /out/probe
+/out/probe | tee /out/output
+python3 - <<'PY'
+lines=open('/out/output').read().splitlines()
+i=lines.index("k=14")
+cases=lines[i+1:i+3]
+assert len(cases)==2
+if any("d2=0 " not in line or float(line.split("gap=")[1])>1e-10 for line in cases): raise SystemExit(32)
+PY
+
+;;
+*) exit 91 ;;
+esac
+exit "$original"
+'''

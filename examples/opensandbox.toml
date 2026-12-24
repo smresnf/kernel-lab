@@ -1,0 +1,6 @@
+
+[pool]
+domain = "127.0.0.1:17829"
+key_file = "/home/USER/.config/kernel-lab/pool.key"
+image = "localhost/kernel-lab-cxx:1"
+capacity = 16

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Kernel Lab · 研发实验台</title>
+    <link rel="icon" href="/static/mark.svg" />
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script defer src="/static/app.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <div class="logo"><img src="/static/mark.svg" alt="" />Kernel Lab</div>
+      <label class="project"
+        ><span data-icon="box"></span
+        ><select id="project" aria-label="选择项目"></select
+        ><span data-icon="down"></span
+      ></label>
+      <div class="spacer"></div>
+      <span class="online" id="status">连接中</span>
+      <button data-act="models" class="ghost" title="模型与推理强度" aria-label="模型与推理强度">
+        <span data-icon="cpu"></span><span class="hide">模型与推理</span>
+      </button>
+      <button data-act="config" class="ghost" title="项目资源">
+        <span data-icon="settings"></span><span class="hide">项目资源</span>
+      </button>
+      <button data-act="new" class="primary"><span data-icon="plus"></span>新实验</button>
+    </header>
+    <div class="layout">
+      <aside>
+        <div class="side-head">实验历史 <span id="count"></span></div>
+        <div class="filter">
+          <span data-icon="search"></span
+          ><input id="search" placeholder="搜索实验或提交" aria-label="搜索实验或提交" />
+        </div>
+        <nav id="history"></nav>
+        <div id="limits"></div>
+      </aside>
+      <main id="run"><div class="empty">正在读取本机实验…</div></main>
+    </div>
+    <dialog id="panel"></dialog>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

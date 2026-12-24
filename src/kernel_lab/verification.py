@@ -1,0 +1,397 @@
+"""Run trusted checks once and give independent reviewers the same frozen inputs."""
+
+import asyncio
+import hashlib
+import json
+import os
+import secrets
+import shlex
+import shutil
+import time
+import zipfile
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from dataclasses import replace
+from pathlib import Path
+from uuid import uuid4
+
+from . import ccache, feedback, pods, sandbox, timings
+from .oci import ImageInputs
+
+
+class EnvironmentStartError(RuntimeError):
+    """No controlled process ran. A baseline may retry allocation once."""
+
+
+def stage(projection, volumes, check, changes, patch, baseline, attachments):
+    root = projection.root / ("tests-" + uuid4().hex)
+    root.mkdir()
+    files = {"changes.json": json.dumps(changes or {}).encode(), "change.patch": patch}
+    if check.verifier:
+        files["verify.py"] = check.verifier.read_bytes()
+    if check.test_timings:
+        files["costs.json"] = json.dumps(timings.history(timings.scope(projection, check))).encode()
+    hashes = projection.pinned_paths()
+    for name, data in files.items():
+        (root / name).write_bytes(data)
+        (root / name).chmod(0o444)
+        hashes["/tests/" + name] = hashlib.sha256(data).hexdigest()
+    if attachments:
+        (root / "prior").mkdir()
+        # Preserve the verifier's read-only paths. Transfer the private copies
+        # in a single read, independent of the number of historical probes.
+        archive = root / "prior.zip"
+        with zipfile.ZipFile(archive, "x") as bundle:
+            for name, data in attachments.items():
+                if not name or Path(name).name != name or name in (".", "..") or "\0" in name:
+                    raise ValueError("非法的验收附件")
+                (root / "prior" / name).write_bytes(data)
+                hashes["/tests/prior/" + name] = hashlib.sha256(data).hexdigest()
+                bundle.writestr(name, data)
+        hashes["/tests/prior.zip"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if baseline:
+        (root / "base").mkdir()
+        src = projection.root / baseline["path"]
+        os.link(src, root / "base" / src.name)
+        hashes["/tests/base/" + src.name] = baseline["sha256"]
+    entries = [(f"inputs/{projection.root.name}/{root.name}", "/tests")]
+    if not projection.git_cache:
+        entries.append((f"inputs/{projection.root.name}/baseline", "/base"))
+    extra = [dict(v, name="review-" + v["name"]) for v in projection._volumes(entries)]
+    if isinstance(volumes, ImageInputs):
+        volumes = replace(volumes, shared=[*volumes.shared, *extra])
+    else:
+        volumes = [*volumes, *extra]
+    return root, volumes, hashes
+
+
+def exec_args(executor, pod, command):
+    # This is always the verified non-root sandbox container. No local shell.
+    return pods.kubectl(
+        executor, "exec", pod, "-c", "sandbox", "--", "bash", "-ec", "cd /work\n" + command
+    )
+
+
+async def execute(executor, pod, command, seconds=60, *, binary_limit=0):
+    proc = await asyncio.create_subprocess_exec(
+        *exec_args(executor, pod, command),
+        start_new_session=True,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]},
+    )
+    try:
+        async with asyncio.timeout(seconds):
+            if binary_limit:
+                data, error = await proc.communicate()
+                if proc.returncode or len(data) > binary_limit:
+                    raise RuntimeError(f"Pod 产物读取失败或超限 {error[-300:]!r}")
+                return data
+            out, error = await asyncio.gather(sandbox.capture(proc.stdout), sandbox.capture(proc.stderr))
+            code = await proc.wait()
+            if code and f"command terminated with exit code {code}" not in error:
+                raise RuntimeError(f"Pod 执行连接中断 {error[-400:]}")
+            return dict(exit=code, output=(out + error)[-sandbox.MAX_OUTPUT :], timeout=False)
+    finally:
+        await sandbox.terminate(proc)
+
+
+async def checked(executor, pod, command, *, seconds=60):
+    result = await execute(executor, pod, command, seconds)
+    if result["exit"]:
+        raise RuntimeError("验收 Pod 校验失败 " + result["output"][-500:])
+    return result["output"]
+
+
+async def read(executor, pod, path, limit):
+    file = shlex.quote(path)
+    return await execute(
+        executor,
+        pod,
+        f"test -f {file} && test ! -L {file} || exit 1\nhead -c {limit + 1} -- {file}",
+        120,
+        binary_limit=limit,
+    )
+
+
+async def archive_timings(box, executor, folder, destination, result):
+    # The Pod disappears on stack exit. Keep completed reports even on cancellation.
+    interrupted = "exit" not in result or result.get("timeout")
+    logs = " -o -name 'ctest-*.log'" if interrupted else ""
+    if interrupted:
+        result["timing_error"] = "受控测试中断，仅显示已写出的记录。日志计时不作为验收依据。"
+    try:
+        async with asyncio.timeout(4 if interrupted else 25):
+            manifest = await checked(
+                executor,
+                box.info["pod"],
+                rf"find /out -maxdepth 1 -type f -links 1 \( -name 'ctest-*.xml' -o -name 'catch-*.xml'{logs} \) "
+                f"-size -{timings.LIMIT + 1}c -exec sha256sum -- {{}} +",
+            )
+            await timings.collect(box.files, manifest, destination, folder, result)
+    except Exception as exc:
+        result["timing_error"] = (result.get("timing_error", "") + (str(exc) or type(exc).__name__))[
+            :300
+        ]
+    if "exit" not in result:
+        with suppress(OSError):
+            destination.mkdir(parents=True, exist_ok=True)
+            (destination / "partial.json").write_text(json.dumps(result, ensure_ascii=False))
+
+
+async def export_library(box, executor, path, target):
+    source = shlex.quote("/out/" + path)
+    digest = (
+        await checked(
+            executor,
+            box.info["pod"],
+            f"test -f {source} && test ! -L {source} || exit 1\nsha256sum < {source}",
+        )
+    ).split()[0]
+    limit = 160 * 1024**2
+    data = await box.files.read_bytes("/out/" + path, range_header=f"bytes=0-{limit}")
+    if not 0 < len(data) <= limit or hashlib.sha256(data).hexdigest() != digest:
+        raise RuntimeError("验收库传输校验失败")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    target.chmod(0o444)
+    return dict(sha256=digest, size=len(data))
+
+
+class ReviewTeam:
+    """A read-only snapshot for one submission. No agent runs in the builder."""
+
+    async def publish(self, settings, check, box, volumes, root, result):
+        self.settings, self.check, self.volumes = settings, check, volumes
+        info = result["executor"]
+        self.revision, self.baseline = info["revision"], info["baseline"]
+        self.hashes = info["input_sha256"].copy()
+        if path := check.baseline_library:
+            library = await export_library(box, settings.executor, path, root / "artifacts" / path)
+            result["artifact"] = dict(path=path, **library)
+            self.hashes["/tests/artifacts/" + path] = library["sha256"]
+        data = json.dumps(result, ensure_ascii=False).encode()
+        (root / "results.json").write_bytes(data)
+        (root / "results.json").chmod(0o444)
+        self.hashes["/tests/results.json"] = result["results_sha256"] = hashlib.sha256(data).hexdigest()
+
+    @asynccontextmanager
+    async def member(self, ttl, on_start):
+        async with pods.allocate(self.settings, ttl, self.volumes, role="review") as box:
+            info = box.info
+            info.update(created=round(time.time(), 3), revision=self.revision, baseline=self.baseline)
+            on_start(info)
+            await prepare_inputs(self.settings.executor, info, self.volumes, self.check, self.hashes)
+            yield info
+
+
+async def prepare_inputs(executor, info, volumes, check, hashes):
+    # The normal command check has a 60s deadline. This step also transfers
+    # binaries, so use the artifact-read deadline.
+    try:
+        await checked(executor, info["pod"], validate(info, volumes, check, hashes), seconds=120)
+    except TimeoutError as exc:
+        raise RuntimeError("验收 Pod 读取并校验只读输入超时") from exc
+    info.update(readonly=True, input_sha256=hashes, validated=round(time.time(), 3))
+
+
+def validate(info, volumes, check, hashes):
+    mounts = [*volumes.shared, *volumes.mounts] if isinstance(volumes, ImageInputs) else volumes
+    paths = [v["mountPath"] for v in mounts]
+    markers = {}
+    if isinstance(volumes, ImageInputs) and volumes.revision:
+        markers = {"/kl-revision": volumes.revision, "/kl-base": volumes.baseline}
+    # Keep hundreds of path/digest pairs out of kubectl's command line.
+    prior = {}
+    if "/tests/prior.zip" in hashes:
+        hashes = hashes.copy()
+        for path in list(hashes):
+            if path.startswith("/tests/prior/"):
+                prior[Path(path).name] = hashes.pop(path)
+    expected = hashlib.sha256(json.dumps(prior, sort_keys=True).encode()).hexdigest()
+    return f"""python3 -I - <<'PY'
+import hashlib, io, json, os, shutil, socket, sys, zipfile
+from pathlib import Path
+if socket.gethostname() != {info["pod"]!r} or os.getuid() != {check.run_uid}:
+    sys.exit('Unexpected Pod or user')
+for path in ('/var/run/secrets/kubernetes.io/serviceaccount/token', str(Path.home()/'.codex/auth.json')):
+    if os.path.lexists(path):
+        sys.exit('Unexpected credentials')
+for path in {paths!r}:
+    if not os.statvfs(path).f_flag & os.ST_RDONLY:
+        sys.exit('Writable input ' + path)
+for path, sha in {markers!r}.items():
+    if Path(path).read_text().strip() != sha:
+        sys.exit('Revision mismatch')
+actual = {{}}
+for path, digest in {hashes!r}.items():
+    source = Path(path)
+    # Read each shared file once. Hash the private bytes the agent will use.
+    for prefix, output in (('/tests/base', '/out/base'), ('/tests/artifacts', '/out'), ('/tests/prior', '/out')):
+        if source.is_relative_to(prefix):
+            target = Path(output) / source.relative_to(prefix)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+            source = target
+            break
+    data = source.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        sys.exit('Input mismatch ' + path)
+    if path == '/tests/prior.zip':
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            for name in archive.namelist():
+                if not name or Path(name).name != name or name in ('.', '..') or name in actual:
+                    sys.exit('Invalid attachment name')
+                target = Path('/out') / name
+                target.write_bytes(archive.read(name))
+                actual[name] = hashlib.sha256(target.read_bytes()).hexdigest()
+    del data
+if hashlib.sha256(json.dumps(actual, sort_keys=True).encode()).hexdigest() != {expected!r}:
+    sys.exit('Attachment mismatch')
+PY
+test -w /out
+"""
+
+
+async def run(
+    settings,
+    check,
+    projection,
+    volumes,
+    candidate="base",
+    *,
+    live=None,
+    ttl=None,
+    changes=None,
+    patch=b"",
+    baseline=None,
+    attachments=None,
+    cache_dir=None,
+    report_dir=None,
+    on_start=None,
+    revision=None,
+    team=None,
+    integrated=False,
+):
+    """A team retains the staged inputs only. A solo reviewer keeps the checked Pod."""
+    if team is not None and live is None:
+        raise ValueError("并行验收需要保留只读输入")
+    settings = settings.model_copy(deep=True)
+    executor = settings.executor
+    executor.image, executor.cpu, executor.memory_mb = check.image, check.cpu, check.memory_mb
+    async with AsyncExitStack() as stack:
+        root, volumes, hashes = stage(projection, volumes, check, changes, patch, baseline, attachments)
+        owner = live if team is not None else stack
+        owner.callback(shutil.rmtree, root, ignore_errors=True)
+        revision = revision or projection.revisions["baseline"]
+        if getattr(volumes, "revision", "") and volumes.revision != revision:
+            raise RuntimeError("验收源码版本不符")
+        try:
+            box = await stack.enter_async_context(pods.allocate(settings, ttl, volumes, role="review"))
+            info = box.info
+            pod = info["pod"]
+            info.update(created=round(time.time(), 3), revision=revision)
+            if on_start:
+                on_start(info)
+            await prepare_inputs(executor, info, volumes, check, hashes)
+            info.update(baseline=projection.revisions["baseline"])
+        except Exception as exc:
+            raise EnvironmentStartError(str(exc)) from exc
+        info["test_started"] = round(time.time(), 3)
+        scope = "full" if integrated or revision == projection.revisions["baseline"] else "targeted"
+        cmd = f"export WORK_OUTPUT=/out LAB_CANDIDATE={shlex.quote(candidate)} KL_TEST_SCOPE={scope}\nset -o pipefail\n{check.command}\n"
+        result = {}
+        try:
+            result = await execute(executor, pod, cmd, check.seconds)
+        except TimeoutError:
+            result = dict(exit=124, timeout=True, output=f"受控测试超过 {check.seconds} 秒")
+        finally:
+            info["test_ended"] = round(time.time(), 3)
+            if check.test_timings and report_dir:
+                await archive_timings(
+                    box,
+                    executor,
+                    timings.scope(projection, check) if scope == "full" else None,
+                    report_dir,
+                    result,
+                )
+        result["executor"] = info
+        result["scope"] = scope
+        if (
+            result["exit"] == 0
+            and revision == projection.revisions["baseline"]
+            and live is None
+            and check.baseline_library
+        ):
+            path = check.baseline_library
+            target = projection.root / ("lib-" + uuid4().hex) / Path(path).name
+            result["library"] = dict(
+                path=str(target.relative_to(projection.root)),
+                **await export_library(box, executor, path, target),
+            )
+        if (
+            result["exit"] == 0
+            and revision == projection.revisions["baseline"]
+            and live is None
+            and cache_dir
+        ):
+            try:
+                command = (
+                    "set -o pipefail\npython3 -I -c "
+                    + shlex.quote(ccache.EXPORT)
+                    + f" | head -c {ccache.MAX_ARCHIVE + 1}"
+                )
+                payload = await execute(executor, pod, command, 120, binary_limit=ccache.MAX_ARCHIVE)
+                result["ccache_entries"] = await asyncio.to_thread(ccache.publish, cache_dir, payload)
+            except Exception as exc:
+                result["ccache_error"] = str(exc)[:300]
+        if live is not None and result["exit"] == 0:
+            if team is not None:
+                await team.publish(settings, check, box, volumes, root, result)
+            else:
+                await live.enter_async_context(stack.pop_all())
+        return result
+
+
+@asynccontextmanager
+async def reviewer(executor, pod):
+    token = secrets.token_hex(32)
+    process = await asyncio.create_subprocess_exec(
+        *exec_args(executor, pod, pods.executor_command(token)),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+        start_new_session=True,
+        env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]},
+    )
+    try:
+        await checked(executor, pod, pods.WAIT_EXECUTOR)
+        async with pods.tunnel(executor, pod) as (url, forward):
+            yield url, forward, token
+    finally:
+        await sandbox.terminate(process)
+
+
+async def collect(executor, pod, output):
+    """Only return small text counterexamples, never build trees or binaries."""
+    names = await checked(
+        executor,
+        pod,
+        f"find /out -maxdepth 1 -type f -links 1 -size -{feedback.PROBE_BYTES + 1}c -printf '%f\\n'",
+    )
+    remaining = feedback.PROBE_BYTES
+    count = 0
+    for name in sorted(names.splitlines(), key=feedback.probe_order):
+        if not feedback.PROBE.fullmatch(name):
+            continue
+        data = await read(executor, pod, "/out/" + name, feedback.PROBE_BYTES)
+        if not data or b"\0" in data or len(data) > remaining:
+            continue
+        try:
+            data.decode()
+        except UnicodeDecodeError:
+            continue
+        output.mkdir(exist_ok=True)
+        (output / name).write_bytes(data)
+        remaining -= len(data)
+        count += 1
+        if count == feedback.MAX_PROBES or not remaining:
+            break

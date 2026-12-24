@@ -1,0 +1,291 @@
+"""Loopback service with an optional authenticated HTTPS gateway."""
+
+import argparse
+import fcntl
+import hmac
+import json
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import UUID
+
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import Field
+
+from . import context, models, repo
+from .config import Goal, Launch, Minutes, Settings, Strict, state_dir, valid_id
+from .runtime import Lab, summary
+
+STATIC = Path(__file__).parent / "static"
+
+
+class Continuation(Strict):
+    request_id: UUID
+    minutes: Minutes | None = None
+    role_models: models.Choices | None = None
+    goal: Goal | None = None
+
+
+class Replay(Strict):
+    request_id: UUID
+    role_models: models.Choices | None = None
+    agent: str = Field(pattern=r"^(delivery|d[1-9][0-9]*(v[1-9][0-9]*)?)$")
+    minutes: Minutes | None = None
+
+
+def create_app(settings, root, **options):
+    @asynccontextmanager
+    async def lifespan(app):
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with (root / ".lock").open("a") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            app.state.lab = Lab(settings, root, **options)
+            try:
+                yield
+            finally:
+                await app.state.lab.close()
+
+    app = FastAPI(lifespan=lifespan, openapi_url=None)
+
+    public = os.environ.get("KERNEL_LAB_PUBLIC_ORIGIN", "")
+    operator = os.environ.get("KERNEL_LAB_AUTHENTIK_UID", "")
+    gateway = os.environ.get("KERNEL_LAB_GATEWAY_KEY", "")
+    if public:
+        parsed = urlsplit(public)
+        if (
+            not parsed.hostname
+            or parsed.username is not None
+            or public != f"https://{parsed.netloc}"
+            or not operator
+            or len(gateway) < 32
+        ):
+            raise ValueError("公网入口需要完整的 HTTPS 来源、authentik 用户 UID 与网关密钥")
+
+    def allowed(request: Request):
+        headers = request.headers
+        host = headers.get("host", "")
+        site = headers.get("sec-fetch-site", "none")
+        if len(headers.getlist("host")) != 1:
+            return False
+        if public and "https://" + host == public:
+            if not hmac.compare_digest(
+                headers.get("x-kernel-lab-gateway", "").encode(), gateway.encode()
+            ) or headers.getlist("x-authentik-uid") != [operator]:
+                return False
+            expected = public
+            if request.method != "GET" and headers.getlist("origin") != [public]:
+                return False
+        elif (
+            request.url.hostname in ("127.0.0.1", "localhost") and "x-kernel-lab-gateway" not in headers
+        ):
+            expected = "http://" + host
+        else:
+            return False
+        if "origin" in headers and headers.getlist("origin") != [expected]:
+            return False
+        if site not in ("same-origin", "none"):
+            # The login redirect is a top-level navigation from the authentik portal.
+            return (
+                request.method == "GET"
+                and request.url.path == "/"
+                and headers.get("sec-fetch-mode") == "navigate"
+            )
+        return request.method == "GET" or headers.get("x-kernel-lab") == "1"
+
+    @app.middleware("http")
+    async def protect(request: Request, call_next):
+        if not allowed(request):
+            return JSONResponse({"detail": "访问身份或请求来源无效"}, status_code=403)
+        response = await call_next(request)
+        response.headers.update(
+            {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'self'",
+            }
+        )
+        return response
+
+    @app.exception_handler(ValueError)
+    @app.exception_handler(RuntimeError)
+    async def invalid(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=400)
+
+    def find(run):
+        if not valid_id(run) or run not in app.state.lab.records:
+            raise HTTPException(404, "找不到本轮实验")
+        return app.state.lab.records[run]
+
+    def find_agent(run, agent):
+        item = next((r for r in find(run)["agents"] if r["id"] == agent), None)
+        if not item:
+            raise HTTPException(404, "找不到会话")
+        return item
+
+    @app.get("/api/projects")
+    def projects():
+        items = []
+        for key, p in settings.projects.items():
+            try:
+                rev = repo.revision(p.repo)
+                error = None
+            except (ValueError, RuntimeError) as exc:
+                rev = None
+                error = str(exc)
+            items.append(
+                {
+                    "id": key,
+                    "role_models": app.state.lab.role_models(key),
+                    "name": p.name,
+                    "revision": rev,
+                    "delivery": app.state.lab.deliveries[key].head(),
+                    "repo": str(p.repo),
+                    "brief": p.brief,
+                    "check_suites": list(p.pod_check.suites) if p.pod_check else [],
+                    "parallel_review": bool(p.pod_check and p.pod_check.parallel_review),
+                    "check_resources": (
+                        dict(cpu=p.pod_check.cpu, memory=p.pod_check.memory_mb) if p.pod_check else None
+                    ),
+                    "checks": list(p.checks) + (["Pod · 受控测试"] if p.pod_check else []),
+                    "error": error,
+                    "resources": {
+                        alias: {"path": str(path), "exists": path.exists()}
+                        for alias, path in p.resources.items()
+                    },
+                    "pod_development": p.pod_development,
+                    "pool": (settings.pool.name or "按需创建") if p.use_pool else None,
+                }
+            )
+        return dict(
+            projects=items,
+            max_agents=settings.max_agents,
+            max_slots=settings.max_slots,
+            pool_slots=settings.pool.capacity if settings.pool else 0,
+            pod_cpu=settings.pod_cpu,
+            pod_memory=settings.pod_memory_mb,
+            cpu=settings.cpu,
+            memory=settings.memory_mb,
+            model=settings.model or models.DEFAULT_MODEL,
+            models=models.catalog(),
+            efforts=models.EFFORTS,
+            defaults=models.defaults(settings),
+        )
+
+    @app.post("/api/projects/{project}/role-models")
+    async def role_models(project: str, values: models.Choices):
+        return app.state.lab.set_role_models(project, values)
+
+    @app.get("/api/runs")
+    async def runs():
+        return [
+            summary(item)
+            for item in sorted(app.state.lab.records.values(), key=lambda x: x["created"], reverse=True)
+        ]
+
+    @app.post("/api/runs")
+    async def start(spec: Launch):
+        return app.state.lab.start(spec)
+
+    @app.get("/api/runs/{run}")
+    async def detail(run: str):
+        record = find(run)
+        lab = app.state.lab
+        detail = record | {"can_continue": lab.continuation_error(record) is None}
+        if job := lab.active.get(run):
+            detail["remaining_seconds"] = job.remaining_seconds
+        return detail
+
+    @app.post("/api/runs/{run}/drain")
+    async def drain(run: str):
+        data = find(run)
+        app.state.lab.drain(run)
+        return data
+
+    @app.post("/api/runs/{run}/continue")
+    async def continue_rejected(run: str, payload: Continuation):
+        find(run)
+        return app.state.lab.continue_rejected(
+            run, payload.request_id, payload.goal, payload.role_models, minutes=payload.minutes
+        )
+
+    @app.post("/api/runs/{run}/review")
+    async def review(run: str, payload: Replay):
+        data = find(run)
+        spec = Launch(
+            **(
+                Launch.legacy_minutes(data["spec"])
+                | dict(
+                    request_id=payload.request_id,
+                    minutes=payload.minutes,
+                    role_models=payload.role_models,
+                    reviewers=data["spec"]["reviewers"] if payload.agent == "delivery" else 1,
+                    revision=data["base"],
+                )
+            )
+        )
+        return app.state.lab.start(spec, {"run": run, "agent": payload.agent})
+
+    @app.get("/api/runs/{run}/{agent}/context")
+    def agent_context(run: str, agent: str, peer: str | None = None):
+        row = find_agent(run, agent)
+        actor = row if peer is None else next((p for p in row.get("peers", []) if p["id"] == peer), None)
+        if not actor or row["role"] == "integration" or (row.get("peers") and actor is row):
+            raise HTTPException(404, "请选择实际的 Agent 会话")
+        return context.describe(root.resolve(), find(run), row, actor)
+
+    @app.get("/api/runs/{run}/{agent}/commands/{index}")
+    async def output(run: str, agent: str, index: int):
+        row = find_agent(run, agent)
+        path = root / run / agent / f"cmd-{index}.json"
+        info = next((c for c in row["commands"] if c["id"] == index), None)
+        if not info:
+            raise HTTPException(404, "找不到命令")
+        if info.get("kind") == "verify" and not path.is_file():
+            path = path.parent / f"cmd-{index}-tests" / "partial.json"
+        return (json.loads(path.read_text()) if path.is_file() else {}) | {
+            "meta": info,
+            "state": info["state"],
+        }
+
+    @app.get("/api/runs/{run}/{agent}/patch")
+    async def patch(run: str, agent: str):
+        row = find_agent(run, agent)
+        if not row.get("candidate"):
+            raise HTTPException(404, "没有交付修改")
+        return FileResponse(
+            root / run / agent / "change.patch",
+            media_type="application/octet-stream",
+            filename=row["candidate"]["sha"][:12] + ".patch",
+        )
+
+    @app.get("/")
+    async def index():
+        return FileResponse(STATIC / "index.html")
+
+    app.mount("/static", StaticFiles(directory=STATIC))
+    return app
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Kernel Lab · 本地并行研发控制面")
+    parser.add_argument("--config", type=Path, default=Path.home() / ".config/kernel-lab/config.toml")
+    parser.add_argument("--data", type=Path, default=state_dir())
+    parser.add_argument("--port", type=int, default=7820)
+    opts = parser.parse_args()
+    os.umask(0o077)
+    settings = Settings.load(opts.config.expanduser())
+    uvicorn.run(
+        create_app(settings, opts.data.resolve() / "runs"),
+        host="127.0.0.1",
+        port=opts.port,
+        proxy_headers=False,
+        access_log=False,
+    )
+
+
+if __name__ == "__main__":
+    main()

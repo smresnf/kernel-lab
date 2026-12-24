@@ -1,0 +1,226 @@
+"""Delivery is a reviewed Git ref, independent of work selection and model decisions."""
+
+import asyncio
+import json
+from uuid import uuid4
+
+import pytest
+
+from kernel_lab import delivery, feedback, git_cache, repo
+from kernel_lab.config import Launch, Settings
+from kernel_lab.runtime import Lab
+
+
+def configuration(tmp_path):
+    upstream = tmp_path / "project"
+    upstream.mkdir()
+    repo.git(upstream, "init", "-qb", "main")
+    (upstream / "f").write_text("original\n")
+    repo.git(upstream, "add", "f")
+    repo.git(upstream, "commit", "-qm", "start")
+    return Settings(projects={"sample": dict(name="sample", repo=upstream, brief="project")})
+
+
+def launch():
+    return Launch(project="sample", coordinated=True, goal="two features", request_id=uuid4())
+
+
+@pytest.mark.parametrize("resolve", [False, True])
+def test_inherited_conflict_returns_to_owner_on_new_delivery(tmp_path, resolve):
+    cfg = configuration(tmp_path)
+    root = tmp_path / "runs"
+    before = repo.revision(cfg.projects["sample"].repo)
+    observed = []
+
+    async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
+        key = directory.name
+        event("thread", resume or key)
+
+        async def shell(command):
+            result = await handle(dict(kind="bash", command=command))
+            assert result["exit"] == 0, result
+            return result["output"]
+
+        if lead:
+            status = await handle(dict(kind="list"))
+            if any(t["running"] for t in status["tasks"]):
+                return "wait"
+            if not status["tasks"]:
+                if not status["delivery_base"]:
+                    for goal in ("first", "second"):
+                        await handle(dict(kind="dispatch", goal=goal))
+                else:
+                    assert await shell("cat f") == "first\n"
+                    assert status["unfinished"][0]["id"] == "d2"
+                    result = await handle(dict(kind="verify", task="d2"))
+                    assert "冲突" in result["error"]
+                    result = await handle(dict(kind="retry", task="d2"))
+                    assert result["next"] == "d2v2"
+                return "wait"
+            if status["delivery_base"] and not resolve:
+                return "defer"
+            choice = "d2v2" if status["delivery_base"] else "d1"
+            merged = await handle(dict(kind="integrate", tasks=[choice]))
+            await handle(dict(kind="verify", task=merged["id"]))
+            return "wait"
+        if review:
+            await shell("cat f")
+            if key in ("r2v2", "r4"):
+                await shell("grep first /base/f && grep 'first and second' f && grep saved g")
+                observed.append(key)
+            return json.dumps(dict(verdict="pass", summary="tested", reproduction="cat f"))
+        if key == "d1":
+            await shell("echo first > f")
+        elif key == "d2":
+            await shell("echo second > f && echo saved > g")
+        else:
+            assert resume == "d2" and "解决" in prompt
+            await shell("grep '<<<<<<<' f && grep saved g && grep second /out/previous-candidate.patch")
+            observed.append(key)
+            if resolve:
+                await shell("echo 'first and second' > f")
+        return "changes"
+
+    async def scenario():
+        lab = Lab(cfg, root, execute)
+        first = lab.start(launch())
+        await lab.active[first["id"]].task
+        assert first.get("integration") == "d3", [(a["id"], a.get("error")) for a in first["agents"]]
+        tip = lab.deliveries["sample"].head()
+        assert tip != before
+        assert (
+            git_cache.ancestor(lab.deliveries["sample"].path, tip, ["git-" + before], "git-") == before
+        )
+        frozen = (root / first["id"] / "record.json").read_bytes()
+        lab = Lab(cfg, root, execute)
+        request = uuid4()
+        run = lab.continue_rejected(first["id"], request)
+        await lab.active[run["id"]].task
+        assert lab.continue_rejected(first["id"], request) is run
+        assert run["base"] == run["delivery_base"] == tip
+        rows = {a["id"]: a for a in run["agents"]}
+        assert rows["d2v2"]["port"]["conflicts"] == ["f"]
+        assert observed == (["d2v2", "r2v2", "r4"] if resolve else ["d2v2"])
+        store = lab.deliveries["sample"]
+        if resolve:
+            assert store.head() == rows["d4"]["candidate"]["sha"] != tip
+            assert repo.git(store.path, "show", delivery.REF + ":f") == "first and second"
+            assert repo.git(store.path, "show", delivery.REF + ":g") == "saved"
+            with pytest.raises(ValueError, match="已有更新交付"):
+                store.advance(tip, tip)
+            assert store.head() == rows["d4"]["candidate"]["sha"]
+            with pytest.raises(ValueError, match="最新版本"):
+                lab.start(launch().model_copy(update={"revision": tip}))
+            replay = lab.start(launch(), {"run": first["id"], "agent": "d1"})
+            await lab.active[replay["id"]].task
+            assert replay["base"] == before and replay["agents"][0]["verdict"] == "pass"
+            assert store.head() == rows["d4"]["candidate"]["sha"]
+        else:
+            assert rows["d2v2"]["state"] == "failed" and "冲突标记" in rows["d2v2"]["error"]
+            assert "r2v2" not in rows and store.head() == tip
+        assert repo.revision(cfg.projects["sample"].repo) == before
+        assert (root / first["id"] / "record.json").read_bytes() == frozen
+
+    asyncio.run(scenario())
+
+
+def test_repair_history_counts_only_real_attempts_and_group_totals():
+    def pair(i):
+        return [
+            dict(
+                role="dev",
+                id=f"d1v{i}",
+                lane="d1",
+                candidate={"stat": f"{i} files"},
+                started=1,
+                ended=6,
+                usage={"input_tokens": 10, "output_tokens": 3, "cached_input_tokens": 9},
+            ),
+            dict(
+                role="review",
+                lane="d1",
+                candidate_of=f"d1v{i}",
+                started=7,
+                ended=15,
+                state="completed",
+                verdict="reject",
+                usage={"input_tokens": 20, "output_tokens": 2},
+                peers=[
+                    dict(verdict="uncertain", answer="incomplete"),
+                    dict(verdict="reject", answer=f"case {i}", usage={"input_tokens": 20}),
+                ],
+            ),
+        ]
+
+    previous = dict(agents=sum([pair(i) for i in range(1, 8)], []))
+    current = dict(
+        agents=[
+            dict(role="dev", id="d1v7", lane="d1", reused_candidate=True, usage={"input_tokens": 999}),
+            *pair(8),
+        ]
+    )
+    h = feedback.repair_history([current, previous], "d1")
+    assert h["attempts"] == h["rejections"] == 8
+    assert h["seconds"] == 8 * 13 and h["tokens"] == 8 * 35
+    assert len(h["recent"]) == 7 and h["recent"][0]["version"] == "d1v2"
+    assert h["recent"][-1] == dict(version="d1v8", stat="8 files", reasons=["case 8"])
+    assert len(feedback.repair_history([current, previous], "d1", details=True)["recent"]) == 8
+    assert not feedback.repair_history([current, previous], "d2")
+
+
+def test_restore_uses_only_reviewed_combination_and_keeps_upstream_untouched(tmp_path):
+    cfg = configuration(tmp_path)
+    root = tmp_path / "runs"
+    project = cfg.projects["sample"]
+    base = repo.revision(project.repo)
+    folder = root / "historical"
+    target = folder / "d3"
+    repo.checkout(project.repo, target / "work", base)
+    (target / "work" / "f").write_text("approved\n")
+    c = repo.freeze(target / "work", base, target / "change.patch", "accepted")
+    (folder / "project.json").write_text(json.dumps({"repo": str(project.repo)}))
+    check = dict(
+        id="r3",
+        role="review",
+        candidate_of="d3",
+        integrated=True,
+        base=base,
+        sha=c["sha"],
+        state="completed",
+        verdict="pass",
+        peers=[dict(state="completed", verdict="pass") for _ in range(3)],
+    )
+    candidate = dict(id="d3", role="integration", state="completed", candidate=c, sources=["d1", "d2"])
+    record = dict(
+        id="historical",
+        spec={"project": "sample", "coordinated": True},
+        state="completed",
+        settings=dict(parallel_review=True),
+        base=base,
+        integration="d3",
+        agents=[candidate, check],
+    )
+    store = delivery.Delivery(root, "sample", project)
+    for change in [
+        dict(sha=base),
+        dict(verdict="uncertain"),
+        dict(peers=[]),
+        dict(integrated=False),
+        dict(state="failed"),
+        dict(verdict="reject"),
+    ]:
+        with pytest.raises(ValueError, match="回执"):
+            store.restore([record | dict(agents=[candidate, check | change])])
+        assert store.head() is None
+    patch = target / "change.patch"
+    data = patch.read_bytes()
+    patch.write_bytes(data + b"x")
+    with pytest.raises(ValueError, match="补丁"):
+        store.restore([record])
+    patch.write_bytes(data)
+    store.restore([record])
+    assert store.head() == c["sha"]
+    assert delivery.Delivery(root, "other", project).head() is None
+    assert repo.revision(project.repo) == base
+    assert not repo.git(project.repo, "for-each-ref", delivery.REF)
+    assert not repo.git(project.repo, "status", "--porcelain")
