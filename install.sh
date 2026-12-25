@@ -12,7 +12,7 @@ conf="$HOME/.config/kernel-lab"
 data="$HOME/.local/share/kernel-lab"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/kernel-lab/downloads"
 version=v1.35.12+k3s1
-lab_version=0.1.2
+lab_version=0.1.3
 image_version=0.1.1
 releases=https://github.com/smresnf/kernel-lab/releases/download
 k3s=/usr/local/bin/k3s
@@ -24,6 +24,7 @@ check=false
 start=true
 interactive=false
 prepare=false
+offline_images=false
 images=()
 code=
 url='' out='' join='' iface='' name=''
@@ -36,7 +37,8 @@ usage() {
     cat <<'HELP'
 Kernel Lab | Linux and WSL2 with systemd
   bash install.sh                         # interactive setup
-  bash install.sh client --prepare        # cache K3s and images locally, join later
+  bash install.sh menu --offline-images  # interactive setup with image archives
+  bash install.sh client --prepare        # cache K3s locally, join later
   bash install.sh server [--wireguard | --interface IFACE | --existing | --local] [--no-start]
   bash install.sh invite --wireguard [--server lab.example.com [--name NAME]] --out /private/client.join
   bash install.sh client --server lab.example.com --join /private/client.join
@@ -45,6 +47,8 @@ Kernel Lab | Linux and WSL2 with systemd
 
   server       Install the dashboard, K3s and OpenSandbox as a regular user.
   --wireguard  Create or enroll workers in the private klwg network (UDP 51885).
+  --offline-images  Preload verified image archives on a new K3s server or client.
+                    By default containerd pulls on demand using the node's proxy.
   --server     WireGuard server DNS name. On invite, include it in a one-line key.
   --existing   Use ~/.config/kernel-lab/k3s and the configured pool. Never change the cluster.
   --local      Dashboard and local execution only, without K3s.
@@ -67,6 +71,7 @@ while (($#)); do
     case "$role:$1" in
         *:--help) usage; exit 0 ;;
         *:--check) check=true ;;
+        server:--offline-images|client:--offline-images|menu:--offline-images) offline_images=true ;;
         server:--existing|server:--local)
             [[ $mode == new ]] || die "choose only one server mode"
             mode=${1#--} ;;
@@ -84,6 +89,7 @@ while (($#)); do
     shift
 done
 [[ $mode == new || -z $iface ]] || die "--interface is for a new cluster only"
+if $offline_images && [[ $mode != new ]]; then die "--offline-images requires a new K3s cluster or client"; fi
 
 if $wire; then
     [[ $mode == new && -z $iface && -z $url ]] || die "--wireguard replaces --interface or --url and needs a new server or invite"
@@ -281,6 +287,7 @@ invite() {
     fi
     if $wire; then url=$wire_url; fi
     valid_url "$url"
+    cluster_bypass
     [[ -n $out && ! -e $out && ! -L $out && -w $(dirname -- "$out") ]] ||
         die "choose a new --out file in a writable private directory"
     if [[ -x $data/cluster-setup/bin/k3s ]]; then k3s=$data/cluster-setup/bin/k3s; fi
@@ -482,6 +489,56 @@ EOF
         die "no WireGuard handshake. Check DNS, UDP 51885 and the invitation, then rerun this command"
     fi
 }
+# Keep cluster operations direct even when the caller uses a system proxy.
+cluster_bypass() {
+    local bypass=localhost,127.0.0.1,::1,10.42.0.0/16,10.43.0.0/16,.svc,.cluster.local
+    local host=${url#https://}
+    if $wire; then bypass+=,10.85.35.0/24; fi
+    if [[ -n $host ]]; then bypass+=",${host%:6443}"; fi
+    if [[ -n ${1:-} ]]; then bypass+=",$1"; fi
+    if [[ -n ${no_proxy:-} && $no_proxy != "${NO_PROXY:-}" ]]; then
+        NO_PROXY="${NO_PROXY:+$NO_PROXY,}$no_proxy"
+    fi
+    export NO_PROXY="${NO_PROXY:+$NO_PROXY,}$bypass"
+    export no_proxy="$NO_PROXY"
+}
+
+containerd_proxy() {
+    local fallback=${ALL_PROXY:-${all_proxy:-}}
+    local http=${CONTAINERD_HTTP_PROXY:-${HTTP_PROXY:-${http_proxy:-$fallback}}}
+    local https=${CONTAINERD_HTTPS_PROXY:-${HTTPS_PROXY:-${https_proxy:-$fallback}}}
+    local bypass="${CONTAINERD_NO_PROXY:+$CONTAINERD_NO_PROXY,}$NO_PROXY"
+    # Literal, single-quoted systemd EnvironmentFile values. No shell evaluation.
+    local value
+    for value in "$http" "$https" "$bypass"; do
+        [[ $value != *"'"* && $value != *[[:cntrl:]]* ]] ||
+            die "invalid proxy environment: encode quotes and control characters"
+    done
+    if [[ -z $http$https ]]; then return; fi
+    if [[ -n $http ]]; then printf "CONTAINERD_HTTP_PROXY='%s'\n" "$http"; fi
+    if [[ -n $https ]]; then printf "CONTAINERD_HTTPS_PROXY='%s'\n" "$https"; fi
+    printf "CONTAINERD_NO_PROXY='%s'\n" "$bypass"
+}
+
+install_proxy() {
+    # Missing environment on a retry must not erase an existing node's proxy.
+    if [[ -z $proxy_env ]]; then return; fi
+    local file=/etc/rancher/k3s/kernel-lab-proxy.env
+    local dropin=/etc/systemd/system/$unit.service.d/kernel-lab-proxy.conf
+    local config
+    config=$(printf '[Service]\nEnvironmentFile=%s' "$file")
+    if admin test -e "$dropin"; then
+        admin cmp -s - "$dropin" <<<"$config" || die "refusing to replace $dropin"
+        if admin cmp -s - "$file" <<<"$proxy_env"; then return; fi
+    fi
+    admin install -m600 /dev/stdin "$file" <<<"$proxy_env"
+    admin install -D -m644 /dev/stdin "$dropin" <<<"$config"
+    admin systemctl daemon-reload
+    if systemctl is-active --quiet "$unit"; then
+        echo "Proxy saved. Drain this node and restart $unit to apply the change."
+    fi
+}
+
 native_plan() {
     local ip4
     unit=k3s
@@ -506,6 +563,9 @@ native_plan() {
         [[ -n $ip4 ]] || die "no IPv4 address on $iface"
         args+=(--flannel-iface "$iface" --node-ip "$ip4")
     fi
+    cluster_bypass "${ip4:-}"
+    proxy_env=$(containerd_proxy)
+    if [[ -n $proxy_env ]]; then echo "containerd · 使用本机代理"; fi
     printf 'K3s %s · %s\n' "$version" "${args[*]}"
 }
 # Only the retired, marked Kernel Lab worker installer is eligible for this
@@ -574,6 +634,7 @@ image_archive() {
     images+=("$cache/$name")
 }
 get_images() {
+    if ! $offline_images; then echo "containerd · 按需拉取镜像"; return; fi
     local release=${version/+/%2B}
     local digest=f4d8b877350eac327e5851826317efc9e884339d558bc842d28a112f4230b3e6
     if [[ $role == client && -e $data/client/images/SHA256SUMS ]]; then
@@ -624,6 +685,7 @@ native_install() {
         [[ $(admin cat "$marker") == "$fingerprint" ]] || die "existing node has different cluster or settings"
     else
         for path in "$k3s" /etc/rancher/k3s /var/lib/rancher/k3s/{server,agent/kubelet.kubeconfig} /etc/rancher/node \
+            "/etc/systemd/system/$unit.service.d/kernel-lab-proxy.conf" \
             /etc/systemd/system/k3s{,-agent}.service; do
             if admin test -e "$path" || admin test -L "$path"; then die "existing installation at $path; refusing to replace it"; fi
         done
@@ -642,7 +704,8 @@ native_install() {
         printf '%s\n' "$fingerprint" | admin install -m600 /dev/stdin "$marker"
     fi
     if $wire; then wire_install; fi
-    install_images
+    install_proxy
+    if $offline_images; then install_images; fi
     if systemctl is-active --quiet "$unit"; then
         echo "Keeping the running $unit service"
         return
@@ -675,6 +738,7 @@ client_install() {
     fi
     if $check && [[ -z $join && -z $domain && -z $code ]]; then
         command -v curl >/dev/null || die "install curl and ca-certificates"
+        get_images
         echo "Platform ready. Pass --join FILE to also check the invitation."
         return
     fi

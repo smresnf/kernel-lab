@@ -21,7 +21,7 @@ curl -fsSL https://github.com/smresnf/kernel-lab/releases/latest/download/instal
 
 首次加入须在一小时内完成。WireGuard 密钥长期有效，请勿复用或公开。加入后删除两端的邀请文件。没有密钥时可以先安装，拿到密钥再运行同一条命令。
 
-首次安装时，脚本会从 GitHub 下载并校验 K3s 和 OpenSandbox 所需镜像。新建集群和运行向量示例无需连接 Docker Hub。选择 WireGuard 时，server 自动配置集群所需的私网转发。
+默认由各节点的 containerd 按需拉取镜像，自动沿用安装终端里的代理环境变量。集群内部通信直连。镜像站不可达时，在 server 和 client 上都用 `bash install.sh menu --offline-images` 预载镜像。具体用法见[代理与离线镜像](deploy/INSTALL.md#镜像拉取与代理)。
 
 要先审阅脚本，可从 [Releases](https://github.com/smresnf/kernel-lab/releases) 下载 `install.sh` 和 `SHA256SUMS`。固定版本、非交互安装、已有私网和旧版客户端迁移见[安装说明](deploy/INSTALL.md)。
 

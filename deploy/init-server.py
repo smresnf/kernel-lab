@@ -15,7 +15,7 @@ def initialize(mode: str, image_version: str) -> None:
     if mode != "local":
         raw = raw.replace("[projects.vector]\n", "[projects.vector]\nuse_pool = true\n")
         image = "docker.io/library/gcc:14-bookworm"
-        if mode == "new":
+        if mode == "new" and image_version:
             image = f"localhost/kernel-lab-cxx:{image_version}"
         raw += "\n" + (examples / "opensandbox.toml").read_text().replace(
             "localhost/kernel-lab-cxx:1", image

@@ -110,14 +110,17 @@ install_app() {
     if [[ ! -x $py ]]; then python3 -m venv "$venv"; fi
     "$py" -m pip install --disable-pip-version-check -q "$project"
     if [[ ! -e $conf/config.toml ]]; then
+        local preload_version=''
+        if $offline_images; then preload_version=$image_version; fi
         XDG_DATA_HOME="$HOME/.local/share" "$py" "$src/examples/setup_demo.py"
-        "$py" "$src/deploy/init-server.py" "$mode" "$image_version"
+        "$py" "$src/deploy/init-server.py" "$mode" "$preload_version"
     fi
     "$py" -c 'from kernel_lab.config import Settings;from pathlib import Path
 Settings.load(Path.home()/".config/kernel-lab/config.toml")'
 }
 
 install_units() {
+    local service
     mkdir -p "$units" "$HOME/.local/bin"
     if [[ ! -e $HOME/.local/bin/kernel-lab && ! -L $HOME/.local/bin/kernel-lab ]]; then
         ln -s "$venv/bin/kernel-lab" "$HOME/.local/bin/kernel-lab"
@@ -136,6 +139,14 @@ install_units() {
         } >"$units/kernel-lab-tunnel.service"
         mkdir -p "$units/kernel-lab.service.d"
         install -m600 "$src/deploy/with-sandboxes.conf" "$units/kernel-lab.service.d/with-sandboxes.conf"
+        # The user manager has its own environment. Share only the bypass list.
+        if [[ $mode == new ]]; then
+            printf "NO_PROXY='%s'\nno_proxy='%s'\n" "$NO_PROXY" "$NO_PROXY" >"$server/cluster.env"
+            for service in kernel-lab kernel-lab-tunnel; do
+                printf '\n[Service]\nEnvironmentFile=%%h/.local/share/kernel-lab/server/cluster.env\n' \
+                    >>"$units/$service.service"
+            done
+        fi
     fi
     if ! $start; then
         echo "Staged. Start with systemctl --user daemon-reload && systemctl --user enable --now kernel-lab"

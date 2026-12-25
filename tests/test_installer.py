@@ -45,10 +45,11 @@ def installer(tmp_path):
     for tool in ("sudo", "systemctl", "curl", "python3"):
         executable(tools / tool, 'touch "$HOME/unexpected"; exit 99')
 
-    def invoke(*args, kernel="6.8.0-ubuntu", init="systemd", arch="x86_64", ok=True):
+    def invoke(*args, kernel="6.8.0-ubuntu", init="systemd", arch="x86_64", ok=True, proxy=None):
         env = dict(
             HOME=str(tmp_path), PATH=f"{tools}:/usr/bin:/bin", KERNEL=kernel, INIT=init, ARCH=arch
         )
+        env.update(proxy or {})
         result = subprocess.run(
             ["/bin/bash", str(script), *args], env=env, cwd=tmp_path, capture_output=True, text=True
         )
@@ -68,7 +69,9 @@ def test_invite_and_standalone_client(tmp_path, installer):
     cfg.touch()
     executable(
         tmp_path / ".local/share/kernel-lab/cluster-setup/bin/k3s",
-        f"""case "$1" in
+        f"""[[ $NO_PROXY == "$no_proxy" && $NO_PROXY == *lab.example.test* ]]
+        [[ $NO_PROXY == *127.0.0.1* && $NO_PROXY == *10.43.0.0/16* ]]
+        case "$1" in
         kubectl) echo '{{"gitVersion":"{VERSION}"}}' ;;
         token)
             [[ "$2" == create && "$3" == --kubeconfig && "$4" == "$HOME/.config/kernel-lab/k3s" ]]
@@ -128,12 +131,14 @@ def test_platform_and_owner_guards(installer, tmp_path):
     installer("server", "--local", "--existing", ok=False)
 
 
-@pytest.mark.parametrize("mode", ["local", "new", "existing"])
-def test_first_install_config(mode, tmp_path):
+@pytest.mark.parametrize(
+    "mode,images", [("local", ""), ("new", ""), ("new", IMAGE_VERSION), ("existing", "")]
+)
+def test_first_install_config(mode, images, tmp_path):
     home = tmp_path / 'Operator "lab"'
     config = home / ".config/kernel-lab/config.toml"
     config.parent.mkdir(parents=True)
-    command = [sys.executable, ROOT / "deploy/init-server.py", mode, IMAGE_VERSION]
+    command = [sys.executable, ROOT / "deploy/init-server.py", mode, images]
     env = dict(os.environ, HOME=str(home))
     subprocess.run(command, env=env, check=True)
     settings = Settings.load(config)
@@ -141,7 +146,7 @@ def test_first_install_config(mode, tmp_path):
     assert settings.projects["vector"].use_pool == (mode != "local")
     if mode != "local":
         assert settings.pool.key_file == config.parent / "pool.key"
-        if mode == "new":
+        if images:
             assert settings.pool.image == f"localhost/kernel-lab-cxx:{IMAGE_VERSION}"
         else:
             assert settings.pool.image == "docker.io/library/gcc:14-bookworm"
@@ -174,13 +179,62 @@ def test_wireguard_standalone_client(installer, tmp_path, kernel):
     assert "agent --server " + WIRE_URL in output
     assert "--flannel-iface klwg --node-ip 10.85.35.2 --bind-address 10.85.35.2" in output
     assert "--node-name lab-worker-2" in output
-    assert f"kernel-lab-runtime-{IMAGE_VERSION}-amd64.tar.zst" in output
-    assert "kernel-lab-control" not in output
+    assert "按需拉取" in output and ".tar.zst" not in output
+    assert "使用本机代理" not in output
     assert not (tmp_path / ".config").exists()
 
 
+@pytest.mark.parametrize(
+    "name", ["HTTP_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "CONTAINERD_HTTPS_PROXY"]
+)
+def test_proxy_plan_is_private(installer, tmp_path, name):
+    args = ("client", "--server", "lab.example.test", "--join", wire_file(tmp_path / "node"), "--check")
+    proxy = "http://operator:private%20value@proxy.test:3128"
+    out = installer(*args, proxy={name: proxy, "no_proxy": "internal.test"})
+    assert "使用本机代理" in out and ".tar.zst" not in out
+    assert "private" not in out and "proxy.test" not in out and "internal.test" not in out
+    out = installer(*args, "--offline-images", proxy={name: proxy})
+    assert f"kernel-lab-runtime-{IMAGE_VERSION}-amd64.tar.zst" in out
+    assert "private" not in out
+
+
+@pytest.mark.parametrize("name", ["HTTPS_PROXY", "CONTAINERD_HTTP_PROXY", "no_proxy", "NO_PROXY"])
+@pytest.mark.parametrize("bad", ["private'\nOTHER=1", "private'", "private\rvalue"])
+def test_proxy_file_rejects_unsafe_input(installer, tmp_path, name, bad):
+    args = ("client", "--server", "lab.example.test", "--join", wire_file(tmp_path / "node"), "--check")
+    out = installer(*args, proxy={name: bad}, ok=False)
+    assert "invalid proxy environment" in out and "private" not in out
+
+
+def test_offline_images_require_native_k3s(installer):
+    for mode in ("--existing", "--local"):
+        installer("server", mode, "--offline-images", "--check", ok=False)
+    installer("invite", "--offline-images", "--check", ok=False)
+
+
+def test_server_and_tunnel_keep_the_cluster_direct(tmp_path):
+    command = """
+    set -euo pipefail
+    umask 077
+    src=$PWD data=$HOME/.local/share/kernel-lab mode=new start=false
+    source deploy/install-server.sh
+    mkdir -p "$server"
+    install_units
+    """
+    bypass = "private.example.test,127.0.0.1,10.85.35.0/24"
+    env = dict(HOME=str(tmp_path), NO_PROXY=bypass, HTTPS_PROXY="http://private-proxy.test:8080")
+    subprocess.run(["bash", "-c", command], cwd=ROOT, env=env, check=True)
+    settings = tmp_path / ".local/share/kernel-lab/server/cluster.env"
+    assert settings.read_text() == f"NO_PROXY='{bypass}'\nno_proxy='{bypass}'\n"
+    for unit in ("kernel-lab", "kernel-lab-tunnel"):
+        service = (tmp_path / f".config/systemd/user/{unit}.service").read_text()
+        assert "EnvironmentFile=%h/.local/share/kernel-lab/server/cluster.env" in service
+        assert "private-proxy.test" not in service
+
+
 def test_image_plan_matches_architecture_and_is_read_only(installer, tmp_path):
-    args = ("client", "--prepare", "--check")
+    assert ".tar.zst" not in installer("client", "--prepare", "--check")
+    args = ("client", "--prepare", "--offline-images", "--check")
     output = installer(*args)
     assert "k3s-airgap-images-amd64.tar.zst" in output
     assert f"kernel-lab-runtime-{IMAGE_VERSION}-amd64.tar.zst" in output
@@ -194,7 +248,7 @@ def test_image_plan_matches_architecture_and_is_read_only(installer, tmp_path):
 def test_worker_archives_supplement_but_cannot_replace_pinned_images(installer, tmp_path):
     d = tmp_path / ".local/share/kernel-lab/client/images"
     d.mkdir(parents=True)
-    args = ("client", "--prepare", "--check")
+    args = ("client", "--prepare", "--offline-images", "--check")
     data = b"offline fixture"
     digest = hashlib.sha256(data).hexdigest()
     manifest = d / "SHA256SUMS"
@@ -203,6 +257,7 @@ def test_worker_archives_supplement_but_cannot_replace_pinned_images(installer, 
     manifest.write_text(f"{digest}  {extra.name}")
     assert "kernel-lab-runtime" in installer(*args)
     extra.write_bytes(b"truncated")
+    assert ".tar.zst" not in installer("client", "--prepare", "--check")
     assert "checksum mismatch" in installer(*args, ok=False)
     reserved = d / "k3s-airgap-images-amd64.tar.zst"
     reserved.write_bytes(data)
@@ -429,7 +484,7 @@ def test_compact_key_roundtrip(installer, tmp_path):
         installer("client", "--join", path, "--check", ok=False)
 
 
-def menu(tmp_path, *steps):
+def menu(tmp_path, *steps, flags=()):
     """Use a real controlling terminal while bash reads the program from a pipe."""
     import pty
     import select
@@ -442,7 +497,7 @@ def menu(tmp_path, *steps):
         os.dup2(script, 0)
         os.execve(
             "/bin/bash",
-            ["bash", "-s", "--", "menu", "--check"],
+            ["bash", "-s", "--", "menu", "--check", *flags],
             dict(
                 HOME=str(tmp_path),
                 PATH=f"{tmp_path}/bin:/usr/bin:/bin",
@@ -489,6 +544,9 @@ def test_interactive_install_from_stdin(installer, tmp_path):
     result = menu(tmp_path, (prompt, "client"), ("粘贴密钥", key))
     assert key not in result and WORKER_PRIVATE not in result and INVITATION not in result
     assert "--node-name lab-worker-2" in result
+    assert ".tar.zst" not in result
+    offline = menu(tmp_path, (prompt, "2"), ("粘贴密钥", key), flags=("--offline-images",))
+    assert "kernel-lab-runtime" in offline and key not in offline
     path = tmp_path / "kernel-lab.join"
     path.write_text(key)
     path.chmod(0o600)

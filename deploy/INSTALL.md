@@ -11,7 +11,7 @@ curl -fsSL https://github.com/smresnf/kernel-lab/releases/latest/download/instal
 若要锁定版本或先审阅脚本，在空目录执行以下命令。
 
 ```bash
-release=https://github.com/smresnf/kernel-lab/releases/download/v0.1.2
+release=https://github.com/smresnf/kernel-lab/releases/download/v0.1.3
 curl -fsSLO "$release/install.sh"
 curl -fsSLO "$release/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS && bash install.sh
@@ -35,9 +35,36 @@ bash install.sh client --join "$HOME/kernel-lab.join"
 
 已安装新版时，重复使用同一份配置会保留原服务。若检测到由旧版工作站脚本安装的 client，先在 server 上排空旧节点，正常卸载共享卷，迁移或清理本机卷，撤销旧 WireGuard 对端并删除旧节点登记。为原地址重新签发邀请，可用 `--name` 保留节点名。请确认旧节点无法重新连接，且本地需要保存的内容已备份。安装器只在识别出旧版标记、确认同一私网地址、没有剩余本机卷或外部挂载、用户输入 `REINSTALL` 后才调用 K3s 原生卸载器。它会删除本机旧容器数据。其他来源的 K3s 不会被覆盖。
 
-### 首次安装和镜像缓存
+### 镜像拉取与代理
 
-安装器从 GitHub Releases 下载镜像并核对 SHA-256，启动前交给 [K3s 原生镜像导入](https://docs.k3s.io/add-ons/import-images)。新集群和向量示例不需要访问 Docker Hub。v0.1.2 复用 v0.1.1 的镜像。以下是 amd64 镜像下载量，不含主程序和系统依赖。
+默认安装不下载离线镜像包。各节点的 containerd 按需从 Docker Hub 和 OpenSandbox 使用的阿里云镜像仓库拉取镜像。第一次运行示例时还要拉取 GCC 镜像，后续复用本机缓存。
+
+每台机器使用自己的代理。先让当前终端拿到系统代理环境变量，再以普通用户运行安装器。仅在浏览器里设置代理不会传给安装器。WSL2 里填写的代理地址须能从该发行版访问。
+
+- 安装器按协议优先使用 `CONTAINERD_HTTP_PROXY` 和 `CONTAINERD_HTTPS_PROXY`，其次用 `HTTP_PROXY` 和 `HTTPS_PROXY`，缺少时用 `ALL_PROXY`。普通代理变量也支持小写。新机器没有代理时直连。
+- 安装器通过 systemd 的 `EnvironmentFile` 给 K3s 传递[原生 containerd 代理变量](https://docs.k3s.io/advanced#configuring-an-http-proxy)。代理地址仅写入 root 可读的 `/etc/rancher/k3s/kernel-lab-proxy.env`。面板和隧道使用扩展过的 `NO_PROXY`，保留原有条目并加入本机、Pod、Service 和启用的 WireGuard 私网。containerd 额外保留 `CONTAINERD_NO_PROXY`。
+- 代理配置在安装时保存。修改代理后，用更新过的环境重新执行原安装命令。重装 server 前需先排空并停止面板。安装器保留运行中的 K3s，按提示排空对应节点后重启 `k3s` 或 `k3s-agent` 即可生效。重跑时未传代理会保留已保存的 containerd 配置。
+
+### 可选的离线镜像包
+
+无法访问镜像站时，在 server 和每台 client 上运行以下命令，按原来的菜单选择角色。
+
+```bash
+curl -fsSL https://github.com/smresnf/kernel-lab/releases/latest/download/install.sh | bash -s -- menu --offline-images
+```
+
+非交互安装同样可以加 `--offline-images`。分两步安装 client 时，准备和加入都要带这个选项。
+
+```bash
+# server
+bash install.sh server --wireguard --offline-images
+
+# client，可跳过 prepare 直接加入
+bash install.sh client --prepare --offline-images
+bash install.sh client --join "$HOME/kernel-lab.join" --offline-images
+```
+
+该选项只预载镜像。安装器从 GitHub Releases 下载归档并核对 SHA-256，启动前交给 [K3s 原生镜像导入](https://docs.k3s.io/add-ons/import-images)。主程序和系统依赖仍需下载或提前准备。v0.1.3 沿用 v0.1.1 的镜像，amd64 归档的下载量如下。
 
 | 镜像包 | server | client |
 |---|---:|---:|
@@ -45,7 +72,7 @@ bash install.sh client --join "$HOME/kernel-lab.join"
 | OpenSandbox execd、egress 和示例 C++ 工具链 | 378 MiB | 378 MiB |
 | OpenSandbox 控制器、网关和 API 服务 | 203 MiB | 无需下载 |
 
-默认下载缓存为 `~/.cache/kernel-lab/downloads/`。用 `client --prepare` 提前准备的客户端会沿用 `~/.local/share/kernel-lab/client/`。可预先放入同名文件，安装器仍会校验。ARM64 节点只下载相应架构的 K3s 镜像包。已有的 `~/.local/share/kernel-lab/client/images/SHA256SUMS` 和额外镜像仍会导入，清单中与发行包同名的文件必须匹配该版本的校验值。只使用可信管理员提供的归档。
+默认下载缓存为 `~/.cache/kernel-lab/downloads/`。用 `client --prepare` 提前准备的客户端会沿用 `~/.local/share/kernel-lab/client/`。可预先放入同名文件，安装器仍会校验。ARM64 节点只下载相应架构的 K3s 镜像包。只有传入 `--offline-images` 才会读取 `~/.local/share/kernel-lab/client/images/SHA256SUMS` 并导入额外镜像。清单中与发行包同名的文件必须匹配该版本的校验值。只使用可信管理员提供的归档。
 
 K3s 从 `/var/lib/rancher/k3s/agent/images/` 导入，启用 [K3s 条件导入](https://docs.k3s.io/installation/airgap)。重跑安装时不重写相同文件，K3s 重启时复用 `.cache.json`。若镜像已被手动清除，先排空该节点，再按 K3s 文档重新导入。已有集群模式沿用原有镜像和配置。本地模式无需这些镜像。
 
@@ -107,7 +134,7 @@ bash install.sh server
 
 server 启用 `kernel-lab.service` 和本机的 OpenSandbox 隧道，并为当前账号开启 systemd linger，使退出 SSH 后服务继续运行。面板绑定 [127.0.0.1:7820](http://127.0.0.1:7820/)。开放 HTTPS 请按 [网关配置](../README.md#可选的-https-入口) 单独设置身份验证。
 
-首次生成独立的向量示例仓库。新集群的示例使用预载的 `localhost/kernel-lab-cxx:0.1.1`，已有配置不会被改写。完整的每会话独立 Pod 还需项目执行器镜像、授权的只读资料和项目配置，见 [Pod 配置](../README.md#独立的开发和验收-pod)。安装不会接入任意本地仓库、上传资料或启动模型任务。安装 Codex CLI 后在 server 上运行 `codex login status` 核对登录。
+首次生成独立的向量示例仓库。新集群默认使用 `docker.io/library/gcc:14-bookworm`。server 安装时指定 `--offline-images` 会让示例使用 `localhost/kernel-lab-cxx:0.1.1`，所有运行示例的节点都要预载该镜像。重装保留已有项目配置。完整的每会话独立 Pod 还需项目执行器镜像、授权的只读资料和项目配置，见 [Pod 配置](../README.md#独立的开发和验收-pod)。安装不会接入任意本地仓库、上传资料或启动模型任务。安装 Codex CLI 后在 server 上运行 `codex login status` 核对登录。
 
 ## 已有私网签发邀请并加入
 
@@ -137,6 +164,8 @@ bash install.sh client --join client.join --name worker-01
 ```bash
 systemctl --user status kernel-lab kernel-lab-tunnel
 export KUBECONFIG="$HOME/.config/kernel-lab/k3s"
+export NO_PROXY="${NO_PROXY:-${no_proxy:-}},127.0.0.1,10.85.35.1"
+export no_proxy="$NO_PROXY"
 ~/.local/share/kernel-lab/server/bin/kubectl get nodes -o wide
 curl -fsS http://127.0.0.1:7820/api/projects
 curl -fsS http://127.0.0.1:17829/health
