@@ -28,6 +28,22 @@ const icons = {
   more: "M9 5l7 7-7 7",
   back: "M20 12H4m7-7-7 7 7 7",
   layers: "M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5",
+  panel: "M5 4h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V6q0-2 2-2z M9 4v16",
+  folder: "M3 6q0-2 2-2h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2z",
+  edit: "M13 4H6a3 3 0 0 0-3 3v11a3 3 0 0 0 3 3h11a3 3 0 0 0 3-3v-7M10 11 18 3a2.1 2.1 0 0 1 3 3l-8 8-4 1z",
+  server:
+    "M5 3h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zm0 11h14a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2zM7 6.5h.5M7 17.5h.5",
+  gear: "m10 2-.6 2.4-2 .9L5 4.6 2.6 8l1.8 2v4l-1.8 2L5 19.4l2.4-.7 2 .9L10 22h4l.6-2.4 2-.9 2.4.7 2.4-3.4-1.8-2v-4l1.8-2L19 4.6l-2.4.7-2-.9L14 2z M15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0",
+  up: "M12 20V4M5 11l7-7 7 7",
+  bug: "M7 8h10v8a5 5 0 0 1-10 0zM9 8V6a3 3 0 0 1 6 0v2M7 11 3 7m4 7H2m5 3-4 3m14-9 4-4m-4 7h5m-5 3 4 3m-9-6v7",
+  flask: "M9 3h6m-5 0v7L4 19q-1 2 2 2h12q3 0 2-2l-6-9V3M7 15h10",
+  chart: "M4 20V4m0 16h17M9 15V9m5 6V5m5 10v-3",
+  solo: "M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21v-2a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v2",
+  team: "M10 3h4v5h-4zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4m-6 4v-4h12v4",
+  terminal: "m4 6 6 6-6 6m9 0h7",
+  copy: "M9 9h11v12H9zM15 5V3H4v12h1",
+  filter: "M4 6h16M7 12h10m-7 6h4",
+  files: "M6 3h8l5 5v13H6zM14 3v6h5M10 13h5m-5 4h4",
 };
 const icon = (k) =>
   `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icons[k]}"/></svg>`;
@@ -56,7 +72,11 @@ const badge = (s, label) =>
   `<span class="badge ${["pass", "completed"].includes(s) ? "good" : ["failed", "reject", "timeout", "interrupted"].includes(s) ? "bad" : ["running", "developing", "starting", "reviewing"].includes(s) ? "live" : ["draining", "uncertain"].includes(s) ? "hold" : ""}"><i class="dot"></i>${esc(label || stateNames[s] || s)}</span>`;
 const mono = (s) => `<code>${esc(s)}</code>`;
 const time = () => Date.now() / 1000;
-const clock = (n) => [Math.floor(n / 60), Math.floor(n % 60)].map((x) => String(x).padStart(2, "0")).join(":");
+function clock(n) {
+  const parts = [Math.floor(n / 60) % 60, n % 60];
+  if (n >= 3600) parts.unshift(Math.floor(n / 3600));
+  return parts.map((x) => String(x).padStart(2, "0")).join(":");
+}
 const dur = (n) => (n == null ? "—" : clock(Math.max(0, Math.round(n))));
 const stamp = (t) =>
   new Date(t * 1000).toLocaleString("zh-CN", {
@@ -67,10 +87,6 @@ const stamp = (t) =>
     hour12: false,
   });
 const fmt = (n) => n?.toLocaleString("zh-CN") ?? "—";
-const subject = (d) =>
-  d.replay
-    ? d.replay.agent === "delivery" ? "复测整合及来源 · " + d.replay.run.slice(0, 7) : "复测 · " + (d.agents[0]?.sha || d.replay.agent).slice(0, 8)
-    : (d.continued_from ? "接续修复 · " : "") + (d.spec.goal.split(/[。\n]/)[0].slice(0, 62) || "研发实验");
 const $panel = $("#panel");
 let cfg,
   list = [],
@@ -88,7 +104,7 @@ function notify(msg) {
   t.hidden = false;
   t.textContent = msg;
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => (t.hidden = true), 4300);
+  toastTimer = setTimeout(() => (t.hidden = true), 2200);
 }
 class LoginRequired extends Error {}
 async function api(path, params) {
@@ -109,702 +125,621 @@ async function api(path, params) {
 }
 const current = () => cfg.projects.find((p) => p.id === project);
 const url = (r = run) => "runs/" + r.id;
+
+const layout = $("#layout"),
+  goal = $("#goal"),
+  transcript = $("#transcript");
+const mobile = matchMedia("(max-width: 800px)");
+const titles = { solo: "单会话", layers: "并行探索", team: "主 Agent 协调" };
+const efforts = { low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高" };
+const modeOf = (s) => (s.coordinated ? "team" : +s.developers === 1 && !+s.reviewers ? "solo" : "layers");
+const shortTitle = (r) =>
+  (r.replay ? "复测 · " : "") + (r.spec.goal.split(/[。\n]/)[0].slice(0, 90) || "研发会话");
+const drafts = new Map();
+function draft() {
+  if (!drafts.has(project)) drafts.set(project, { text: "" });
+  return drafts.get(project);
+}
+const harness = () => draft().harness || current().harness;
+const choices = () => draft().models || current().role_models;
+const pending = (item) => item && ["waiting", "running"].includes(item.state);
+const shortTime = (t) =>
+  new Date(t * 1000).toLocaleTimeString("zh-CN", { hour12: false, hour: "2-digit", minute: "2-digit" });
+const batch = 26;
+let windowSize = batch,
+  sending = false;
+const expanded = new Set();
+function markup(el, html) {
+  if (el._html !== html) {
+    el.innerHTML = html;
+    el._html = html;
+  }
+}
+function connection(label, ok) {
+  $("#status").textContent = label;
+  $("#status").className = ok ? "" : "offline";
+}
+
+function session(id, tail, focus = "") {
+  const query = new URLSearchParams({ compact: "true" });
+  if (tail) query.set("tail", tail);
+  if (focus) query.set("focus", focus.split("/")[0]);
+  return api("runs/" + id + "?" + query);
+}
 async function refresh(force = false) {
-  if (refreshing && !force) return;
-  refreshing = true;
+  if (!force && (refreshing || $panel.open)) return;
   const n = ++lastRequest;
+  refreshing = true;
   try {
-    if (!cfg || force) {
-      cfg = await api("projects");
-      $("#project").innerHTML = cfg.projects
-        .map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`)
-        .join("");
-    }
-    const updated = await api("runs");
+    const [updated, projects] = await Promise.all([
+      api("runs?compact=true"),
+      force || !cfg ? api("projects") : null,
+    ]);
     if (n !== lastRequest) return;
+    if (projects) {
+      cfg = projects;
+      markup(
+        $("#project"),
+        cfg.projects.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join(""),
+      );
+    }
     list = updated;
     if (!project) {
-      const requested =
-        list.find((r) => r.id === location.hash.slice(1)) ||
-        list.find((r) => active(r)) ||
-        list.find((r) => !r.replay) ||
-        list[0];
-      project = cfg.projects.find((p) => p.id === requested?.spec.project)?.id || cfg.projects[0].id;
-      selected = requested?.id || "";
+      const target =
+        list.find((r) => r.id === location.hash.slice(1)) || (!location.hash && list.find(active));
+      project = cfg.projects.find((p) => p.id === target?.spec.project)?.id || cfg.projects[0].id;
+      selected = target?.id || "";
     }
     $("#project").value = project;
-    const items = list.filter((d) => d.spec.project === project);
-    selected =
-      items.find((d) => d.id === selected)?.id ||
-      items.find(active)?.id ||
-      items.find((d) => !d.replay)?.id ||
-      items[0]?.id ||
-      "";
-    const keep = !force && selected && run?.id === selected && !active(run)
-      && !list.some(item => item.continued_from === selected && run.can_continue);
-    const data = keep ? run : selected ? await api("runs/" + selected) : null;
+    const record = list.find((r) => r.id === selected && r.spec.project === project);
+    if (!record) selected = "";
+    const reload =
+      force ||
+      !run ||
+      run.id !== selected ||
+      active(run) ||
+      (run.can_continue && list.some((item) => item.continued_from === selected));
+    const data = !selected
+      ? null
+      : reload
+        ? await session(selected, run?.id === selected ? windowSize : batch, workspace)
+        : run;
     if (n !== lastRequest) return;
-    const changed = force || run?.id !== data?.id || (run && active(run)) || !run || run.can_continue !== data?.can_continue;
-    if (run?.id !== data?.id) tab = "candidates";
-    run = data;
-    history.replaceState(null, "", run ? "#" + run.id : location.pathname);
-    $("#status").className = "online";
-    $("#status").textContent = location.protocol === "https:" ? "已连接" : "本机已连接";
-    drawSide();
+    const changed = run?.id !== data?.id;
     if (changed) {
-      const scroll = $("#run .scroll")?.parentElement;
-      const offset = [scroll?.scrollTop || 0, $("#run .scroll")?.scrollLeft || 0];
-      drawRun();
-      const next = $("#run .scroll");
-      if (next) {
-        next.parentElement.scrollTop = offset[0];
-        next.scrollLeft = offset[1];
-      }
+      windowSize = batch;
+      expanded.clear();
+      resetInspector();
     }
+    run = data;
+    connection("已连接", true);
+    if (run && !location.hash) history.replaceState(null, "", "#" + run.id);
+    drawSide();
+    if (changed || force || (run && reload) || !$("#loading").hidden) drawMain(changed);
   } catch (e) {
-    $("#status").textContent = e instanceof LoginRequired ? "请刷新登录" : "连接中断";
-    $("#status").className = "online offline";
+    if (n !== lastRequest) return;
+    connection(e instanceof LoginRequired ? "请刷新登录" : "连接中断", false);
+    if (!$("#loading").hidden) $("#loading").textContent = e.message;
     if (force) notify(e.message);
   } finally {
     if (n === lastRequest) refreshing = false;
   }
 }
 function drawSide() {
-  const matches = list.filter(
-    (d) =>
-      d.spec.project === project &&
-      [d.spec.goal, d.id, d.base, ...d.agents.map((a) => a.candidate?.sha)]
-        .join(" ")
-        .toLowerCase()
-        .includes(query),
-  );
-  $("#count").textContent = matches.length;
-  const markup =
-    matches
-      .map(
-        (d) => `<button class="${selected === d.id ? "selected" : ""}" data-act="open" data-id="${d.id}">
-  <div class="line small">${mono("#" + d.id.slice(0, 7))} ${badge(d.state)}</div><b>${esc(subject(d))}</b>
-  <div class="line stamp small"><span>${stamp(d.created)}</span>${d.replay ? "独立复测" : d.spec.coordinated ? "主 Agent 协调" : d.spec.developers + " 开发"}</div></button>`,
-      )
-      .join("") || '<div class="small" style="padding:12px">暂无匹配实验</div>';
-  if ($("#history").innerHTML !== markup) $("#history").innerHTML = markup;
-  const agents = list.filter(active).flatMap((d) => d.agents);
-  const gauge = (k, n, limit) =>
-    `<div class="line"><span>${k}</span><code>${n} / ${limit}</code></div><div class="gauge"><i style="width:${(100 * n) / limit}%"></i></div>`;
-  $("#limits").innerHTML =
-    `<div class="row">${icon("cpu")}<b>实验容量</b></div>${gauge("活跃会话", agents.filter((a) => a.state === "running").length, cfg.max_agents)}${gauge(
-      "沙箱作业",
-      agents.reduce((n, a) => n + (a.busy || 0), 0),
-      cfg.max_slots,
-    )}<div style="margin-top:12px">本地沙箱 ${cfg.cpu} 核 · ${cfg.memory / 1024} GiB</div>
-    ${cfg.projects.some((p) => p.pod_development) ? `<div>开发 Pod ${cfg.pod_cpu} 核 · ${cfg.pod_memory / 1024} GiB</div>` : ""}`;
-}
-function peak(rows) {
-  const events = [];
-  for (const row of rows) if (row.started) events.push([row.started, 1], [row.ended || Infinity, -1]);
-  let max = 0,
-    n = 0;
-  for (const [, v] of events.sort((a, b) => a[0] - b[0] || a[1] - b[1])) max = Math.max(max, (n += v));
-  return max;
-}
-const jobKind = (kind) =>
-  ({ pod: "Pod 命令", pool: "OpenSandbox", verify: "受控测试", harbor: "历史验收" })[kind] || "本地";
-function stats(d) {
-  const jobs = d.agents.flatMap((a) => a.commands),
-    sandboxes = [
-      ...jobs.filter((c) => c.kind !== "pod" && !(c.kind === "verify" && c.label?.endsWith(" · candidate") && c.executor)),
-      ...d.agents.flatMap((a) => [a, ...(a.peers || [])]).filter((a) => a.executor).map((a) => ({
-        started: a.executor.created, ended: a.executor.released || a.ended,
-      })),
-    ],
-    usage = d.agents.map((a) => a.usage).filter(Boolean);
-  const total = (k) => usage.reduce((n, u) => n + (u[k] || 0), 0);
-  const tokens = total("input_tokens") + total("output_tokens");
-  const sessions = d.agents.filter((a) => a.role !== "integration")
-    .flatMap((a) => a.peers ? a.peers.map((peer) => ({ ...peer, role: "review", started: peer.thread_started })) : [a]);
-  const count = (role) => sessions.filter((a) => a.role === role).length;
-  const rounds = (count("lead") ? count("lead") + " 轮协调 · " : "") + count("dev") + " 轮开发 · " + count("review") + " 个验收会话";
-  const metric = (ico, name, value, note) =>
-    `<div class="stat"><div class="row">${icon(ico)}${name}</div><strong>${value}</strong><div class="small">${note}</div></div>`;
-  const timing = active(d)
-    ? d.remaining_seconds == null ? "本轮不限时" : "整轮剩余 " + dur(d.remaining_seconds)
-    : "含准备和验收时间";
-  return `<div class="stats box">${metric("clock", "总耗时", dur((d.ended || time()) - d.created), timing)}
-  ${metric("activity", "会话并发峰值", peak(sessions) + "<small>个</small>", rounds)}
-  ${metric("layers", "沙箱并发峰值", peak(sandboxes) + "<small>/ " + d.spec.slots + "</small>", jobs.length + " 个作业 · " + jobs.filter((c) => ["pool", "verify", "pod"].includes(c.kind)).length + " 个远端")}
-  ${metric("coins", "Token 用量", usage.length ? fmt(tokens) : "—", sessions.some((a) => a.started && !a.usage) ? "用量尚不完整" : "含缓存输入 " + fmt(total("cached_input_tokens")))}</div>`;
-}
-function timeline(d) {
-  const seconds = Math.max(1, (d.ended || time()) - d.created);
-  const lanes = d.agents
-    .map((a) => {
-      const span = a.started ? (a.ended || time()) - a.started : 0;
-      const x = Math.max(0, Math.min(100, ((a.started - d.created) * 100) / seconds));
-      const width = Math.max(0, Math.min(100 - x, (100 * span) / seconds));
-      return `<button class="lane" data-act="agent" data-id="${a.id}" title="查看会话详情">
-    <span class="row"><i class="avatar ${a.role}">${icon({ lead: "layers", dev: "code", review: "review", integration: "branch" }[a.role])}</i>${esc(a.name)}</span>
-    <span class="track">${a.started ? `<i class="${a.role} ${a.state === "running" ? "active" : a.state}" style="left:${x}%;width:${width}%"></i>` : ""}</span>
-    <time>${a.started ? dur(span) : "—"}</time><span class="small">${stateNames[a.state]}</span></button>`;
-    })
-    .join("");
-  return `<section class="box"><div class="boxTitle line"><h2>会话时间线</h2>
-    <span class="row small">${d.spec.coordinated && !d.replay ? '<i class="key lead"></i>协调与整合　' : ""}<i class="key"></i>开发　<i class="key review"></i>独立验收</span></div>
-    <div class="timeline">${lanes || '<p class="note">正在固定源码、子模块和只读输入…</p>'}
-    <div class="lane axis"><span></span><div class="chartTicks">${[0, 1, 2, 3, 4].map((i) => "<span>" + dur((seconds * i) / 4) + "</span>").join("")}</div><span></span><span></span></div>
-    </div></section>`;
-}
-const table = (cols, rows) =>
-  `<div class="scroll"><table><thead><tr>${cols.map((c) => "<th>" + esc(c) + "</th>").join("")}</tr></thead><tbody>${rows}</tbody></table></div>`;
-const byId = (id) => run.agents.find((a) => a.id === id);
-const action = (what, id, label) => `<button class="link" data-act="${what}" data-id="${id}">${label}</button>`;
-const checks = (a) => a?.checks || [];
-const baselineLink = (source) =>
-  source ? action("cmd", source.agent + "-" + source.command, "共享基线") : "";
-function candidates(d) {
-  const devs = d.agents.filter((a) => ["dev", "integration"].includes(a.role) && a.candidate);
-  if (d.replay) return d.agents.map((a) => ({ a, review: a, hash: a.sha }));
-  return devs.map((a) => ({ a, review: d.agents.findLast((v) => v.candidate_of === a.id), hash: a.candidate.sha }));
-}
-function compare(check) {
-  if (check.incomplete || check.base == null || check.candidate == null) return "待核实";
-  if (check.base === 0) return check.candidate === 0 ? "保持通过" : "新增失败";
-  return check.candidate === 0 ? "修复" : "仍失败";
-}
-function tabs(d) {
-  const versions = candidates(d),
-    jobs = d.agents
-      .flatMap((a) => a.commands.map((c) => ({ ...c, agent: a })))
-      .sort((a, b) => b.queued - a.queued);
-  const agents = d.agents.filter(a => a.role !== "integration" && !a.reused_candidate)
-    .flatMap(row => (row.peers || [row]).filter(a => a.thread || a.instruction_sha256)
-      .map(actor => ({ row, actor })));
-  const tabs = [
-    ["candidates", "候选验收", versions.length],
-    ["diff", "测试对照", new Set(versions.flatMap((v) => checks(v.review).map((c) => c.name))).size],
-    ["contexts", "Agent 上下文", agents.length],
-    ["logs", "作业记录", jobs.length],
-  ];
-  let content = "";
-  const seen = new Set(),
-    shared = new Set(),
-    latest = new Map(versions.map(({ a }) => [a.lane || a.id, a]));
-  for (const a of latest.values()) {
-    if (a.role === "integration") continue;
-    for (const filename of a.candidate?.files || []) {
-      if (seen.has(filename)) shared.add(filename);
-      seen.add(filename);
-    }
+  const day = new Date();
+  const today = day.toLocaleDateString("zh-CN");
+  day.setDate(day.getDate() - 1);
+  const yesterday = day.toLocaleDateString("zh-CN");
+  const buckets = { 进行中: [] };
+  for (const r of list) {
+    if (r.spec.project !== project) continue;
+    if (query && ![r.spec.goal, r.id, r.base, ...r.commits].join(" ").toLowerCase().includes(query)) continue;
+    const date = new Date(r.created * 1000).toLocaleDateString("zh-CN");
+    const group = active(r) ? "进行中" : date === today ? "今天" : date === yesterday ? "昨天" : date;
+    (buckets[group] ??= []).push(r);
   }
-  if (tab === "candidates" && versions.length)
-    content = table(
-      ["候选提交", "来源", "固定测试", "验收结论", "操作"],
-      versions
-        .map(({ a, review: r, hash }) => {
-          const cases = checks(r);
-          return `<tr><td>${mono(hash?.slice(0, 9) || "…")}</td><td>${d.replay ? esc(a.integrated ? "整合版本" : a.candidate_of) : esc(a.name)}</td>
-      <td>${cases.length ? `${cases.filter((c) => c.candidate === 0).length} / ${cases.length} 通过` : "—"}</td>
-      <td>${badge(r?.verdict || (r?.state === "completed" ? "uncertain" : r?.state) || "unreviewed")}</td>
-      <td>${action("agent", r?.id || a.id, "详情")} ${!d.replay && !active(d) ? action("replay", a.id, "复测") : ""}
-      ${!d.replay ? `<a class="link" href="/api/${url()}/${a.id}/patch" download>补丁</a>` : ""}</td></tr>`;
-        })
-        .join(""),
-    );
-  if (tab === "candidates" && shared.size)
-    content += `<p class="overlap">多份候选修改了相同文件　${[...shared].slice(0, 3).map(mono).join(" · ")}${shared.size > 3 ? " 等" : ""}。合入前请检查重复修改。</p>`;
-  if (tab === "diff") {
-    const rows = versions
-      .flatMap(({ hash, review: r }) =>
-        checks(r).map(
-          (c) => `<tr><td>${esc(c.name)}</td><td>${mono(hash?.slice(0, 8))}</td>
-       <td>${codeStatus(c.base)} ${baselineLink(r.baseline_sources?.[c.name])}</td><td>${codeStatus(c.candidate)}</td><td>${action("agent", r.id, compare(c))}</td></tr>`,
-        ),
+  const groups = Object.entries(buckets)
+    .filter(([, rows]) => rows.length)
+    .map(
+      ([label, rows]) =>
+        `<h3>${label}</h3>` +
+        rows
+          .map(
+            (r) => `<button data-act="open" data-id="${r.id}" aria-current="${selected === r.id}"
+      title="${esc(shortTitle(r))} · ${stamp(r.created)} · ${esc(stateNames[r.state])}">
+      <span>${esc(shortTitle(r))}</span>${
+        active(r) ? '<i class="dot"></i>' : `<time>${shortTime(r.created)}</time>`
+      }</button>`,
+          )
+          .join(""),
+    )
+    .join("");
+  markup($("#history"), groups || `<h3>最近会话</h3><p>${query ? "没有匹配的会话" : "暂无会话"}</p>`);
+}
+
+function navigate(id = "", push = true) {
+  $panel.close();
+  layout.classList.remove("showRail");
+  if (mobile.matches) toggleDock(false);
+  selected = id;
+  if (push && location.hash !== "#" + (id || "new")) history.pushState(null, "", "#" + (id || "new"));
+  if (id !== (run?.id || "")) {
+    $("#loading").textContent = "正在读取会话…";
+    $("#loading").hidden = false;
+    $("#compose").hidden = $("#conversation").hidden = true;
+    $("#report").hidden = true;
+    resetInspector();
+    markup($("#inspector"), "");
+  }
+  return refresh(true);
+}
+function drawMain(changed) {
+  const p = current(),
+    revision = run?.base || p.delivery || draft().revision || p.revision;
+  document.title = (run ? shortTitle(run) : p.name) + " · Kernel Lab";
+  $("#projectName").textContent = p.name;
+  $("#branch").innerHTML = icon("branch") + esc(revision?.slice(0, 8) || "不可用");
+  $("#loading").hidden = true;
+  $("#compose").hidden = !!run;
+  $("#conversation").hidden = $("#report").hidden = !run;
+  if (run) drawConversation(changed);
+  else {
+    goal.value = draft().text;
+    updateComposer();
+    if (changed && !mobile.matches) goal.focus();
+  }
+  drawDock();
+}
+
+function updateComposer() {
+  const h = harness(),
+    mode = modeOf(h),
+    c = choices()[h.coordinated ? "lead" : "dev"];
+  $("#mode").innerHTML = `${icon(mode)}<span>${titles[mode]}</span>${icon("down")}`;
+  $("#choice").innerHTML = `<span>${esc(c.model)}</span><small>· ${efforts[c.effort]}</small>${icon("down")}`;
+  $("#choice").title = (h.coordinated ? "主 Agent" : "开发 Agent") + " · " + c.model + " · " + c.effort;
+  $("#composeError").textContent = current().error || "";
+  $("#composeError").hidden = !current().error;
+  resizeGoal();
+}
+function resizeGoal() {
+  goal.style.height = "auto";
+  goal.style.height = goal.scrollHeight + "px";
+  $("#send").disabled = sending || !goal.value.trim() || !current()?.revision;
+}
+const prompts = {
+  debug: "请在当前仓库中定位一个可复现的缺陷，解释根因，修复并补充回归测试。",
+  test: "请检查现有测试的覆盖范围，为缺失的关键边界条件补充测试并运行验证。",
+  review: "请审查当前提交，重点关注行为回归、边界条件和缺失的测试，按影响排序报告问题。不要修改代码。",
+};
+goal.oninput = () => {
+  draft().text = goal.value;
+  resizeGoal();
+};
+goal.onkeydown = (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
+    e.preventDefault();
+    if (!$("#send").disabled) $("#composer").requestSubmit();
+  }
+};
+$("#composer").onsubmit = async (e) => {
+  e.preventDefault();
+  if (sending || !goal.value.trim() || !current()?.revision || run) return;
+  const p = current(),
+    entry = draft();
+  const params = {
+    ...harness(),
+    role_models: choices(),
+    goal: goal.value.trim(),
+    project,
+    revision: p.delivery || entry.revision || p.revision,
+  };
+  const signature = JSON.stringify(params);
+  if (entry.signature !== signature) {
+    entry.signature = signature;
+    entry.token = crypto.randomUUID();
+  }
+  sending = true;
+  goal.readOnly = true;
+  resizeGoal();
+  try {
+    const result = await api("runs", { ...params, request_id: entry.token });
+    drafts.delete(p.id);
+    if (project === p.id && !selected) await navigate(result.id);
+    else notify("会话已启动");
+  } catch (err) {
+    notify(err.message);
+  } finally {
+    sending = false;
+    goal.readOnly = false;
+    if (!run) resizeGoal();
+  }
+};
+
+// Keep repository text inert. Only the small set of formatting used by the reports is supported.
+function richText(value) {
+  const inline = (s) =>
+    s
+      .split(/(`[^`\n]+`)/g)
+      .map((part, i) =>
+        i % 2
+          ? mono(part.slice(1, -1))
+          : esc(part)
+              .replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>")
+              .replace(/^#{1,5} (.*)$/gm, "<strong>$1</strong>")
+              .replace(/^[*-] /gm, "• "),
       )
       .join("");
-    if (rows) content = table(["测试项", "候选", "基线", "候选结果", "变化"], rows);
-  }
-  if (tab === "contexts" && agents.length) content = contextTable(agents);
-  if (tab === "logs" && jobs.length)
-    content = `<div style="max-height:480px;overflow:auto">${table(
-      ["会话", "沙箱", "命令", "耗时", "退出码"],
-      jobs
-        .map(
-          (j) =>
-            `<tr><td>${esc(j.agent.name)}</td><td>${jobKind(j.kind)}</td><td>${action("cmd", j.agent.id + "-" + j.id, '<code class="ellipsis" style="max-width:260px">' + esc(j.label || j.command.split("\n")[0]) + "</code>")}</td><td>${j.started ? dur((j.ended || time()) - j.started) : "—"}</td><td>${badge(j.state, j.exit == null ? null : String(j.exit))}</td></tr>`,
-        )
-        .join(""),
-    )}</div>`;
-  if (!content)
-    content = `<div class="empty">${tab === "diff" ? "尚无固定测试结果，可点击验收会话查看独立验证。" : tab === "logs" ? "暂无沙箱作业" : active(d) ? "候选提交将在开发会话结束后显示。" : "本轮没有交付代码改动。点击时间线查看会话详情。"}</div>`;
-  return `<section class="box ${tab}"><div class="row tabs">${tabs.map(([key, name, n]) => `<button class="tab ${tab === key ? "selected" : ""}" data-act="tab" data-id="${key}">${name}<span class="count">${n}</span></button>`).join("")}</div>${content}</section>`;
+  return String(value)
+    .split("```")
+    .map((s, i) => (i % 2 ? `<pre>${esc(s.replace(/^[\w+-]*\n/, "").trimEnd())}</pre>` : inline(s)))
+    .join("");
 }
-function codeStatus(code) {
-  return code == null ? "—" : badge(code === 0 ? "pass" : "failed", code === 0 ? "通过" : "失败 " + code);
+function message(key, value, limit = 680) {
+  if (!value) return "";
+  const long = value.length > limit,
+    more = long && !expanded.has(key);
+  const content = more ? value.slice(0, limit).trimEnd() + "…" : value;
+  return `<div class="prose">${richText(content)}</div>${long ? action("more", key, more ? "展开全文" : "收起") : ""}`;
 }
-function coordination(d) {
-  if (!d.spec.coordinated || d.replay) return "";
-  const final = byId(d.integration);
-  const jobs = new Map(d.agents.filter((a) => a.role === "dev").map((a) => [a.lane, a]));
-  const leads = d.agents.filter((a) => a.role === "lead");
-  const last = leads.at(-1);
-  return `<section class="box team"><div class="boxTitle line"><h2>主 Agent 分工</h2>
-    <span class="small">${last ? action("agent", last.id, "最近一次决策 ↗") : "准备中"}</span></div>
-    ${Array.from(jobs.values(), (a) => {
-      const review = d.agents.findLast((r) => r.candidate_of === a.id);
-      const outcome = review?.verdict || review?.state || a.state;
-      const status = review && !review.verdict && ["running", "waiting"].includes(outcome) ? "验收中" : "";
-      return `<div class="assignment">${action("agent", a.id, esc(a.name))}<span title="${esc(a.goal)}">${esc(a.goal)}</span>
-        ${badge(outcome, status || null)}</div>`;
-    }).join("") || '<p class="note">主 Agent 正在探索仓库，分工后会在这里显示各自的目标。</p>'}
-    ${final ? `<div class="line delivery"><span>${icon("check")} 整体验收通过　${action("agent", final.id, final.candidate.sha.slice(0, 10))}</span>
-      <div class="row">${!active(d) ? action("replay", "delivery", "一起复测") : ""}
-      <a class="btn" download href="/api/${url()}/${final.id}/patch">${icon("download")}整合补丁</a></div></div>` : ""}
-    </section>`;
+const roleIcon = { lead: "team", dev: "code", review: "review", integration: "branch" };
+const hasWorkspace = (row) => row.role !== "integration" && !row.reused_candidate;
+function agentMessage(a) {
+  const name = esc(a.name),
+    brief = a.candidate;
+  const count = a.commands.filter((c) => !c.peer).length;
+  const commands = a.peers?.length ? "受控测试 · " + count + " 条命令" : count ? count + " 条命令" : "沙盒";
+  const busy = pending(a),
+    cmd = a.commands.findLast((c) => c.state === "running");
+  const state = busy ? a.state : a.verdict || a.state;
+  const focus = a.focus || a.direction || (a.role === "dev" && a.goal !== run.spec.goal ? a.goal : "");
+  const note =
+    a.error ||
+    a.answer ||
+    (a.reused_candidate
+      ? "沿用原候选提交进行复验。"
+      : a.role === "integration" && brief
+        ? brief.stat
+        : busy
+          ? cmd?.label || cmd?.command?.split("\n")[0] || (state === "waiting" ? "等待执行" : "正在处理…")
+          : "");
+  const decisions = (a.decisions || [])
+    .map(({ request, result }) => {
+      const kind = { dispatch: "派发", retry: "返工", integrate: "整合", verify: "提交验收" }[request.kind];
+      const task = result.task || result.id || request.task;
+      return `<button class="decide" data-act="agent" data-id="${esc(byId(task)?.id || a.id)}">
+      ${icon("branch")}<b>${esc(kind)} ${esc(task)}</b><span>${esc(result.error || request.goal || request.direction || request.tasks?.join("、") || result.sha)}</span>${icon("more")}</button>`;
+    })
+    .join("");
+  const identity = a.model
+    ? `<span class="identity">${esc(a.model)}${a.effort ? " · " + esc(efforts[a.effort] || a.effort) : ""}</span>`
+    : "";
+  return `<article class="reply" id="reply-${a.id}">
+    <button class="avatar ${a.role}" data-act="agent" data-id="${a.id}" aria-label="查看${name}">${icon(roleIcon[a.role])}</button>
+    <div class="replyBody">
+      <div class="author"><button data-act="agent" data-id="${a.id}">${name}</button>
+        ${state !== "completed" ? badge(state) : ""}${identity}
+        <time>${a.started ? shortTime(a.ended || a.started) : ""}</time>
+      </div>
+      ${focus ? `<button class="focus" data-act="agent" data-id="${a.id}">${esc(focus)}</button>` : ""}
+      ${decisions ? `<div class="decisions">${decisions}</div>` : ""}
+      <div class="${a.error ? "trouble" : busy ? "working" : ""}">${message(a.id, note)}</div>
+      ${
+        a.peers?.length
+          ? `<div class="reviewers">${a.peers
+              .map(
+                (p, i) => `<button data-act="workspace" data-id="${contextKey(a, p)}">
+        ${icon("box")}验收人 ${i + 1} · ${esc(stateNames[pending(p) ? p.state : p.verdict || p.state])}</button>`,
+              )
+              .join("")}</div>`
+          : ""
+      }
+      <div class="replyTools">
+        ${hasWorkspace(a) ? `<button data-act="workspace" data-id="${a.id}">${icon("terminal")}${commands}</button>` : ""}
+        ${brief ? `<button data-act="changes" data-id="${a.id}">${icon("branch")}${esc(brief.sha.slice(0, 8))}</button>` : ""}
+        <button data-act="agent" data-id="${a.id}">${icon("files")}详情</button>
+        ${a.instruction_sha256 || a.thread ? `<button data-act="context" data-id="${a.id}">${icon("layers")}上下文</button>` : ""}
+        ${a.answer ? `<button data-act="clipboard" data-id="${a.id}" aria-label="复制回复" title="复制回复">${icon("copy")}</button>` : ""}
+      </div>
+    </div>
+  </article>`;
 }
-function drawRun() {
+const atEnd = () => transcript.scrollHeight - transcript.scrollTop - transcript.clientHeight < 68;
+transcript.onscroll = () => ($("#toBottom").hidden = atEnd());
+function drawConversation(changed = false, keep = false) {
+  const stick = changed || (!keep && atEnd()),
+    offset = transcript.scrollTop;
   const d = run,
-    main = $("#run");
-  if (!d) {
-    main.innerHTML = `<div class="box empty">${icon("layers")}<h2>${esc(current().name)}</h2><p>从固定提交出发，让多个 Codex 并行开发，再由独立会话验收每一份候选。</p><button data-act="new" class="primary">${icon("plus")}发起第一次实验</button></div>`;
-    return;
-  }
-  const title = subject(d),
-    spec = d.spec;
-  const errors = d.agents.filter((a) => a.error && a.error !== d.error);
-  const originalTitle = title.replace(/^接续修复 · /, "");
-  const desc = !d.replay && spec.goal.startsWith(originalTitle)
-    ? spec.goal.slice(originalTitle.length).replace(/^。/, "") : spec.goal;
-  const next = list.find((r) => r.continued_from === d.id);
-  const limit = spec.review_minutes != null
-    ? "原开发时限 " + dur(spec.minutes * 60) + (spec.reviewers ? "　原验收时限 " + dur(spec.review_minutes * 60) : "")
-    : spec.minutes == null ? "本轮不限时" : "整轮总时限 " + dur(spec.minutes * 60);
-  main.innerHTML = `<div class="row crumb">研发实验 <span>/</span> ${mono("#" + d.id.slice(0, 7))} ${badge(d.state)}</div>
-    <div class="line head"><div class="headBody"><h1>${esc(title)}</h1>
-     <div class="row subhead"><span class="row">${icon("branch")} 基线 ${mono(d.base.slice(0, 9))}</span><span>${stamp(d.created)} 启动</span><span>${d.replay ? "仅验收" : (spec.coordinated ? "主 Agent 协调 · 最多 " : "") + spec.developers + " 个开发 · 最多 " + spec.reviewers + " 份提交同时验收"}</span></div></div>
-     <div class="row">${active(d) && !d.drain ? `<button class="warn" data-act="drain">${icon("stop")}排空</button>` : ""}
-     ${d.can_continue ? `<button class="primary" data-act="continue">${spec.coordinated ? "接续未完成任务" : "继续修复"}</button>` : ""}
-     <button data-act="copy">${icon("loop")}沿用配置</button></div></div>
-    ${desc ? `<p class="desc">${esc(desc)}</p>` : ""}
-    ${d.replay ? `<p class="note">来自 ${action("open", d.replay.run, "实验 #" + d.replay.run.slice(0, 7))} · ${d.replay.agent === "delivery" ? "整合版本及各来源提交" : esc(d.replay.agent)}</p>` : ""}
-    ${d.delivery_base ? `<p class="note">本轮开发和验收基线来自 lab/delivery ${mono(d.delivery_base.slice(0, 12))}</p>` : ""}
-    ${d.continued_from ? `<p class="note">接续自 ${action("open", d.continued_from, "实验 #" + d.continued_from.slice(0, 7))}。</p>` : ""}
-    ${next ? `<p class="note">${action("open", next.id, "查看后续修复 #" + next.id.slice(0, 7))}</p>` : ""}
-    ${d.ended || spec.minutes != null ? `<p class="note">${esc(limit)}</p>` : ""}
-    ${d.spent && d.ended && !d.replay ? `<p class="note">累计开发 ${dur(d.spent.dev)}　累计验收 ${dur(d.spent.review)}　两者可能同时进行</p>` : ""}
-    ${d.error ? `<p class="info error">${esc(d.error)}</p>` : ""}
-    ${errors.map((a) => `<div class="info error">${esc(a.name)}　${esc(a.error)}</div>`).join("")}
-    ${stats(d)}${coordination(d)}${timeline(d)}${tabs(d)}
-    <p class="note">点击时间线查看会话输出和用量。验收通过的候选仍需人工决定是否合入。</p>`;
-}
-
-function panel(title, html, drawer = false) {
-  $panel.className = drawer ? "drawer" : "";
-  $panel.innerHTML = `<div class="line dialogHead"><h2>${esc(title)}</h2><button data-act="close" aria-label="关闭" class="ghost">${icon("close")}</button></div>
-    <div class="dialogBody">${html}<p id="panelError" class="error info" hidden></p></div>`;
-  if (!$panel.open) $panel.showModal();
-  $panel.scrollTop = 0;
-}
-const footer = (label, danger = false) =>
-  `<div class="row footer"><button type="button" data-act="close">取消</button><button class="${danger ? "warn" : "primary"}" type="submit">${label}</button></div>`;
-const field = (k, label, value, min, max) =>
-  `<label class="field">${label}<input name="${k}" type="number" required min="${min}" max="${max}" value="${value}"></label>`;
-const timeField = (minutes) =>
-  `<label class="field">整轮总时限（分钟，可选）<input name="minutes" type="number" min="1" value="${esc(minutes ?? "")}" placeholder="留空不限时"></label>`;
-const kv = (k, v) => `<div class="line kv"><span>${k}</span>${v}</div>`;
-const roles = {
-  lead: "主 Agent",
-  dev: "开发 Agent",
-  review: "单项验收",
-  integrated_review: "整体验收",
-};
-const roleOf = (row) => row.integrated ? "integrated_review" : row.role;
-const contextKey = (a, actor) => a.id + (a === actor ? "" : "/" + actor.id);
-const modelLabel = (choice) => [choice?.model || "未记录", choice?.effort || "未记录"].map(esc).join(" · ");
-function choiceOptions(values, selected) {
-  return [...new Set([...values, selected].filter(Boolean))].map(v =>
-    `<option value="${esc(v)}" ${selected === v ? "selected" : ""}>${esc(v)}</option>`).join("");
-}
-function roleFields(values) {
-  const models = [...Object.keys(cfg.models), ...Object.values(values).map(v => v.model)];
-  return `<div class="roleGrid">
-    <div class="roleLabels"><span>角色</span><span>模型</span><span>推理强度</span></div>
-    ${Object.entries(roles).map(([role, label]) => {
-      const v = values[role];
-      return `<div class="roleChoice" data-role="${role}">
-        <span>${label}</span>
-        <label class="field"><select aria-label="${label}模型" data-value="model">${choiceOptions(models, v.model)}</select></label>
-        <label class="field"><select aria-label="${label}推理强度" data-value="effort">${choiceOptions(cfg.models[v.model] || cfg.efforts, v.effort)}</select></label>
-      </div>`;
-    }).join("")}</div>`;
-}
-function roleEditor(values) {
-  return `<details class="roleEditor"><summary>模型与推理强度<span>按角色调整</span></summary>
-    ${roleFields(values || current().role_models)}
-    <div class="line"><small>仅用于此次实验</small><button class="link" type="button" data-act="project-models">使用项目默认值</button></div></details>`;
-}
-function modelSettings() {
-  const p = current();
-  panel("模型与推理强度", `<form data-form="models">
-    <div class="line"><strong>${esc(p.name)}</strong><button class="link" type="button" data-act="default-models">恢复推荐值</button></div>
-    ${roleFields(p.role_models)}
-    <p class="note">保存后用于此项目的新实验。已启动的会话保持原配置。接续与复测默认沿用原实验，可在启动前调整。</p>
-    ${footer("保存项目默认值")}</form>`);
-}
-$panel.addEventListener("change", ev => {
-  if (!ev.target.matches('[data-value="model"]')) return;
-  const effort = ev.target.closest(".roleChoice").querySelector('[data-value="effort"]');
-  const levels = cfg.models[ev.target.value] || cfg.efforts;
-  effort.innerHTML = choiceOptions(levels, levels.includes(effort.value) ? effort.value : levels.at(-1));
-});
-function selectedModels(form) {
-  return Object.fromEntries([...form.querySelectorAll(".roleChoice")].map(row => [
-    row.dataset.role, {model: row.querySelector('[data-value="model"]').value,
-      effort: row.querySelector('[data-value="effort"]').value}
-  ]));
-}
-function contextButton(row, actor) {
-  return `<div class="contextEntry">
-    <div><small>模型与推理 · Codex 回执</small><div>${modelLabel(actor)}</div></div>
-    <button data-act="context" data-id="${esc(contextKey(row, actor))}">${icon("layers")}上下文与 AGENTS.md</button>
-    </div>`;
-}
-function contextTable(agents) {
-  return `<div class="contextTable">${table(["会话", "角色", "请求模型 · 强度", "Codex 回执", "查看"],
-    agents.map(({row, actor}) => `<tr><td>${action("agent", row.id, esc(actor.id))}</td>
-      <td>${roles[roleOf(row)]}</td><td>${modelLabel(actor.requested)}</td><td>${modelLabel(actor)}</td>
-      <td>${action("context", contextKey(row, actor), "上下文与 AGENTS.md")}</td></tr>`).join(""))}</div>`;
-}
-async function showContext(key) {
-  const [id, peer] = key.split("/");
-  const origin = run.id;
-  const data = await api(`${url()}/${id}/context` + (peer ? "?peer=" + encodeURIComponent(peer) : ""));
-  if (run?.id !== origin) return;
-  const detail = data.actual;
-  const changed = ["model", "effort"].some(k => data.requested?.[k] && detail[k] && data.requested[k] !== detail[k]);
-  const attachments = Object.entries(data.attachments || {});
-  const doc = d => `<details class="doc"><summary>${mono(d.path)}<span>${d.loaded ? "Codex 已加载" : d.origin || "未归档"}</span></summary>
-    ${d.alias ? kv("挂载别名", mono(d.alias)) : ""}
-    ${d.revision ? kv("对应提交", mono(d.revision.slice(0, 12))) : ""}
-    ${d.sha256 ? kv("SHA-256", mono(d.sha256)) : ""}
-    ${d.notice ? `<p class="info error">${esc(d.notice)}</p>` : `<pre>${esc(d.content)}</pre>`}
-  </details>`;
-  panel(roles[data.role] + " · " + data.id, `
-    <div class="line">${action("agent", id, "← 会话详情")} <span class="small">${data.resumed ? "恢复原会话" : "本次会话"}</span></div>
-    ${kv("请求模型 · 推理", mono(data.requested?.model || "未记录") + " " + mono(data.requested?.effort || "未记录"))}
-    ${kv("Codex 回执", mono(detail.model || "未记录") + " " + mono(detail.effort || "未记录"))}
-    ${detail.reported_by ? kv("回执来源", mono(detail.reported_by)) : ""}
-    ${changed || detail.rerouted_from ? '<p class="info error">运行回执与请求配置存在差异，请核对实际使用的模型。</p>' : ""}
-    <h3>项目规范 · AGENTS.md</h3>
-    <p class="note">${data.snapshot ? "本次分配的文件快照。" : "根据原提交与归档资料还原。"}工作区和挂载文件可供读取，加载状态以 Codex 回执为准。</p>
-    ${data.documents.map(doc).join("") || '<p class="muted">没有可核对的项目规范文件。</p>'}
-    ${data.instruction_sources.length ? `<details><summary>Codex 报告的指令来源</summary><pre>${esc(data.instruction_sources.join("\n"))}</pre></details>` : ""}
-    <h3>本次注入的上下文</h3>
-    <p class="note">以下是框架发送的本次输入。历史对话和运行时读取的文件内容不在此列。</p>
-    ${data.recovery ? `<details><summary>恢复前的核对指令</summary><pre>${esc(data.recovery)}</pre></details>` : ""}
-    ${data.prompt != null ? `<pre class="inputText">${esc(data.prompt)}</pre>` : '<p class="muted">没有保存本次输入。</p>'}
-    ${data.sha256 ? kv("输入 SHA-256", mono(data.sha256)) : ""}
-    ${attachments.length ? `<details><summary>交接附件 · ${attachments.length} 份</summary><pre>${esc(attachments.map(([name, digest]) => name + "  " + digest).join("\n"))}</pre></details>` : ""}`, true);
-}
-
-function configure() {
-  const p = current();
-  panel(
-    "项目资源",
-    `<h3>${esc(p.name)}</h3><p class="muted">${esc(p.repo)}</p>
-    ${kv("源码仓库 HEAD", mono(p.revision?.slice(0, 12) || "不可用"))}
-    ${kv("lab/delivery", p.delivery ? mono(p.delivery.slice(0, 12)) : "尚无交付")}${kv("默认模型", action("models", "", "按角色调整"))}
-    ${kv("开发工作区", mono(p.pod_development ? "K8s · 每会话独立 Pod" : "本机 · Bubblewrap"))}
-    ${p.pod_development ? kv("开发 Pod", mono(`${cfg.pod_cpu} 核 · ${cfg.pod_memory / 1024} GiB`)) : ""}
-    ${p.check_resources ? kv("Pod 验收", mono(`${p.check_resources.cpu} 核 · ${p.check_resources.memory / 1024} GiB`)) : ""}
-    ${kv("远端计算", p.pool || p.pod_development ? mono("OpenSandbox · " + (p.pod_development ? "按需创建" : p.pool) + " · 上限 " + cfg.pool_slots) : "未启用")}
-    <h3>项目约定</h3><p class="muted">${esc(p.brief)}</p>
-    <h3>只读资源</h3>${
-      Object.entries(p.resources)
-        .map(
-          ([name, r]) => `<div class="kv">
-       <div class="line">${mono("/refs/" + name)} ${badge(r.exists ? "completed" : "failed", r.exists ? "已找到" : "未找到")}</div>
-       <small>${esc(r.path)}</small></div>`,
-        )
-        .join("") || "<small>无外部资源</small>"
+    next = list.find((x) => x.continued_from === d.id);
+  const earlier = d.continued_from || d.replay?.run;
+  const rows = d.agents.filter((a, i) => pending(a) || i >= d.agents.length - windowSize);
+  const hidden = d.agents.length - rows.length;
+  const summary = [titles[modeOf(d.spec)], stamp(d.created), dur((d.ended || time()) - d.created)];
+  const final = byId(d.integration);
+  const title = d.replay ? "独立复测" : summary[0];
+  markup(
+    $("#messages"),
+    `<div class="dateLine">${title} · ${summary[1]}${earlier ? action("open", earlier, "查看上一轮") : ""}</div>
+    <div class="userMessage">${message("goal", d.spec.goal, 210)}</div>
+    ${hidden ? `<button class="earlier" data-act="earlier">加载更早的消息 · 还有 ${hidden} 条</button>` : ""}
+    ${rows.map(agentMessage).join("")}
+    ${!rows.length && active(d) ? '<p class="working">正在准备工作区…</p>' : ""}
+    ${d.error ? `<div class="info error">${esc(d.error)}</div>` : ""}
+    ${
+      final?.candidate
+        ? `<div class="delivery line"><span>${icon("check")} 整体验收通过 · ${mono(final.candidate.sha.slice(0, 9))}</span>
+      <a class="btn" download href="/api/${url()}/${final.id}/patch">${icon("download")}整合补丁</a></div>`
+        : ""
     }
-    <h3>固定测试</h3><p class="muted">${esc(p.checks.join(" · ") || "当前项目由独立 Codex 自选测试。")}</p>
-    <div class="info">项目目录、测试命令和资源授权由本机配置文件管理。一次实验只使用一个固定的 Git 提交，工作区里没有提交的改动不参与实验。</div>`,
-    true,
+    ${next ? action("open", next.id, "查看接续会话 →") : ""}`,
   );
+  const usage = d.agents.reduce(
+    (n, a) => n + (a.usage?.input_tokens || 0) + (a.usage?.output_tokens || 0),
+    0,
+  );
+  markup(
+    $("#runActions"),
+    `<div class="actionBar">
+    <button class="ghost" data-act="report">${badge(d.state)}<span>${summary[2]}</span>${usage ? `<span class="tokens">${fmt(usage)} tokens</span>` : ""}${icon("more")}</button>
+    <div class="spacer"></div>
+    ${active(d) && !d.drain ? `<button class="warn" data-act="drain">${icon("stop")}排空</button>` : ""}
+    ${d.can_continue ? `<button class="primary" data-act="continue">${icon("play")}${d.spec.coordinated ? "接续任务" : "继续修复"}</button>` : ""}
+    <button data-act="copy">${icon("loop")}沿用配置</button></div>`,
+  );
+  transcript.scrollTop = stick ? transcript.scrollHeight : offset;
+  transcript.onscroll();
 }
-function launch(copy) {
-  const p = current(),
-    base = copy ? run.spec : {};
-  if (!p.revision && !copy) throw Error(p.error || "项目不可用");
-  requestToken = crypto.randomUUID();
-  const revision = p.delivery || (copy ? run.base : p.revision);
+function report() {
+  const s = run.spec;
+  const desc = [
+    stamp(run.created),
+    run.replay ? "独立复测" : titles[modeOf(s)],
+    s.developers + " 开发",
+    s.reviewers + " 验收",
+    s.slots + " 沙盒",
+    s.minutes ? s.minutes + (s.reviewers ? s.review_minutes || 0 : 0) + " 分钟" : "不限时",
+  ];
   panel(
-    copy ? "沿用实验配置" : "新建实验",
-    `<form data-form="launch">
- <div class="line"><h3>${esc(p.name)}</h3><div class="row small">${icon("branch")}${p.delivery ? "已验收基线" : "固定基线"} ${mono(revision.slice(0, 10))}</div></div>
- <input type="hidden" name="revision" value="${esc(revision)}">
- <div class="info">${esc(p.brief.split("\n")[0])}</div>
- ${p.pod_development ? '<p class="note">每个开发会话使用独立的 OpenSandbox Pod。开发池最多接受 ' + cfg.pool_slots + ' 个请求，实际并行数取决于 Kubernetes 可用资源。' + (p.check_resources && !p.parallel_review ? '每份候选在独立 Pod 内完成受控测试和自主验收。' : '') + '</p>' : ""}
- ${p.check_suites?.length ? `<label class="field">验收附加测试
- <select name="check_suite">
-   <option value="">仅运行固定测试</option>
-   ${p.check_suites.map((name) => `<option value="${esc(name)}" ${base.check_suite === name ? "selected" : ""}>${esc(name)}</option>`).join("")}
- </select></label>` : ""}
- <label class="field">协作方式
- <select name="coordinated"><option value="false">独立探索 · 分别提交候选</option>
- <option value="true" ${base.coordinated ? "selected" : ""}>主 Agent 协调 · 自主分工、整合并复验</option></select></label>
- <label class="field">研发目标<textarea required maxlength="4000" name="goal" placeholder="本轮需要探索、修复或验证什么？">${esc(base.goal || "")}</textarea></label>
- <div class="fields">
- ${field("developers", "并行开发上限", base.developers ?? Math.min(2, cfg.max_agents), 1, cfg.max_agents)}
- ${field("reviewers", "并行验收提交数", base.reviewers ?? 1, 0, cfg.max_agents)}
- ${field("slots", "本轮沙箱总上限", base.slots ?? (p.pod_development ? cfg.max_slots : Math.min(4, cfg.max_slots)), 1, cfg.max_slots)}
- ${field("per_agent", "每个 Agent 沙箱上限", base.per_agent ?? Math.min(2, cfg.max_slots), 1, Math.min(cfg.max_slots, 16))}
- </div>
- ${timeField(base.reviewers && base.review_minutes != null ? base.minutes + base.review_minutes : base.minutes)}
- ${p.parallel_review ? '<p class="note">单项和返工由 2 名 Agent 验收，整合版本由 3 名 Agent 验收。每人独占一个 Pod，复用同一份构建和受控测试结果。</p>' : ""}
- <p class="note">留空不限时，可随时排空。填写后从启动起统一计时，包含准备和排队。主 Agent 自行安排开发、返工、整合和验收。首次退回自动修一次，再次退回由主 Agent 决定。独立探索会持续自动返工，可将验收上限设为 0。使用本机已登录的 Codex，会产生实际用量。</p>
- ${roleEditor(copy ? run.settings.role_models : null)}
- ${footer("启动实验")}</form>`,
+    "会话详情",
+    `<div class="line">${mono("#" + run.id.slice(0, 8))} ${badge(run.state)}</div>
+    <p class="note">${desc.map(esc).join(" · ")}<br>基线 ${mono(run.base.slice(0, 12))} ${run.delivery_base ? "来自 lab/delivery" : ""}</p>
+    ${stats(run)}${coordination(run)}${timeline(run)}
+    <div id="reportTabs">${tabs(run)}</div>
+    ${run.spent ? `<p class="note">累计开发 ${dur(run.spent.dev)}　累计验收 ${dur(run.spent.review)}，时间可能重叠。</p>` : ""}`,
   );
-  $panel.querySelector("textarea").focus();
+  $panel.classList.add("report");
 }
-function agentDetail(id) {
-  const a = byId(id),
-    u = a.usage,
-    rev = a.role === "review",
-    hash = a.candidate?.sha || a.sha;
-  const linked = rev && !run.replay ? byId(a.candidate_of) : run.agents.findLast((r) => r.candidate_of === id);
-  const text = (k, v) => (v ? `<h3>${k}</h3><p>${esc(v)}</p>` : "");
-  panel(
-    a.name + " · 会话详情",
-    `<div class="line">${badge(a.verdict || a.state)}
-    <span class="small">${stamp(a.started || run.created)}　${dur(a.started ? (a.ended || time()) - a.started : null)}</span></div>
-   ${a.role !== "integration" && !a.peers && !a.reused_candidate && (a.thread || a.instruction_sha256) ? contextButton(a, a) : ""}
-   ${a.reused_candidate ? '<p class="note">复验沿用原提交，本轮未新增开发会话。</p>' : ""}
-   ${a.port ? kv("原任务提交", mono(a.port.original.slice(0, 12))) + kv("合并至交付基线", mono(a.port.baseline.slice(0, 12))) + (a.port.conflicts.length ? kv("需解决的冲突", esc(a.port.conflicts.join("、"))) : "") : ""}
-   ${a.base ? kv(rev ? "验收基线" : "起始提交", mono(a.base.slice(0, 12))) : ""}
-   ${hash ? kv("候选版本", mono(hash.slice(0, 12))) : ""}
-   ${linked ? kv("关联会话", action("agent", linked.id, linked.name + " ↗")) : ""}
-   ${a.thread ? kv("Codex 会话", mono(a.thread)) : ""}
-   ${a.continued_task ? kv("接续任务", action("open", a.continued_task.run, "实验 #" + a.continued_task.run.slice(0, 7) + " · " + esc(a.continued_task.task))) : ""}
-   ${a.recovered_from ? kv("会话来源", "旧临时会话已结束，按提交和开发报告重建") :
-     a.resumed_thread ? kv("会话来源", "已恢复原开发会话") : ""}
-   ${a.turn ? kv("本轮对话", mono(a.turn)) : ""}
-   ${(a.feedback || []).map((f, i) => kv("退回 " + (i + 1),
-     (f.run === run.id ? action("agent", f.review, "查看验收") : action("open", f.run, "实验 #" + f.run.slice(0, 7))) +
-     " · " + mono(f.sha.slice(0, 9)) + " · " + esc(Object.keys(f.files).join("、") || "复现说明"))).join("")}
-   ${a.executor ? kv(a.peers ? "受控测试 Pod" : "Kubernetes Pod", mono(a.executor.pod)) +
-     (a.executor.node ? kv("Kubernetes 节点", mono(a.executor.node)) : "") +
-     kv("Pod UID", mono(a.executor.uid)) +
-     kv("执行器镜像", mono(a.executor.image)) +
-     (a.executor.inputs?.readonly ? kv("已核验只读输入", fmt(a.executor.inputs.submodules) + " 个子模块 · " +
-       fmt(a.executor.inputs.lfs) + " 个 LFS 文件 · " + fmt(Math.round(a.executor.inputs.bytes / 1048576)) + " MiB") : "") +
-     (rev ? kv("只读挂载", a.executor.readonly ? "核对通过" : "尚未核对") : kv("工作区标记", a.executor.markers_verified ? "核对通过" : "尚未核对")) +
-     (a.executor.tree ? kv("交付 Git 树", mono(a.executor.tree.slice(0, 12))) : "") : ""}
-   ${u ? kv("输入 / 输出 Token", mono(fmt(u.input_tokens) + " / " + fmt(u.output_tokens))) + kv("其中缓存输入", mono(fmt(u.cached_input_tokens))) : '<p class="note">暂无完整用量</p>'}
-   ${a.executor?.inputs?.probe ? `<details><summary>只读资源核验</summary><pre>${esc(a.executor.inputs.probe)}</pre></details>` : ""}
-   ${a.executor?.before_commit ? `<details><summary>提交前测试和 Git 钩子</summary><pre>${esc(a.executor.before_commit + "\n" + (a.executor.commit_log || ""))}</pre></details>` : ""}
-   ${text("分配目标", a.goal)}
-   ${text("本次修复建议", a.direction)}
-   ${a.sources?.length ? kv("来源", a.sources.map((id) => a.sources_run && a.sources_run !== run.id ? action("open", a.sources_run, "实验 #" + a.sources_run.slice(0, 7) + " · " + esc(id)) : action("agent", id, esc(byId(id)?.name || id))).join("　")) : ""}
-   ${(a.decisions || []).map(({request: req, result}) => {
-     const label = { dispatch: "派发任务", retry: "再修一版", integrate: "整合", verify: "整体验收" }[req.kind];
-     return text(label + " " + (result.task || result.id || ""), result.error || req.direction || req.goal || req.tasks?.join("、") || result.sha);
-   }).join("")}
-   ${text("研究方向", a.focus)}${text("异常信息", a.error)}
-   ${
-     a.candidate
-       ? `<h3>代码修改</h3><div class="line"><p>${esc(a.candidate.stat)}</p><a class="btn" download href="/api/${url()}/${a.id}/patch">${icon("download")}补丁</a></div>
-       <p class="muted">${esc(a.candidate.files.join("\n"))}</p>`
-       : ""
-   }
-   ${rev && run.spec.check_suite ? kv("验收附加测试", mono(run.spec.check_suite)) : ""}
-   ${checks(a).length ? `<h3>同条件测试结果</h3><div class="box">${table(["测试项", "基线", "候选", "变化"], a.checks.map((c) => `<tr><td>${esc(c.name)}</td><td>${codeStatus(c.base)} ${baselineLink(a.baseline_sources?.[c.name])}</td><td>${codeStatus(c.candidate)}</td><td>${compare(c)}</td></tr>`).join(""))}</div>` : ""}
-   ${(a.peers || []).map((p) => `<details><summary>${esc(p.id)} · ${badge(p.state === "completed" ? p.verdict : p.state)}</summary>
-     ${contextButton(a, p)}
-     ${kv("验收重点", esc(p.focus))}
-     ${p.thread ? kv("Codex 会话", mono(p.thread)) : ""}
-     ${p.executor ? kv("独立 Pod", mono(p.executor.pod)) + kv("所在节点", mono(p.executor.node)) + kv("Pod UID", mono(p.executor.uid)) : ""}
-     ${p.usage ? kv("输入 / 输出 Token", mono(fmt(p.usage.input_tokens) + " / " + fmt(p.usage.output_tokens))) : ""}
-     ${text("结论", p.answer)}${text("复现方法", p.reproduction)}${text("异常信息", p.error || p.attachment_error)}</details>`).join("")}
-   ${text(rev ? "独立验收报告" : a.role === "lead" ? "协调说明" : "开发报告", a.answer)}${text("复现方法", a.reproduction)}
-   <h3>作业记录 · ${a.commands.length}</h3>
-   ${a.commands
-     .map(
-       (
-         c,
-       ) => `<button class="cmd" data-act="cmd" data-id="${id}-${c.id}"><span class="small">#${c.id}</span><code>${esc(c.label || c.command.split("\n")[0])}</code><small>${esc(c.peer || jobKind(c.kind))}</small>
-   ${badge(c.state, c.exit == null ? null : "退出 " + c.exit)}${icon("more")}</button>`,
-     )
-     .join("")}`,
-    true,
-  );
-}
-function testTimings(data) {
-  const rows = data.test_timings || [];
-  const error = data.timing_error ? kv("耗时记录不完整", esc(data.timing_error)) : "";
-  if (!rows.length) return error;
-  const labels = { passed: "通过", failed: "失败", skipped: "跳过", partial: "日志" };
-  const sorted = [...rows].sort((a, b) => b.seconds - a.seconds);
-  const details = sorted.map((r) =>
-    `${r.seconds.toFixed(3).padStart(9)} s  ${labels[r.status] || r.status}  ${r.suite}  ${r.name}`
-  );
-  return error + `<details><summary>逐项测试耗时 · ${rows.length} 项，最长 ${sorted[0].seconds.toFixed(2)} 秒</summary><pre>${esc(details.join("\n"))}</pre></details>`;
-}
-async function commandDetail(id) {
-  const [agent, i] = id.split("-");
-  const data = await api(`${url()}/${agent}/commands/${i}`);
-  const c = data.meta;
-  panel(
-    byId(agent).name + " · 作业 #" + i,
-    `<div class="line">${action("agent", agent, icon("back") + " 会话详情")}${badge(c.state, c.exit == null ? null : "退出码 " + c.exit)}</div>
- ${kv("执行环境", mono(c.kind === "pod" ? "K8s · exec-server" : jobKind(c.kind)))}
- ${c.job ? kv("历史作业", mono(c.job)) + (c.rollout ? kv("执行 ID", mono(c.rollout)) : "") : c.sandbox ? kv("沙箱 ID", mono(c.sandbox)) : ""}
- ${kv("等待时间", mono(((c.started || c.ended || time()) - c.queued).toFixed(2) + " s"))}
- ${kv("执行时间", mono(c.started ? ((c.ended || time()) - c.started).toFixed(2) + " s" : "—"))}
- ${c.ccache_entries != null ? kv("本次更新的 ccache 条目", mono(fmt(c.ccache_entries))) : ""}
- ${c.ccache_error ? kv("ccache 更新失败", esc(c.ccache_error)) : ""}
- ${testTimings(data)}
- <h3>命令</h3><pre>${esc(data.command || c.command)}</pre><h3>输出</h3><pre>${esc(c.error || data.output || "无输出")}</pre>`,
-    true,
-  );
-}
-document.addEventListener("click", async (ev) => {
-  const target = ev.target.closest("[data-act]");
-  if (!target) return;
-  const { act, id } = target.dataset;
+
+async function readDetails(id, tail = id ? windowSize : null) {
+  if (tail === windowSize ? !byId(id)?.deferred : !run.agents.some((a) => a.deferred)) return true;
+  const source = run.id;
+  const n = ++lastRequest;
+  refreshing = true;
   try {
+    const data = await session(source, tail, id);
+    if (lastRequest !== n || run?.id !== source) return false;
+    // Opening a different historical message must not discard the selected sandbox.
+    const pinned = byId(workspace.split("/")[0]);
+    if (pinned && !pinned.deferred) {
+      const item = data.agents.find((a) => a.id === pinned.id && a.deferred);
+      if (item) Object.assign(item, pinned, { deferred: false });
+    }
+    run = data;
+    return true;
+  } finally {
+    if (n === lastRequest) refreshing = false;
+  }
+}
+
+function setRail(open) {
+  layout.classList.toggle(mobile.matches ? "showRail" : "hideRail", mobile.matches ? open : !open);
+  if (open && matchMedia("(max-width: 1100px)").matches) toggleDock(false);
+}
+function hideOverlays() {
+  layout.classList.remove("showRail");
+  toggleDock(false);
+}
+function setGoal(text) {
+  goal.value = draft().text = text;
+  goal.focus();
+  resizeGoal();
+}
+
+document.addEventListener("click", async (e) => {
+  const button = e.target.closest("[data-act]");
+  if (!button) return;
+  const { act, id } = button.dataset;
+  try {
+    if (act === "rail") return setRail(button.id === "openRail");
+    if (act === "close") return $panel.close();
+    if (act === "dismiss") return hideOverlays();
+    if (!cfg) return refresh(true);
     switch (act) {
-      case "close":
-        $panel.close();
+      case "new":
+        if (!run && !sending && !draft().text.trim()) drafts.delete(project);
+        await navigate();
+        goal.focus();
+        break;
+      case "copy": {
+        const s = run.spec;
+        const h = Object.fromEntries(Object.keys(current().harness).map((k) => [k, s[k] ?? null]));
+        h.coordinated = !!s.coordinated;
+        if (s.review_minutes && s.reviewers) h.minutes = (s.minutes || 0) + s.review_minutes;
+        drafts.set(project, {
+          text: s.goal,
+          revision: run.base,
+          harness: h,
+          models: { ...current().role_models, ...run.settings.role_models },
+        });
+        await navigate();
+        goal.focus();
+        break;
+      }
+      case "starter":
+        setGoal(prompts[id]);
+        break;
+      case "open":
+        await navigate(id);
+        break;
+      case "latest":
+        transcript.scrollTop = transcript.scrollHeight;
+        break;
+      case "earlier": {
+        const pos = transcript.scrollHeight - transcript.scrollTop;
+        if (!(await readDetails(workspace, windowSize + batch))) break;
+        windowSize += batch;
+        drawConversation(false, true);
+        transcript.scrollTop = transcript.scrollHeight - pos;
+        break;
+      }
+      case "more":
+        if (expanded.has(id)) expanded.delete(id);
+        else expanded.add(id);
+        drawConversation(false, true);
+        break;
+      case "clipboard":
+        await navigator.clipboard.writeText(byId(id).answer);
+        notify("已复制回复");
+        break;
+      case "preferences":
+        preferences(id);
         break;
       case "models":
-        modelSettings();
+        preferences("models");
         break;
-      case "default-models":
+      case "options":
+        optionsDialog(id);
+        break;
       case "project-models":
-        $panel.querySelector(".roleGrid").outerHTML = roleFields(act === "default-models" ? cfg.defaults : current().role_models);
+      case "default-models":
+        $panel.querySelector(".roleGrid").outerHTML = roleFields(
+          act === "default-models" ? cfg.defaults : current().role_models,
+        );
+        break;
+      case "dock":
+        toggleDock($("#dock").hidden);
+        break;
+      case "inspect":
+        openInspector(id);
+        break;
+      case "workspace":
+        openInspector("sandbox", id);
+        break;
+      case "changes":
+        openInspector("changes", id);
+        break;
+      case "output":
+        await commandOutput(id);
+        break;
+      case "back":
+        inspectCommand = "";
+        drawDock();
+        break;
+      case "report":
+        if (await readDetails()) {
+          tab = "candidates";
+          report();
+        }
+        break;
+      case "tab":
+        tab = id;
+        $("#reportTabs").innerHTML = tabs(run);
+        break;
+      case "agent":
+        if (await readDetails(id)) agentDetail(id);
         break;
       case "context":
         await showContext(id);
         break;
-      case "config":
-      case "new":
-      case "copy":
-        cfg = await api("projects");
-        if (act === "config") configure();
-        else launch(act === "copy");
-        break;
-      case "open":
-        selected = id;
-        $panel.close();
-        await refresh(true);
-        break;
-      case "tab":
-        tab = id;
-        drawRun();
-        break;
-      case "agent":
-        agentDetail(id);
-        break;
       case "cmd":
         await commandDetail(id);
         break;
+      case "continue":
       case "drain":
-        panel(
-          "排空本轮实验",
-          `<form data-form="drain"><p>停止启动新会话和新沙箱，已在执行的命令继续收尾。不会合入或删除代码。本轮排空后可另开复测。</p>${footer("确认排空", true)}</form>`,
-        );
-        break;
-      case "continue": {
-        requestToken = crypto.randomUUID();
-        const minutes = run.spec.reviewers && run.spec.review_minutes != null
-          ? (run.spec.minutes ?? 0) + run.spec.review_minutes : run.spec.minutes;
-        const limit = timeField(minutes) + "<p class='note'>本轮独立计时，不扣除之前的耗时。留空不限时。</p>";
-        if (run.spec.coordinated) {
-          panel("接续未完成任务",
-            `<form data-form="continue"><p>主 Agent 会查看历史未完成任务，自行选择接续或暂缓。接续时恢复原开发会话、提交和验收反例，重新独立验收。如有新交付，旧改动会与已验收版本做三方合并，冲突交给原开发者。</p>
-            <label class="field">本轮总目标<textarea name="goal" required maxlength="4000" rows="5">${esc(run.spec.goal)}</textarea></label>
-            ${limit}${roleEditor(run.settings.role_models)}${footer("启动接续")}</form>`);
-          break;
-        }
-        panel(
-          "继续修复退回的任务",
-          `<form data-form="continue"><p>从被退回的提交继续开发，带上验收反例，每次提交由新会话独立验收。保留原记录。</p>
-          ${run.settings.persistent_threads ? "" : "<p>本轮使用了旧版临时会话，将根据旧提交和报告重建上下文。</p>"}
-          ${limit}${roleEditor(run.settings.role_models)}${footer("继续修复")}</form>`,
-        );
-        break;
-      }
       case "replay":
-        requestToken = crypto.randomUUID();
-        panel(
-          "独立复测",
-          `<form data-form="review"><p>${id === "delivery" ? "固定原基线，分别复测整合版本及其来源提交。每份提交都使用独立验收会话。" : "固定候选 " + mono(byId(id).candidate.sha.slice(0, 12)) + " 和原基线，重新独立验收。"}使用当前项目的测试配置，保留原记录。</p>
-     <input type="hidden" name="agent" value="${id}"><br>${timeField()}${roleEditor(run.settings.role_models)}${footer("启动复测")}</form>`,
-        );
+        runDialog(act, id);
+        break;
     }
-  } catch (e) {
-    notify(e.message);
+  } catch (err) {
+    if ($panel.open) dialogError(err);
+    else notify(err.message);
   }
 });
-$panel.addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const form = ev.target,
-    action = form.dataset.form,
-    data = Object.fromEntries(new FormData(form));
+function dialogError(err) {
+  const el = $("#panelError");
+  el.hidden = false;
+  el.textContent = err.message;
+  el.scrollIntoView({ block: "nearest" });
+}
+$panel.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const form = e.target,
+    kind = form.dataset.form;
   const btn = form.querySelector("[type=submit]");
   if (btn.disabled) return;
   btn.disabled = true;
   try {
-    if (action === "models") {
-      current().role_models = await api("projects/" + project + "/role-models", selectedModels(form));
-      $panel.close();
-      notify("项目默认模型与推理强度已保存");
+    if (["harness", "models"].includes(kind)) {
+      await saveOptions(form, kind);
       return;
     }
+    const data = Object.fromEntries(new FormData(form));
     if (form.querySelector(".roleGrid")) data.role_models = selectedModels(form);
-    if (action === "launch" && !data.goal.trim()) throw Error("请填写本轮研发目标");
-    if (+data.per_agent > +data.slots) throw Error("单个 Agent 的沙箱数不能超过本轮总上限");
-    if (action === "launch") {
-      data.coordinated = data.coordinated === "true";
-      if (data.coordinated && !+data.reviewers) throw Error("主 Agent 模式需要至少 1 个验收会话");
-    }
-    if (!data.check_suite) delete data.check_suite;
     if (data.minutes === "") delete data.minutes;
-    const body =
-      action === "launch"
-        ? { ...data, project, request_id: requestToken }
-        : action === "review" || action === "continue"
-          ? { ...data, request_id: requestToken }
-          : {};
-    const response = await api(action === "launch" ? "runs" : url() + "/" + action, body);
-    selected = response.id;
-    $panel.close();
-    await refresh(true);
-    notify(action === "drain" ? "已请求排空" : "已发起实验");
-  } catch (e) {
-    const el = $("#panelError");
-    el.hidden = false;
-    el.textContent = e.message;
-    el.scrollIntoView();
-    btn.disabled = false;
+    const result = await api(
+      url() + "/" + kind,
+      kind === "drain" ? {} : { ...data, request_id: requestToken },
+    );
+    await navigate(result.id);
+    notify(kind === "drain" ? "已请求排空" : "已启动会话");
+  } catch (err) {
+    if (form.isConnected) {
+      dialogError(err);
+      btn.disabled = false;
+    } else notify(err.message);
   }
 });
-$("#project").onchange = (ev) => {
-  project = ev.target.value;
-  selected = "";
-  query = "";
-  $("#search").value = "";
-  refresh(true);
+$("#project").onchange = (e) => {
+  project = e.target.value;
+  query = $("#search").value = "";
+  navigate();
 };
-$("#search").oninput = (ev) => {
-  query = ev.target.value.toLowerCase().trim();
+$("#search").oninput = (e) => {
+  query = e.target.value.toLowerCase().trim();
   drawSide();
 };
-refresh(true);
-setInterval(() => {
-  if (!document.hidden) refresh();
-}, 3000);
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) refresh();
+document.addEventListener("keydown", (e) => {
+  if ($panel.open || e.isComposing) return;
+  if (e.key === "Escape") hideOverlays();
+  if (!cfg || !(e.metaKey || e.ctrlKey)) return;
+  if (e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    setRail(true);
+    $("#search").focus();
+    $("#search").select();
+  } else if (e.shiftKey && e.key.toLowerCase() === "o") {
+    e.preventDefault();
+    navigate().then(() => goal.focus());
+  }
+});
+window.onpopstate = () => {
+  const target = list.find((item) => item.id === location.hash.slice(1));
+  if (target && cfg.projects.some((p) => p.id === target.spec.project)) project = target.spec.project;
+  navigate(target?.id, false);
+};
+document.addEventListener("DOMContentLoaded", () => {
+  refresh(true);
+  loadNodes();
+  setInterval(() => {
+    if (!document.hidden) refresh();
+  }, 3000);
+  setInterval(() => {
+    if (!document.hidden) loadNodes();
+  }, 15000);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      refresh();
+      loadNodes();
+    }
+  });
 });

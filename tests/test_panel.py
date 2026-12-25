@@ -1,0 +1,252 @@
+"""Control plane defaults, read-only cluster observations and conversation views."""
+
+import asyncio
+import json
+import subprocess
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from kernel_lab import nodes, repo
+from kernel_lab.config import Settings
+from kernel_lab.web import create_app
+
+LOCAL = "http://127.0.0.1"
+POST = {"X-Kernel-Lab": "1"}
+
+
+@pytest.fixture
+def config(tmp_path):
+    project = tmp_path / "repo"
+    project.mkdir()
+    repo.git(project, "init", "-qb", "main")
+    repo.git(project, "commit", "--allow-empty", "-qm", "source")
+    return Settings(
+        projects={key: dict(repo=project, name=key, brief=key) for key in ["one", "two"]},
+        max_slots=4,
+        max_agents=3,
+    )
+
+
+def test_project_harness_defaults_and_launch_snapshot(config, tmp_path):
+    root = tmp_path / "runs"
+    path = "/api/projects/one/harness"
+    saved = dict(
+        coordinated=True, developers=3, reviewers=1, slots=4, per_agent=2, minutes=15, check_suite=None
+    )
+
+    async def local(settings, directory, prompt, review, handle, event, **kwargs):
+        event("thread", uuid4().hex)
+        return "finished"
+
+    with TestClient(create_app(config, root, execute=local), base_url=LOCAL) as client:
+        assert client.post(path, json=saved).status_code == 403
+        for change in [
+            {"per_agent": 5},
+            {"slots": 8},
+            {"developers": 4},
+            {"reviewers": 0},
+            {"minutes": 0},
+            {"check_suite": "other"},
+            {"command": "whoami"},
+            {"kind": "claude"},
+        ]:
+            assert client.post(path, json=saved | change, headers=POST).status_code in (400, 422)
+        assert client.post(path, json=saved, headers=POST).json() == saved
+        assert client.post("/api/projects/unknown/harness", json=saved, headers=POST).status_code == 400
+        assert client.get("/api/nodes").json() == dict(state="unconfigured", nodes=[])
+
+    with TestClient(create_app(config, root, execute=local), base_url=LOCAL) as client:
+        first, second = client.get("/api/projects").json()["projects"]
+        assert first["harness"] == saved
+        assert second["harness"]["developers"] == 2 and second["harness"]["minutes"] is None
+        spec = saved | dict(request_id=str(uuid4()), project="one", goal="goal")
+        run = client.post("/api/runs", json=spec, headers=POST).json()
+        solo = dict(coordinated=False, developers=1, reviewers=0)
+        client.post(path, json=solo, headers=POST).raise_for_status()
+        detail = client.get(f"/api/runs/{run['id']}?compact=true").json()
+        assert detail["spec"]["developers"] == 3 and detail["spec"]["coordinated"]
+        assert detail["spec"]["minutes"] == 15
+        assert client.get("/api/projects").json()["projects"][0]["harness"]["reviewers"] == 0
+
+
+def test_compact_session_leaves_receipts_intact(tmp_path, config):
+    root = tmp_path / "runs"
+    uid = uuid4().hex
+    folder = root / uid / "d1"
+    folder.mkdir(parents=True)
+    meta = dict(id=1, state="completed", command="test", exit=0, kind="pod")
+    actor = dict(
+        id="d1",
+        role="dev",
+        name="one",
+        state="completed",
+        answer="done",
+        commands=[meta],
+        executor=dict(node="node", pod="pod", input_sha256={"a": "digest"}),
+        candidate=dict(sha="a" * 40),
+        attachment_sha256={"a": "digest"},
+    )
+    reviewer = dict(id="r1", role="review", name="review", state="completed", commands=[])
+    record = dict(
+        id=uid,
+        spec=dict(project="one", goal="test", reviewers=0),
+        agents=[actor, reviewer],
+        created=1,
+        ended=2,
+        state="completed",
+        base="b" * 40,
+    )
+    (folder.parent / "record.json").write_text(json.dumps(record))
+    (folder / "cmd-1.json").write_text(json.dumps(dict(output="job output")))
+    with TestClient(create_app(config, root), base_url=LOCAL) as client:
+        title = client.get("/api/runs?compact=true").json()[0]
+        assert title["commits"] == ["a" * 40] and "agents" not in title
+        assert "agents" in client.get("/api/runs").json()[0]
+        url = "/api/runs/" + uid
+        message = client.get(url + "?compact=true").json()["agents"][0]
+        assert message["answer"] == "done" and message["commands"] == [meta]
+        assert message["executor"] == {"node": "node", "pod": "pod"}
+        early, last = client.get(url + "?compact=true&tail=1").json()["agents"]
+        assert early["deferred"] and "commands" not in early and last == reviewer
+        assert client.get(url + "?compact=true&tail=1&focus=d1").json()["agents"][0] == message
+        assert client.get(url + "?compact=true&tail=0").status_code == 422
+        assert client.get(url).json()["agents"] == [actor, reviewer]
+        assert client.get(url + "/d1/commands/1").json()["output"] == "job output"
+
+
+def test_native_cluster_read_only_and_metrics_optional(tmp_path, config, monkeypatch):
+    kubectl = tmp_path / "server/bin/kubectl"
+    kubectl.parent.mkdir(parents=True)
+    kubectl.touch()
+    (tmp_path / "k3s").touch()
+    monkeypatch.setattr(nodes, "state_dir", lambda: tmp_path)
+    config = Settings.model_validate(
+        config.model_dump()
+        | dict(pool=dict(key_file=tmp_path / "pool.key", image="image", domain="127.0.0.1:17829"))
+    )
+    calls = []
+    ready = dict(type="Ready", status="True")
+    metadata = dict(name="worker", annotations={"irrelevant": "private"})
+    node = dict(
+        metadata=metadata, status=dict(conditions=[ready], allocatable=dict(cpu="2500m", memory="2Gi"))
+    )
+
+    def query(cmd, **kwargs):
+        assert cmd[:5] == [
+            str(kubectl),
+            "--kubeconfig",
+            str(tmp_path / "k3s"),
+            "--request-timeout=5s",
+            "get",
+        ]
+        assert kwargs["timeout"] <= 10
+        calls.append(cmd[5:])
+        if cmd[5] == "nodes":
+            values = [node]
+        elif cmd[5] == "pods":
+            assert cmd[6:8] == ["--namespace", "opensandbox"]
+            values = [
+                dict(spec=dict(nodeName="worker", image="private"), status=dict(phase="Running")),
+                dict(spec={}, status=dict(phase="Pending")),
+                dict(spec=dict(nodeName="worker"), status=dict(phase="Succeeded")),
+            ]
+        else:
+            assert cmd[5] == "--raw=/apis/metrics.k8s.io/v1beta1/nodes"
+            values = [dict(metadata=metadata, usage=dict(cpu="125000000n", memory="512Ki"))]
+        return json.dumps(dict(items=values)).encode()
+
+    async def observe():
+        monitor = nodes.Monitor(config)
+        first, second = await asyncio.gather(monitor.get(), monitor.get())
+        assert first == second and len(calls) == 3
+        assert "private" not in json.dumps(first)
+        worker = first["nodes"][0]
+        assert worker["cpu"] == 2.5 and worker["cpu_used"] == 0.125
+        assert worker["memory"] == 2 * 1024**3 and worker["memory_used"] == 512 * 1024
+        assert worker["ready"] == "True" and worker["running"] == 1
+        assert first["pending"] == 1
+
+    monkeypatch.setattr(subprocess, "check_output", query)
+    asyncio.run(observe())
+    missing = nodes.snapshot([node], None, None)
+    assert missing["nodes"][0]["cpu_used"] is None and missing["pending"] is None
+
+    def fail(*args, **kwargs):
+        raise subprocess.TimeoutExpired("private", 7)
+
+    monkeypatch.setattr(subprocess, "check_output", fail)
+    assert asyncio.run(nodes.Monitor(config).get()) == {"state": "unavailable", "nodes": []}
+
+
+def test_chat_and_sandbox_in_chrome(tmp_path, config):
+    """Optional end-to-end check using the real UI, API and isolated command runner."""
+    import shutil
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    if not shutil.which("google-chrome"):
+        pytest.skip("Needs Chrome")
+
+    async def local(settings, directory, prompt, review, handle, event):
+        assert not review
+        event("thread", uuid4().hex)
+        event("model", settings.model)
+        event("effort", settings.reasoning_effort)
+        result = await handle(dict(kind="bash", command="echo sandbox-ok"))
+        assert result["exit"] == 0
+        return "Report **complete** <img src=x>"
+
+    with TestClient(create_app(config, tmp_path / "runs", execute=local), base_url=LOCAL) as client:
+        with playwright.sync_playwright() as driver:
+            browser = driver.chromium.launch(channel="chrome")
+            page = browser.new_page(viewport={"width": 1280, "height": 850})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+
+            def serve(route):
+                req = route.request
+                response = client.request(
+                    req.method, req.url, headers=req.headers, content=req.post_data_buffer
+                )
+                route.fulfill(
+                    status=response.status_code, headers=dict(response.headers), body=response.content
+                )
+
+            page.route(LOCAL + "/**", serve)
+            page.goto(LOCAL)
+            page.click("#mode")
+            page.click('input[value="solo"]')
+            page.click('#panel button[type="submit"]')
+            page.click("#choice")
+            page.select_option('[data-role="dev"] [data-value="effort"]', "low")
+            page.click('#panel button[type="submit"]')
+            page.fill("#goal", "Check work")
+            page.press("#goal", "Enter")
+            page.wait_for_selector("#runActions .good", timeout=15000)
+            page.wait_for_selector(".prose strong")
+            assert page.locator(".prose img").count() == 0
+            assert "低" in page.locator(".identity").inner_text()
+            page.click('[data-act="workspace"]')
+            page.click(".jobs button")
+            page.get_by_text("sandbox-ok", exact=True).wait_for()
+            page.click('#dockTabs [data-id="nodes"]')
+            page.get_by_text("当前服务未配置 Kubernetes 客户端。").wait_for()
+            page.click(".newChat")
+            page.wait_for_selector("#compose:not([hidden])")
+            page.get_by_text("当前服务未配置 Kubernetes 客户端。").wait_for()
+            page.fill("#goal", "Draft task")
+            page.click("#history button")
+            page.wait_for_selector(".reply")
+            page.click(".newChat")
+            page.wait_for_selector("#compose:not([hidden])")
+            assert page.input_value("#goal") == "Draft task"
+            page.set_viewport_size({"width": 390, "height": 844})
+            page.keyboard.press("Escape")
+            page.click("#openRail")
+            page.fill("#search", "Check work")
+            page.click("#history button")
+            assert not page.locator("#rail").is_visible()
+            assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+            browser.close()
+            assert not errors

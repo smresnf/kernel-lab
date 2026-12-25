@@ -213,13 +213,10 @@ class Settings(Strict):
 Minutes = Annotated[int, Field(ge=1)]
 
 
-class Launch(Strict):
-    request_id: UUID
-    project: Slug
-    revision: str = Field(default="HEAD", pattern=r"^(HEAD|[a-f0-9]{40,64})$")
-    goal: Goal
+class Harness(Strict):
+    """Defaults used by the operator when composing a new session."""
+
     coordinated: bool = False
-    role_models: Choices | None = None
     check_suite: Slug | None = Field(
         default=None, validation_alias=AliasChoices("check_suite", "harbor_suite")
     )
@@ -228,6 +225,37 @@ class Launch(Strict):
     minutes: Minutes | None = None
     slots: int = Field(ge=1, le=64, default=2)
     per_agent: int = Field(ge=1, le=16, default=2)
+
+    @classmethod
+    def defaults(cls, settings: Settings, project: str):
+        return cls(
+            developers=min(2, settings.max_agents),
+            slots=settings.max_slots
+            if settings.projects[project].pod_development
+            else min(4, settings.max_slots),
+            per_agent=min(2, settings.max_slots),
+        )
+
+    def check_limits(self, settings: Settings, project: str):
+        if project not in settings.projects:
+            raise ValueError("没有配置该项目")
+        if self.coordinated and not self.reviewers:
+            raise ValueError("主 Agent 模式需要独立验收")
+        check = settings.projects[project].pod_check
+        if self.check_suite and (not check or self.check_suite not in check.suites):
+            raise ValueError("没有配置选定的 Pod 测试")
+        if max(self.developers, self.reviewers) > settings.max_agents:
+            raise ValueError("Agent 数超过服务上限")
+        if self.per_agent > self.slots or self.slots > settings.max_slots:
+            raise ValueError("单个 Agent 沙箱数 ≤ 本轮沙箱总数 ≤ 服务上限")
+
+
+class Launch(Harness):
+    request_id: UUID
+    project: Slug
+    revision: str = Field(default="HEAD", pattern=r"^(HEAD|[a-f0-9]{40,64})$")
+    goal: Goal
+    role_models: Choices | None = None
 
     @model_validator(mode="before")
     @classmethod
@@ -244,17 +272,7 @@ class Launch(Strict):
         return params
 
     def validate_limits(self, settings: Settings):
-        if self.project not in settings.projects:
-            raise ValueError("没有配置该项目")
-        if self.coordinated and not self.reviewers:
-            raise ValueError("主 Agent 模式需要独立验收")
-        check = settings.projects[self.project].pod_check
-        if self.check_suite and (not check or self.check_suite not in check.suites):
-            raise ValueError("没有配置选定的 Pod 测试")
-        if max(self.developers, self.reviewers) > settings.max_agents:
-            raise ValueError("Agent 数超过服务上限")
-        if self.per_agent > self.slots or self.slots > settings.max_slots:
-            raise ValueError("单个 Agent 沙箱数 ≤ 本轮沙箱总数 ≤ 服务上限")
+        self.check_limits(settings, self.project)
 
 
 def state_dir():

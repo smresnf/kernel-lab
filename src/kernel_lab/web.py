@@ -11,14 +11,15 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 
 from . import context, models, repo
-from .config import Goal, Launch, Minutes, Settings, Strict, state_dir, valid_id
-from .runtime import Lab, summary
+from .config import Goal, Harness, Launch, Minutes, Settings, Strict, state_dir, valid_id
+from .nodes import Monitor
+from .runtime import Lab, receipt, summary, write
 
 STATIC = Path(__file__).parent / "static"
 
@@ -37,12 +38,64 @@ class Replay(Strict):
     minutes: Minutes | None = None
 
 
+def session_title(record):
+    return {
+        "id": record["id"],
+        "spec": {k: record["spec"][k] for k in ("goal", "project")},
+        "state": record["state"],
+        "created": record["created"],
+        "base": record["base"],
+        "replay": record.get("replay"),
+        "continued_from": record.get("continued_from"),
+        "commits": [row["candidate"]["sha"] for row in record["agents"] if row.get("candidate")],
+    }
+
+
+def session_actor(row):
+    # Large per-file manifests stay in the original record and the on-demand context endpoint.
+    result = {
+        k: v for k, v in row.items() if k not in ("attachment_sha256", "probe_hashes", "local_inputs")
+    }
+    if executor := row.get("executor"):
+        result["executor"] = {
+            k: v for k, v in executor.items() if k not in ("input_sha256", "attachment_sha256")
+        }
+    for key in ("peers", "commands"):
+        if key in row:
+            result[key] = [session_actor(child) for child in row[key]]
+    return result
+
+
+def conversation(rows, tail, focus):
+    """Keep the workspace picker, commit links and totals available outside the visible window."""
+    start = len(rows) - tail if tail is not None else 0
+    for index, row in enumerate(rows):
+        if index >= start or row["id"] == focus or row["state"] in ("waiting", "running"):
+            yield session_actor(row)
+            continue
+        item = receipt(row) | {
+            "deferred": True,
+            "candidate_of": row.get("candidate_of"),
+            "reused_candidate": row.get("reused_candidate", False),
+        }
+        if peers := row.get("peers"):
+            item["peers"] = [{"id": p["id"], "state": p["state"]} for p in peers]
+        yield item
+
+
 def create_app(settings, root, **options):
+    monitor = Monitor(settings)
+    harness_file = root / "harness.json"
+    harnesses = TypeAdapter(dict[str, Harness])
+
     @asynccontextmanager
     async def lifespan(app):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (root / ".lock").open("a") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            app.state.harness = (
+                harnesses.validate_json(harness_file.read_bytes()) if harness_file.is_file() else {}
+            )
             app.state.lab = Lab(settings, root, **options)
             try:
                 yield
@@ -140,6 +193,7 @@ def create_app(settings, root, **options):
                 {
                     "id": key,
                     "role_models": app.state.lab.role_models(key),
+                    "harness": app.state.harness.get(key) or Harness.defaults(settings, key),
                     "name": p.name,
                     "revision": rev,
                     "delivery": app.state.lab.deliveries[key].head(),
@@ -179,10 +233,22 @@ def create_app(settings, root, **options):
     async def role_models(project: str, values: models.Choices):
         return app.state.lab.set_role_models(project, values)
 
+    @app.post("/api/projects/{project}/harness")
+    async def save_harness(project: str, values: Harness):
+        values.check_limits(settings, project)
+        updated = app.state.harness | {project: values}
+        write(harness_file, harnesses.dump_python(updated, mode="json"))
+        app.state.harness = updated
+        return values
+
+    @app.get("/api/nodes")
+    async def nodes():
+        return await monitor.get()
+
     @app.get("/api/runs")
-    async def runs():
+    async def runs(compact: bool = False):
         return [
-            summary(item)
+            session_title(item) if compact else summary(item)
             for item in sorted(app.state.lab.records.values(), key=lambda x: x["created"], reverse=True)
         ]
 
@@ -191,10 +257,14 @@ def create_app(settings, root, **options):
         return app.state.lab.start(spec)
 
     @app.get("/api/runs/{run}")
-    async def detail(run: str):
+    async def detail(
+        run: str, compact: bool = False, tail: int | None = Query(None, ge=1), focus: str | None = None
+    ):
         record = find(run)
         lab = app.state.lab
         detail = record | {"can_continue": lab.continuation_error(record) is None}
+        if compact:
+            detail["agents"] = list(conversation(record["agents"], tail, focus))
         if job := lab.active.get(run):
             detail["remaining_seconds"] = job.remaining_seconds
         return detail

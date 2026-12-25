@@ -3,40 +3,147 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Kernel Lab · 研发实验台</title>
+    <title>Kernel Lab</title>
     <link rel="icon" href="/static/mark.svg" />
     <link rel="stylesheet" href="/static/styles.css" />
+    <link rel="stylesheet" href="/static/workspace.css" />
     <script defer src="/static/app.js"></script>
+    <script defer src="/static/details.js"></script>
+    <script defer src="/static/workspace.js"></script>
   </head>
   <body>
-    <header class="top">
-      <div class="logo"><img src="/static/mark.svg" alt="" />Kernel Lab</div>
-      <label class="project"
-        ><span data-icon="box"></span
-        ><select id="project" aria-label="选择项目"></select
-        ><span data-icon="down"></span
-      ></label>
-      <div class="spacer"></div>
-      <span class="online" id="status">连接中</span>
-      <button data-act="models" class="ghost" title="模型与推理强度" aria-label="模型与推理强度">
-        <span data-icon="cpu"></span><span class="hide">模型与推理</span>
-      </button>
-      <button data-act="config" class="ghost" title="项目资源">
-        <span data-icon="settings"></span><span class="hide">项目资源</span>
-      </button>
-      <button data-act="new" class="primary"><span data-icon="plus"></span>新实验</button>
-    </header>
-    <div class="layout">
-      <aside>
-        <div class="side-head">实验历史 <span id="count"></span></div>
-        <div class="filter">
-          <span data-icon="search"></span
-          ><input id="search" placeholder="搜索实验或提交" aria-label="搜索实验或提交" />
+    <div id="layout">
+      <button id="scrim" data-act="dismiss" aria-label="收起侧栏"></button>
+      <aside id="rail" aria-label="会话列表">
+        <div class="brand line">
+          <button class="wordmark ghost" data-act="new">
+            <img src="/static/mark.svg" alt="" />Kernel Lab
+          </button>
+          <button class="square" data-act="rail" title="收起侧栏" aria-label="收起侧栏">
+            <span data-icon="panel"></span>
+          </button>
         </div>
-        <nav id="history"></nav>
-        <div id="limits"></div>
+        <button class="newChat" data-act="new">
+          <span data-icon="edit"></span>新会话<kbd>Ctrl Shift O</kbd>
+        </button>
+        <label class="search"
+          ><span data-icon="search"></span
+          ><input id="search" type="search" placeholder="搜索会话" aria-label="搜索会话或提交" /><kbd
+            >Ctrl K</kbd
+          ></label
+        >
+        <nav id="history" aria-label="会话历史"></nav>
+        <footer>
+          <button data-act="preferences" data-id="nodes">
+            <span data-icon="server"></span>节点监控<span id="nodeCount"></span>
+          </button>
+          <button data-act="preferences" data-id="harness">
+            <span data-icon="gear"></span>设置<span id="status" role="status">连接中</span>
+          </button>
+        </footer>
       </aside>
-      <main id="run"><div class="empty">正在读取本机实验…</div></main>
+      <main>
+        <header class="top">
+          <button class="square" id="openRail" data-act="rail" title="打开侧栏" aria-label="打开侧栏">
+            <span data-icon="panel"></span>
+          </button>
+          <button class="square" id="mobileNew" data-act="new" aria-label="新会话">
+            <span data-icon="edit"></span>
+          </button>
+          <label class="project"
+            ><span data-icon="folder"></span><span id="projectName"></span><span data-icon="down"></span>
+            <select id="project" aria-label="选择项目"></select>
+          </label>
+          <button
+            id="branch"
+            class="ghost"
+            data-act="preferences"
+            data-id="resources"
+            title="项目资源与基线"
+          ></button>
+          <div class="spacer"></div>
+          <button
+            class="square"
+            id="report"
+            data-act="report"
+            title="会话详情与时间线"
+            aria-label="会话详情与时间线"
+            hidden
+          >
+            <span data-icon="chart"></span>
+          </button>
+          <button id="inspect" data-act="dock" aria-controls="dock" aria-expanded="false">
+            <span data-icon="box"></span>沙盒
+          </button>
+        </header>
+        <div id="stage">
+          <section id="compose" hidden>
+            <div class="welcome">
+              <img src="/static/workspace.svg" alt="" width="174" height="94" />
+              <h1>今天想开发什么？</h1>
+            </div>
+            <form id="composer">
+              <textarea
+                id="goal"
+                name="goal"
+                required
+                rows="2"
+                maxlength="4000"
+                placeholder="描述任务、粘贴报错，或告诉我你的想法…"
+                aria-label="会话目标"
+              ></textarea>
+              <div class="toolbar">
+                <button
+                  type="button"
+                  id="mode"
+                  data-act="options"
+                  data-id="harness"
+                  title="本次会话的运行方式"
+                ></button>
+                <button
+                  type="button"
+                  id="choice"
+                  data-act="options"
+                  data-id="models"
+                  title="本次会话的模型和思考强度"
+                ></button>
+                <button
+                  id="send"
+                  type="submit"
+                  disabled
+                  aria-label="发送并启动会话"
+                  title="发送并启动会话 (Enter)"
+                >
+                  <span data-icon="up"></span>
+                </button>
+              </div>
+            </form>
+            <div id="starters">
+              <button data-act="starter" data-id="debug"><span data-icon="bug"></span>排查缺陷</button>
+              <button data-act="starter" data-id="test"><span data-icon="flask"></span>补充测试</button>
+              <button data-act="starter" data-id="review"><span data-icon="code"></span>审查代码</button>
+            </div>
+            <p role="alert" id="composeError" hidden></p>
+          </section>
+          <section id="conversation" aria-label="会话内容" hidden>
+            <div id="transcript" tabindex="0"><div id="messages"></div></div>
+            <button id="toBottom" data-act="latest" title="滚动到最新消息" aria-label="滚动到最新消息" hidden>
+              <span data-icon="down"></span>
+            </button>
+            <div id="runActions"></div>
+          </section>
+          <div class="empty" id="loading">正在读取会话…</div>
+        </div>
+      </main>
+      <aside id="dock" aria-label="沙盒与节点" hidden>
+        <div class="dockHead">
+          <nav id="dockTabs" aria-label="查看沙盒"></nav>
+          <button class="square" data-act="dock" aria-label="收起沙盒" title="收起沙盒">
+            <span data-icon="close"></span>
+          </button>
+        </div>
+        <div id="inspector"></div>
+      </aside>
     </div>
     <dialog id="panel"></dialog>
     <div id="toast" role="status" hidden></div>
