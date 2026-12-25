@@ -219,7 +219,7 @@ async def measure(settings, pr, nodes, path, dev, expected, command, tree):
 
 async def main(args):
     settings = Settings.load(args.config)
-    project = settings.projects[args.project]
+    project = settings.source(args.project)
     settings.executor.image = project.inputs.image
     for name, revision in (("full", args.first), ("update", args.second), ("repeat", args.second)):
         dest = args.output / name

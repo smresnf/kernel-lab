@@ -147,6 +147,7 @@ def test_native_cluster_read_only_and_metrics_optional(tmp_path, config, monkeyp
             values = [node]
         elif cmd[5] == "pods":
             assert cmd[6:8] == ["--namespace", "opensandbox"]
+            assert cmd[8:10] == ["-l", "opensandbox.io/id"]
             values = [
                 dict(spec=dict(nodeName="worker", image="private"), status=dict(phase="Running")),
                 dict(spec={}, status=dict(phase="Pending")),
@@ -248,5 +249,27 @@ def test_chat_and_sandbox_in_chrome(tmp_path, config):
             page.click("#history button")
             assert not page.locator("#rail").is_visible()
             assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+            page.click("#openRail")
+            page.click('#rail [data-id="projects"]')
+            page.click('[data-act="project-edit"]:not([data-id])')
+            page.select_option('[name="repository"]', "two")
+            page.fill('[name="key"]', "three")
+            page.fill('[name="title"]', "Third")
+            page.click('[data-act="project-tab"][data-id="rules"]')
+            page.fill('[name="acceptance"]', "Validate a real sample")
+            assert page.evaluate("document.querySelector('dialog').scrollWidth <= innerWidth")
+            page.click('[data-form="project"] button[type=submit]')
+            page.wait_for_selector('#project option[value="three"]', state="attached")
+            assert page.input_value("#project") == "three"
+            assert page.inner_text("#projectName") == "Third"
+            page.click("#openRail")
+            page.click('#rail [data-id="projects"]')
+            page.click('[data-act="project-edit"][data-id="three"]')
+            assert page.input_value('[name="acceptance"]') == "Validate a real sample"
+            page.fill('[name="title"]', "Third edited")
+            page.click('[data-form="project"] button[type=submit]')
+            page.get_by_text("Third edited", exact=True).first.wait_for()
+            page.select_option("#project", "one")
+            page.wait_for_selector("#history button", state="attached")
             browser.close()
             assert not errors

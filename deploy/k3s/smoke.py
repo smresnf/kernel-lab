@@ -15,8 +15,8 @@ from kernel_lab.inputs import Projection
 async def main():
     config = Path(os.environ["KERNEL_LAB_PODS"])
     settings = Settings.load(config)
-    project = settings.projects["zm"]
-    settings.executor.image = project.inputs.image
+    project = settings.source("zm")
+    settings = settings.development_settings(project)
     sha = repo.revision(project.repo)
     print("ZMProject baseline", sha)
     with TemporaryDirectory(dir=config.parent) as temp:

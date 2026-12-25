@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kernel-lab"
-version = "0.1.4"
+version = "0.1.5"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = ["fastapi>=0.126,<1","uvicorn>=0.35,<1","mcp>=1.25,<2","pydantic>=2.11,<3","httpx>=0.28,<1"]

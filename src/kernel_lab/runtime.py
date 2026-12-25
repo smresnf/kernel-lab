@@ -939,9 +939,7 @@ class Run:
         token = secrets.token_hex(32)
         event = self.pod_events(row, directory)
         inputs = self.project.inputs
-        if inputs and inputs.image:
-            settings = settings.model_copy(deep=True)
-            settings.executor.image = inputs.image
+        settings = settings.development_settings(self.project)
         async with (
             local_inputs.localize(
                 settings.executor, self.projection, self.volumes, receipt=row

@@ -8,7 +8,8 @@ from pathlib import Path
 
 
 def mounts(config, name):
-    project = tomllib.loads(config.read_text())["projects"][name]
+    settings = tomllib.loads(config.read_text())
+    project = settings.get("repositories", {}).get(name) or settings["projects"][name]
     sources = {f"refs/{k}": v for k, v in project["resources"].items()}
     sources["inputs"] = project["inputs"]["staging"]
     result = []

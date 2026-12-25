@@ -11,7 +11,7 @@ curl -fsSL https://github.com/smresnf/kernel-lab/releases/latest/download/instal
 若要锁定版本或先审阅脚本，在空目录执行以下命令。
 
 ```bash
-release=https://github.com/smresnf/kernel-lab/releases/download/v0.1.4
+release=https://github.com/smresnf/kernel-lab/releases/download/v0.1.5
 curl -fsSLO "$release/install.sh"
 curl -fsSLO "$release/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS && bash install.sh
@@ -64,7 +64,7 @@ bash install.sh client --prepare --offline-images
 bash install.sh client --join "$HOME/kernel-lab.join" --offline-images
 ```
 
-该选项只预载镜像。安装器从 GitHub Releases 下载归档并核对 SHA-256，启动前交给 [K3s 原生镜像导入](https://docs.k3s.io/add-ons/import-images)。主程序和系统依赖仍需下载或提前准备。v0.1.4 沿用 v0.1.1 的镜像，amd64 归档的下载量如下。
+该选项只预载镜像。安装器从 GitHub Releases 下载归档并核对 SHA-256，启动前交给 [K3s 原生镜像导入](https://docs.k3s.io/add-ons/import-images)。主程序和系统依赖仍需下载或提前准备。v0.1.5 沿用 v0.1.1 的镜像，amd64 归档的下载量如下。
 
 | 镜像包 | server | client |
 |---|---:|---:|

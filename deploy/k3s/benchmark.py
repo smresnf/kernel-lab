@@ -130,7 +130,7 @@ async def run(settings, projection, check, folder, node=None):
 async def main():
     config = Path(os.environ["KERNEL_LAB_PODS"])
     settings = Settings.load(config)
-    project = settings.projects["zm"]
+    project = settings.source("zm")
     check = project.pod_check
     check.command += "\n" + check.suites["triangles"]
     nodes = os.environ["KERNEL_LAB_REQUIRED_NODES"].split(",")

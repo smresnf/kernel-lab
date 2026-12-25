@@ -1,6 +1,7 @@
 """Loopback service with an optional authenticated HTTPS gateway."""
 
 import argparse
+import asyncio
 import fcntl
 import hmac
 import json
@@ -19,6 +20,7 @@ from pydantic import Field, TypeAdapter
 from . import context, models, repo
 from .config import Goal, Harness, Launch, Minutes, Settings, Strict, state_dir, valid_id
 from .nodes import Monitor
+from .projects import NewProject, Projects, Selection
 from .runtime import Lab, receipt, summary, write
 
 STATIC = Path(__file__).parent / "static"
@@ -93,10 +95,11 @@ def create_app(settings, root, **options):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (root / ".lock").open("a") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            app.state.projects = Projects(settings, root)
             app.state.harness = (
                 harnesses.validate_json(harness_file.read_bytes()) if harness_file.is_file() else {}
             )
-            app.state.lab = Lab(settings, root, **options)
+            app.state.lab = Lab(app.state.projects.settings, root, **options)
             try:
                 yield
             finally:
@@ -181,6 +184,7 @@ def create_app(settings, root, **options):
 
     @app.get("/api/projects")
     def projects():
+        settings = app.state.lab.settings
         items = []
         for key, p in settings.projects.items():
             try:
@@ -211,11 +215,14 @@ def create_app(settings, root, **options):
                         for alias, path in p.resources.items()
                     },
                     "pod_development": p.pod_development,
+                    "pod_cpu": p.pod_cpu or settings.pod_cpu,
+                    "pod_memory": p.pod_memory_mb or settings.pod_memory_mb,
                     "pool": (settings.pool.name or "按需创建") if p.use_pool else None,
                 }
             )
         return dict(
             projects=items,
+            unavailable=app.state.projects.unavailable,
             max_agents=settings.max_agents,
             max_slots=settings.max_slots,
             pool_slots=settings.pool.capacity if settings.pool else 0,
@@ -229,13 +236,32 @@ def create_app(settings, root, **options):
             defaults=models.defaults(settings),
         )
 
+    @app.get("/api/project-options")
+    def project_options():
+        return app.state.projects.options()
+
+    async def save_project(key, choice, *, create):
+        manager = app.state.projects
+        project = await asyncio.to_thread(manager.prepare, choice)
+        return manager.save(
+            app.state.lab, app.state.harness.get(key), key, choice, project, create=create
+        )
+
+    @app.post("/api/projects", status_code=201)
+    async def create_project(values: NewProject):
+        return await save_project(values.id, Selection(**values.model_dump(exclude={"id"})), create=True)
+
+    @app.post("/api/projects/{project}")
+    async def edit_project(project: str, values: Selection):
+        return await save_project(project, values, create=False)
+
     @app.post("/api/projects/{project}/role-models")
     async def role_models(project: str, values: models.Choices):
         return app.state.lab.set_role_models(project, values)
 
     @app.post("/api/projects/{project}/harness")
     async def save_harness(project: str, values: Harness):
-        values.check_limits(settings, project)
+        values.check_limits(app.state.lab.settings, project)
         updated = app.state.harness | {project: values}
         write(harness_file, harnesses.dump_python(updated, mode="json"))
         app.state.harness = updated

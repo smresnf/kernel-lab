@@ -7,9 +7,11 @@
     <link rel="icon" href="/static/mark.svg" />
     <link rel="stylesheet" href="/static/styles.css" />
     <link rel="stylesheet" href="/static/workspace.css" />
+    <link rel="stylesheet" href="/static/projects.css" />
     <script defer src="/static/app.js"></script>
     <script defer src="/static/details.js"></script>
     <script defer src="/static/workspace.js"></script>
+    <script defer src="/static/projects.js"></script>
   </head>
   <body>
     <div id="layout">
@@ -34,6 +36,9 @@
         >
         <nav id="history" aria-label="会话历史"></nav>
         <footer>
+          <button data-act="preferences" data-id="projects">
+            <span data-icon="folder"></span>项目管理
+          </button>
           <button data-act="preferences" data-id="nodes">
             <span data-icon="server"></span>节点监控<span id="nodeCount"></span>
           </button>
@@ -58,8 +63,8 @@
             id="branch"
             class="ghost"
             data-act="preferences"
-            data-id="resources"
-            title="项目资源与基线"
+            data-id="projects"
+            title="项目管理与基线"
           ></button>
           <div class="spacer"></div>
           <button

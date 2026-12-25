@@ -1,0 +1,200 @@
+.projectTools {
+  margin: 6px 0 14px;
+  font-size: 13px;
+  color: var(--sub);
+}
+.projectEntry {
+  border-top: 1px solid var(--line);
+  padding: 17px 0;
+  overflow-wrap: anywhere;
+}
+.projectEntry .line > b,
+.projectEntry .projectRefs,
+.projectEntry .projectFacts,
+.sourceInfo span,
+.projectTabs {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.projectEntry .line > b {
+  font-size: 15px;
+  font-weight: 550;
+}
+.projectEntry .row {
+  flex-shrink: 0;
+  gap: 4px;
+}
+.projectEntry .row button {
+  padding: 5px 10px;
+  font-size: 13px;
+}
+.projectEntry p,
+.projectRefs,
+.projectFacts,
+.sourceInfo,
+.projectCheck small {
+  color: var(--sub);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.projectEntry p {
+  margin: 4px 0 10px;
+}
+.projectFacts span {
+  background: var(--gray);
+  border-radius: 6px;
+  padding: 3px 8px;
+}
+.projectRefs {
+  margin-top: 11px;
+}
+.projectRefs span {
+  margin-left: 6px;
+}
+.projectRefs svg,
+.sourceInfo svg {
+  height: 14px;
+  width: 14px;
+}
+dialog.projectEditor {
+  width: min(650px, 95vw);
+  height: min(650px, 91dvh);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+dialog.projectEditor:not([open]) {
+  display: none;
+}
+.projectEditor .dialogBody,
+.projectEditor form {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  padding: 0;
+  min-height: 0;
+}
+.projectTabs,
+.projectActions {
+  padding: 0 23px;
+  border-bottom: 1px solid var(--line);
+}
+.projectTabs button {
+  background: transparent;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  padding: 13px 8px 11px;
+  font-size: 14px;
+  border-radius: 0;
+  color: var(--sub);
+}
+.projectTabs button:hover {
+  color: var(--ink);
+}
+.projectTabs button[aria-current="true"] {
+  color: var(--teal);
+  border-bottom-color: currentColor;
+  font-weight: 550;
+}
+.projectBody {
+  flex: 1;
+  padding: 22px 24px;
+  overflow: auto;
+}
+.projectBody .field textarea {
+  min-height: 135px;
+}
+.projectBody .fields + .field {
+  margin-top: 17px;
+}
+.projectBody .note {
+  margin: 9px 0 14px;
+}
+.projectBody [readonly],
+.projectBody select:disabled {
+  color: var(--sub);
+  background: var(--gray);
+  opacity: 1;
+}
+.sourceInfo {
+  display: flex;
+  gap: 10px;
+  overflow-wrap: anywhere;
+  margin: 8px 0 16px;
+}
+.sourceInfo span {
+  flex: none;
+}
+.projectCheck {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  cursor: pointer;
+  padding: 13px 3px;
+  border-bottom: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.projectCheck input {
+  margin: 2px 0 0;
+  width: 16px;
+  height: 16px;
+  flex: none;
+  accent-color: var(--teal);
+}
+.projectCheck b {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  line-height: 1.5;
+  font-weight: 500;
+}
+.projectCheck small {
+  display: block;
+  margin-top: 3px;
+}
+.projectCheck b small {
+  color: var(--teal);
+  margin: 0;
+}
+.projectActions {
+  flex: none;
+  justify-content: space-between;
+  border-top: 1px solid var(--line);
+  border-bottom: none;
+  padding-block: 14px;
+}
+.projectActions .ghost {
+  padding-left: 0;
+}
+.projectEditor #panelError {
+  margin: 0 16px 10px;
+  max-height: 15vh;
+  overflow: auto;
+}
+@media (max-width: 600px) {
+  .projectBody {
+    padding: 16px;
+  }
+  .projectTabs {
+    padding: 0 12px;
+    justify-content: space-between;
+    gap: 2px;
+  }
+  .projectTabs button {
+    font-size: 13px;
+    padding-inline: 3px;
+  }
+  .projectBody .fields {
+    grid-template-columns: 1fr;
+  }
+  .sourceInfo {
+    flex-wrap: wrap;
+    gap: 3px;
+  }
+  .projectEntry .row {
+    flex-wrap: nowrap;
+  }
+}

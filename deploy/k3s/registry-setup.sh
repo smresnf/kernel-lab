@@ -6,8 +6,11 @@ cd "$(dirname "$0")/../.."
 config="$HOME/.config/kernel-lab"
 auth="$config/oci"
 export KUBECONFIG="$config/k3s"
-export PATH="$HOME/.local/share/kernel-lab:$PATH"
-test "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')" = https://127.0.0.1:16443
+export PATH="$HOME/.local/share/kernel-lab/server/bin:$HOME/.local/share/kernel-lab:$PATH"
+case "$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')" in
+    https://127.0.0.1:16443|https://127.0.0.1:6443|https://10.85.35.1:6443) ;;
+    *) echo "Expected the local Kernel Lab K3s API" >&2; exit 1 ;;
+esac
 root="$HOME/.local/share/kernel-lab/inputs/oci"
 install -d -m 700 "$root" "$auth"
 .venv/bin/python - "$auth" <<'PY'

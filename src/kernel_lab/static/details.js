@@ -462,28 +462,6 @@ async function commandDetail(id) {
     true,
   );
 }
-function resources() {
-  const p = current();
-  return `<h3>${esc(p.name)}</h3><p class="muted">${esc(p.repo)}</p>
-    ${kv("源码仓库 HEAD", mono(p.revision?.slice(0, 12) || "不可用"))}
-    ${kv("lab/delivery", p.delivery ? mono(p.delivery.slice(0, 12)) : "尚无交付")}${kv("默认模型", action("models", "", "按角色调整"))}
-    ${kv("开发工作区", mono(p.pod_development ? "K8s · 每会话独立 Pod" : "本机 · Bubblewrap"))}
-    ${p.pod_development ? kv("开发 Pod", mono(`${cfg.pod_cpu} 核 · ${cfg.pod_memory / 1024} GiB`)) : ""}
-    ${p.check_resources ? kv("Pod 验收", mono(`${p.check_resources.cpu} 核 · ${p.check_resources.memory / 1024} GiB`)) : ""}
-    ${kv("远端计算", p.pool || p.pod_development ? mono("OpenSandbox · " + (p.pod_development ? "按需创建" : p.pool) + " · 上限 " + cfg.pool_slots) : "未启用")}
-    <h3>项目约定</h3><p class="muted">${esc(p.brief)}</p>
-    <h3>只读资源</h3>${
-      Object.entries(p.resources)
-        .map(
-          ([name, r]) => `<div class="kv">
-       <div class="line">${mono("/refs/" + name)} ${badge(r.exists ? "completed" : "failed", r.exists ? "已找到" : "未找到")}</div>
-       <small>${esc(r.path)}</small></div>`,
-        )
-        .join("") || "<small>无外部资源</small>"
-    }
-    <h3>固定测试</h3><p class="muted">${esc(p.checks.join(" · ") || "当前项目由独立 Codex 自选测试。")}</p>
-    <div class="info">项目目录、测试命令和资源授权由本机配置文件管理。一次会话只使用一个固定的 Git 提交，工作区里没有提交的改动不参与实验。</div>`;
-}
 function runDialog(act, id) {
   switch (act) {
     case "drain":

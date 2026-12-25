@@ -180,11 +180,19 @@ async function refresh(force = false) {
       cfg = projects;
       markup(
         $("#project"),
-        cfg.projects.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join(""),
+        cfg.projects
+          .map((p) => `<option value="${esc(p.id)}">${esc(p.name)} · ${esc(p.id)}</option>`)
+          .join(""),
       );
     }
     list = updated;
-    if (!project) {
+    if (!cfg.projects.length) {
+      $("#loading").innerHTML =
+        '<button data-act="preferences" data-id="projects" class="primary">打开项目管理，创建首个项目</button>';
+      connection("已连接", true);
+      return;
+    }
+    if (!current()) {
       const target =
         list.find((r) => r.id === location.hash.slice(1)) || (!location.hash && list.find(active));
       project = cfg.projects.find((p) => p.id === target?.spec.project)?.id || cfg.projects[0].id;
@@ -604,6 +612,15 @@ document.addEventListener("click", async (e) => {
       case "preferences":
         preferences(id);
         break;
+      case "project-edit":
+        await editProject(id);
+        break;
+      case "project-switch":
+        await switchProject(id);
+        break;
+      case "project-tab":
+        projectTab(id);
+        break;
       case "models":
         preferences("models");
         break;
@@ -679,6 +696,10 @@ $panel.addEventListener("submit", async (e) => {
   if (btn.disabled) return;
   btn.disabled = true;
   try {
+    if (kind === "project") {
+      await saveProject(form);
+      return;
+    }
     if (["harness", "models"].includes(kind)) {
       await saveOptions(form, kind);
       return;

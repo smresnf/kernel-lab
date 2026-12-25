@@ -32,6 +32,39 @@ curl -fsSL https://github.com/smresnf/kernel-lab/releases/latest/download/instal
 - **向量长度** 是独立 C++ 示例。可以尝试目标「找出导致长度计算上溢或下溢的输入，修复并补回归测试」。
 - **ZMProject** 是需要自行准备源码、SDK、模型和执行器镜像的[高级配置示例](examples/zmproject/README.md)。仓库不分发任何私有项目源码、测试模型或第三方 SDK。开发和验收 Pod 各有独立工作区，只读挂载授权的参考资料。
 
+打开左栏的「项目管理」，点「新建项目」，选择仓库后填写名称、项目 ID 和项目约定。保存后自动切到新项目。多个项目可以使用同一仓库，各自保留会话、交付分支、运行方式和模型配置。已有项目的 ID 和仓库固定。会话结束后可以编辑项目，新配置只用于之后启动的会话。
+
+- **开发环境** 可选本机 Bubblewrap、带远程命令的本机工作区，以及服务端支持的独立 OpenSandbox Pod。开发 Pod 的 CPU 和内存不能超过服务上限。带子模块或 LFS 的 Pod 需要提前准备只读卷。
+- **只读资源** 按别名挂载到 `/refs/<别名>`。Pod 已发布的依赖包和路径别名需要一起挂载。普通资源可以逐项勾选。额外的远程命令只接收显式上传的文件。
+- **验收规则** 可填写开发与验收都能看到的要求，选择服务端登记的固定测试。启用受控验收的项目可调整单次测试超时，按可用能力开启并行验收。附加测试套件在「设置 → 运行方式」中选择。单会话模式不派独立验收。
+
+普通仓库可直接放进服务端数据目录，重新打开新建项目页即可选取。默认数据目录为 `~/.local/share/kernel-lab/`，可用 `--data` 指定。目录结构如下。
+
+```text
+repositories/geometry/.git/          已有提交的独立 Git 工作副本
+resources/geometry/models/           可选的只读模型目录
+resources/geometry/guide             可选的只读文件
+```
+
+只把允许该服务使用的仓库和资料放在这些目录中。仅识别直接子项，不跟随目录入口的软链接。仓库 ID 和资源别名须以英文字母开头，后接字母、数字、短横线或下划线，最长 40 个字符。直接放入的仓库默认只使用本机沙盒。服务端可按仓库启用 `use_pool` 以允许远程命令，或启用 `pod_development` 以允许传送源码并在 Pod 中开发。
+
+已有本地路径、固定测试或专用镜像可在 `config.toml` 登记。原有 `[projects.<ID>]` 保持可用，也能作为新项目的来源。`[repositories.<ID>]` 使用相同字段，仅登记为可选仓库，在面板创建后才会出现在会话列表。配置登记优先于同名目录。以下示例中的绝对路径需要替换为服务器的实际路径。
+
+```toml
+[repositories.geometry]
+repo = "/srv/git/geometry"
+name = "几何库"
+brief = "修改算法时补充回归测试。"
+
+[repositories.geometry.resources]
+models = "/srv/models"
+
+[repositories.geometry.checks]
+smoke = "bash tests/smoke.sh"
+```
+
+面板通过 `GET /api/project-options` 获取可选项，通过 `POST /api/projects` 和 `POST /api/projects/{id}` 创建和编辑。配置选择单独保存在数据目录中的 `runs/projects.json`，不修改 TOML、原仓库或历史会话。服务端控制路径、镜像、固定命令和集群凭证。撤回授权后，相关项目会显示不可用，原记录保留。
+
 ```bash
 systemctl --user start kernel-lab
 systemctl --user status kernel-lab kernel-lab-tunnel
@@ -112,7 +145,7 @@ Pod 会话的模型及强度取自 app-server 的线程设置和后续更新。�
 
 每个项目在运行数据目录下有自己的私有 Git 仓库。第一次使用时，服务用同一源码仓库最近一次完成交付的整合提交初始化 `lab/delivery`，核对整体验收回执、提交和补丁。没有历史交付时使用源码仓库的指定版本。此后只有整体验收通过才更新交付分支。并行轮次如果发现分支已经前移，不能覆盖新交付。
 
-新实验、沿用配置和接续默认使用最新交付。主 Agent、开发和验收从同一份代码出发，之前交付的功能已经包含在基线中。项目资源页和 `GET /api/projects` 分别显示源码仓库 `HEAD` 和交付提交。源码仓库后续的新提交不会自动并入交付分支。已有交付时，主 Agent 模式接受默认版本或最新交付的完整提交号。复测固定历史版本，不推进分支。
+新实验、沿用配置和接续默认使用最新交付。主 Agent、开发和验收从同一份代码出发，之前交付的功能已经包含在基线中。项目管理页和 `GET /api/projects` 分别显示源码仓库 `HEAD` 和交付提交。源码仓库后续的新提交不会自动并入交付分支。已有交付时，主 Agent 模式接受默认版本或最新交付的完整提交号。复测固定历史版本，不推进分支。
 
 ### 接续未完成任务
 

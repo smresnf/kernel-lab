@@ -4,7 +4,7 @@ const pages = {
   harness: ["settings", "运行方式"],
   models: ["cpu", "模型与思考"],
   nodes: ["server", "节点监控"],
-  resources: ["folder", "项目资源"],
+  projects: ["folder", "项目管理"],
 };
 const modeDescriptions = {
   solo: "1 个 Codex 独立完成，不派验收。",
@@ -79,13 +79,14 @@ function settingsForm(key, once) {
     ${footer(once ? "仅用于本次会话" : "保存项目默认值")}</form>`;
 }
 function preferences(key) {
+  if (!current() && key !== "nodes") key = "projects";
   const page = pages[key];
   layout.classList.remove("showRail");
   const body =
     key === "nodes"
       ? '<div class="nodes"></div>'
-      : key === "resources"
-        ? resources()
+      : key === "projects"
+        ? projectList()
         : settingsForm(key, false);
   const nav = Object.entries(pages)
     .map(
@@ -96,7 +97,7 @@ function preferences(key) {
   panel(
     "设置",
     `<div class="prefNav">${nav}</div><div class="prefPage"><h2>${page[1]}</h2>
-    ${key !== "nodes" ? `<p class="note">${esc(current().name)}${key !== "resources" ? " · 仅对新会话生效" : ""}</p>` : ""}
+    ${!["nodes", "projects"].includes(key) ? `<p class="note">${esc(current().name)} · 仅对新会话生效</p>` : ""}
     ${body}</div>`,
   );
   $panel.classList.add("preferences");
@@ -263,7 +264,7 @@ function sandboxPane() {
   const workspaces = run?.agents.filter(hasWorkspace);
   if (!workspaces?.length)
     return `<h3>工作区</h3>${kv("开发环境", mono(p.pod_development ? "OpenSandbox Pod" : "Bubblewrap"))}
-      ${kv("开发资源", mono(p.pod_development ? cfg.pod_cpu + " 核 · " + cfg.pod_memory / 1024 + " GiB" : cfg.cpu + " 核 · " + cfg.memory / 1024 + " GiB"))}
+      ${kv("开发资源", mono(p.pod_development ? p.pod_cpu + " 核 · " + p.pod_memory / 1024 + " GiB" : cfg.cpu + " 核 · " + cfg.memory / 1024 + " GiB"))}
       ${kv("远程沙盒", p.pool || p.pod_development ? "OpenSandbox" : "未启用")}
       ${kv("会话沙盒上限", run?.spec.slots || harness().slots)}
       <div class="noJobs">${icon("terminal")}<strong>${run && active(run) ? "正在准备工作区" : "暂无沙盒作业"}</strong><p>会话执行命令后，可在这里查看输出和退出码。</p></div>`;

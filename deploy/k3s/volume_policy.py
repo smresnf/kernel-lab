@@ -162,7 +162,7 @@ def policy(projection, developer=False):
 
 
 def render(args):
-    project = Settings.load(args.config).projects[args.project]
+    project = Settings.load(args.config).source(args.project)
     with tempfile.TemporaryDirectory(dir=project.inputs.staging.parent) as folder:
         root = Path(folder)
         base = root / "base"

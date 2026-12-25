@@ -116,6 +116,8 @@ class Project(Strict):
     checks: dict[str, Goal] = {}
     use_pool: bool = False
     pod_development: bool = False
+    pod_cpu: int | None = Field(default=None, ge=1, le=64)
+    pod_memory_mb: int | None = Field(default=None, ge=256)
     inputs: PodInputs | None = None
     pod_check: PodCheck | None = None
 
@@ -177,7 +179,8 @@ class Executor(Strict):
 
 
 class Settings(Strict):
-    projects: dict[Slug, Project] = Field(min_length=1)
+    projects: dict[Slug, Project] = {}
+    repositories: dict[Slug, Project] = {}
     max_agents: int = Field(default=8, ge=1, le=64)
     max_slots: int = Field(default=6, ge=1, le=64)
     cpu: int = Field(default=2, ge=1, le=64)
@@ -199,11 +202,30 @@ class Settings(Strict):
 
     @model_validator(mode="after")
     def check_pool(self):
-        if any(p.pod_development for p in self.projects.values()) and not (self.pool and self.executor):
+        sources = [*self.projects.values(), *self.repositories.values()]
+        if not sources:
+            raise ValueError("请至少登记一个项目或仓库")
+        if self.projects.keys() & self.repositories.keys():
+            raise ValueError("项目和仓库不能重复登记同一 ID")
+        if any(p.pod_development for p in sources) and not (self.pool and self.executor):
             raise ValueError("Pod 开发需要 OpenSandbox 和 executor 配置")
-        if any(p.use_pool for p in self.projects.values()) and not self.pool:
+        if any(p.use_pool for p in sources) and not self.pool:
             raise ValueError("项目启用了 OpenSandbox，但没有配置 pool")
+        for p in sources:
+            if (p.pod_cpu or 0) > self.pod_cpu or (p.pod_memory_mb or 0) > self.pod_memory_mb:
+                raise ValueError("开发 Pod 资源超出服务上限")
         return self
+
+    def source(self, key):
+        return self.repositories.get(key) or self.projects[key]
+
+    def development_settings(self, project: Project):
+        executor = self.executor.model_copy()
+        if project.inputs and project.inputs.image:
+            executor.image = project.inputs.image
+        executor.cpu = project.pod_cpu or self.pod_cpu
+        executor.memory_mb = project.pod_memory_mb or self.pod_memory_mb
+        return self.model_copy(update={"executor": executor})
 
     @classmethod
     def load(cls, path: Path):

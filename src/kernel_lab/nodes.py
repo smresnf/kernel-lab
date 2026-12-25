@@ -107,7 +107,16 @@ class Monitor:
             nodes, metrics, pods = await asyncio.gather(
                 asyncio.to_thread(self.read, "nodes", "-o", "json"),
                 asyncio.to_thread(self.read, "--raw=/apis/metrics.k8s.io/v1beta1/nodes"),
-                asyncio.to_thread(self.read, "pods", "--namespace", self.client[2], "-o", "json"),
+                asyncio.to_thread(
+                    self.read,
+                    "pods",
+                    "--namespace",
+                    self.client[2],
+                    "-l",
+                    "opensandbox.io/id",
+                    "-o",
+                    "json",
+                ),
             )
             self.data = (
                 snapshot(nodes, metrics, pods)

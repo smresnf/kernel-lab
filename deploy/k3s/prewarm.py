@@ -16,7 +16,7 @@ from kernel_lab.inputs import Projection
 async def publish(args):
     t0 = time.monotonic()
     settings = Settings.load(args.config)
-    project = settings.projects[args.project]
+    project = settings.source(args.project)
     inp = project.inputs
     channel = inp.image_inputs
     if args.publish_verification and not channel:
