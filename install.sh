@@ -12,6 +12,8 @@ conf="$HOME/.config/kernel-lab"
 data="$HOME/.local/share/kernel-lab"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/kernel-lab/downloads"
 version=v1.35.12+k3s1
+lab_version=0.1.1
+release_url="https://github.com/smresnf/kernel-lab/releases/download/v$lab_version"
 k3s=/usr/local/bin/k3s
 kubeconfig="$conf/k3s"
 role=${1:-menu}
@@ -21,6 +23,7 @@ check=false
 start=true
 interactive=false
 prepare=false
+images=()
 code=
 url='' out='' join='' iface='' name=''
 wire=false
@@ -32,7 +35,7 @@ usage() {
     cat <<'HELP'
 Kernel Lab | Linux and WSL2 with systemd
   bash install.sh                         # interactive setup
-  bash install.sh client --prepare        # install locally, join later
+  bash install.sh client --prepare        # cache K3s and images locally, join later
   bash install.sh server [--wireguard | --interface IFACE | --existing | --local] [--no-start]
   bash install.sh invite --wireguard [--server lab.example.com [--name NAME]] --out /private/client.join
   bash install.sh client --server lab.example.com --join /private/client.join
@@ -134,17 +137,16 @@ ask_client() {
 server_source() {
     # Never source a script from the current directory when invoked via stdin.
     if [[ -n $src && -f $src/deploy/install-server.sh && -f $src/pyproject.toml ]]; then return; fi
-    local tag=v0.1.0 archive=kernel_lab-0.1.0.tar.gz digest
-    local base="https://github.com/smresnf/kernel-lab/releases/download/$tag"
+    local archive="kernel_lab-${lab_version}.tar.gz" digest
     command -v curl >/dev/null || die "install curl and ca-certificates"
     staging=$(mktemp -d)
     trap 'rm -rf -- "$staging"' EXIT
-    echo "Downloading Kernel Lab $tag"
+    echo "Downloading Kernel Lab v$lab_version"
     curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 60 \
-        "$base/SHA256SUMS" -o "$staging/SHA256SUMS"
+        "$release_url/SHA256SUMS" -o "$staging/SHA256SUMS"
     digest=$(awk -v file="$archive" '$2==file { print $1 }' "$staging/SHA256SUMS")
     [[ $digest =~ ^[a-f0-9]{64}$ ]] || die "invalid release checksum"
-    download "$archive" "$digest" "$base/$archive"
+    download "$archive" "$digest" "$release_url/$archive"
     src=$staging/source
     mkdir "$src"
     tar --no-same-owner -xzf "$cache/$archive" -C "$src" --strip-components=1
@@ -358,10 +360,12 @@ download() {
         command -v curl >/dev/null || die "install curl and ca-certificates"
         local temp
         temp=$(mktemp "$cache/download.XXXXXXXX")
+        echo "Downloading $1"
         curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 20 \
-            --max-time 600 "$source" -o "$temp" || die "download failed: $1"
-        echo "$hash  $temp" | sha256sum -c --status || die "checksum mismatch: $1"
+            --max-time 900 "$source" -o "$temp" || { unlink "$temp"; die "download failed: $1"; }
+        echo "$hash  $temp" | sha256sum -c --status || { unlink "$temp"; die "checksum mismatch: $1"; }
         mv -T "$temp" "$file"
+        return
     fi
     [[ -f $file && ! -L $file ]] || die "invalid cached file: $file"
     echo "$hash  $file" | sha256sum -c --status || die "checksum mismatch: $file"
@@ -374,7 +378,7 @@ get_k3s() {
         digest=9897d9a2f17870384a4360368b9b73d1ab15b719d870c2c6d750ccba6267e333
     fi
     download k3s-install.sh 8598e002e61d658fed7b7542fc6d2c66d8da6eae69e088830105d2ee1ffb6d91 \
-        "https://raw.githubusercontent.com/k3s-io/k3s/$release/install.sh"
+        "https://github.com/k3s-io/k3s/raw/refs/tags/$release/install.sh"
     download "$binary" "$digest" "https://github.com/k3s-io/k3s/releases/download/$release/$binary"
     k3s_binary="$cache/$binary"
 }
@@ -452,7 +456,7 @@ wire_install() {
         admin install -d -m700 /etc/wireguard
         wire_config | admin install -m600 /dev/stdin "$wgfile"
     fi
-    if [[ $role == client ]]; then wire_dns; fi
+    if [[ $role == client ]]; then wire_dns; else wire_forwarding; fi
     admin install -D -m644 /dev/stdin "/etc/systemd/system/$unit.service.d/kernel-lab-wg.conf" <<'EOF'
 [Unit]
 Requires=wg-quick@klwg.service
@@ -539,25 +543,75 @@ replace_legacy_worker() {
     admin systemctl daemon-reload
     echo "旧客户端已卸载"
 }
-client_images() {
+# Keep locally supplied worker images, including any pre-staged release archives.
+worker_images() {
     local dir=$data/client/images f hash
-    [[ -f $dir/SHA256SUMS ]] || return 0
-    while read -r hash f; do
+    [[ -s $dir/SHA256SUMS && ! -L $dir/SHA256SUMS ]] || die "invalid offline image list"
+    while read -r hash f || [[ -n $hash ]]; do
         [[ $hash =~ ^[0-9a-f]{64}$ && $f =~ ^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.tar\.zst$ &&
            -f $dir/$f && ! -L $dir/$f ]] || die "invalid offline image list"
         printf '%s  %s\n' "$hash" "$dir/$f" | sha256sum -c --status || die "checksum mismatch: $f"
         images+=("$dir/$f")
     done <"$dir/SHA256SUMS"
-    if ((${#images[@]})); then
-        echo "已校验 ${#images[@]} 个离线镜像包"
+    ((${#images[@]})) || die "empty offline image list"
+}
+image_archive() {
+    local name=$1 hash=$2 base=$3 f
+    if $check; then echo "K3s image archive · $name"; fi
+    for f in "${images[@]}"; do
+        if [[ ${f##*/} == "$name" ]]; then
+            printf '%s  %s\n' "$hash" "$f" | sha256sum -c --status || die "checksum mismatch: $name"
+            return
+        fi
+    done
+    if $check; then return; fi
+    download "$name" "$hash" "$base/$name"
+    images+=("$cache/$name")
+}
+get_images() {
+    local release=${version/+/%2B}
+    local digest=f4d8b877350eac327e5851826317efc9e884339d558bc842d28a112f4230b3e6
+    if [[ $role == client && -e $data/client/images/SHA256SUMS ]]; then
+        worker_images
     fi
+    if [[ $arch == arm64 ]]; then
+        digest=8b331d24f6e62c1fb3f749c76b7d209f5e32632f2f0c0faf018cba6609aa3ad7
+    fi
+    image_archive "k3s-airgap-images-$arch.tar.zst" "$digest" \
+        "https://github.com/k3s-io/k3s/releases/download/$release"
+    if [[ $arch == amd64 ]]; then
+        image_archive "kernel-lab-runtime-$lab_version-amd64.tar.zst" \
+            fa0ad4ae8f1c711c66b74ba707a846a8f9970e19789dfa647904cff632dc49c4 "$release_url"
+    fi
+    if [[ $role == server ]]; then
+        image_archive "kernel-lab-control-$lab_version-amd64.tar.zst" \
+            5a120a8eb77e28360c56b968fd5263a7fd45506d70ee7512b2535677169c670d "$release_url"
+    fi
+}
+install_images() {
+    local dest=/var/lib/rancher/k3s/agent/images f target temp
+    admin install -d -m700 "$dest"
+    if ! admin test -e "$dest/.cache.json"; then admin touch "$dest/.cache.json"; fi
+    for f in "${images[@]}"; do
+        target=$dest/${f##*/}
+        # Keep the mtime K3s cached. A running K3s also watches this directory,
+        # so a replacement must become visible only after the copy is complete.
+        if admin cmp -s "$f" "$target"; then continue; fi
+        temp=$(admin mktemp "$dest.XXXXXXXX")
+        if ! admin install -m600 "$f" "$temp" || ! admin mv -T "$temp" "$target"; then
+            admin unlink "$temp"
+            die "could not install ${f##*/}"
+        fi
+    done
+    echo "K3s · 已校验并放置 ${#images[@]} 个离线镜像包"
 }
 native_install() {
     local marker=/etc/rancher/k3s/kernel-lab.install fingerprint
-    local -a images=()
-    if (( EUID != 0 )); then sudo -v; fi
+    # Complete and verify downloads before stopping or removing a legacy worker.
+    get_images
+    # Validate through the same sudo policy as the install commands (also on cloud images).
+    admin true
     if [[ $role == client ]] && ! admin test -f "$marker"; then
-        client_images
         if admin test -d /etc/rancher/k3s; then replace_legacy_worker; fi
     fi
     fingerprint=$(printf '%s\n' "$version" "${args[@]}" "${token:0:67}" | sha256sum | cut -d' ' -f1)
@@ -583,18 +637,13 @@ native_install() {
         printf '%s\n' "$fingerprint" | admin install -m600 /dev/stdin "$marker"
     fi
     if $wire; then wire_install; fi
+    install_images
     if systemctl is-active --quiet "$unit"; then
         echo "Keeping the running $unit service"
         return
     fi
     if [[ $role == client ]]; then
         printf '%s\n' "$token" | admin install -m600 /dev/stdin /etc/rancher/k3s/kernel-lab.token
-    fi
-    if ((${#images[@]})); then
-        local dest=/var/lib/rancher/k3s/agent/images
-        admin install -d -m700 "$dest"
-        admin install -m600 "${images[@]}" "$dest/"
-        admin touch "$dest/.cache.json"
     fi
     admin install -m755 "$k3s_binary" "$k3s"
     echo "Starting $unit. First boot may take several minutes. Check journalctl -u $unit if needed."
@@ -607,13 +656,14 @@ client_install() {
     if $interactive; then ask_client; fi
     if $prepare; then
         [[ -z $domain && -z $join && -z $name && -z $iface ]] || die "--prepare cannot be combined with join settings"
-        if $check; then echo "Client only. No connection made."; return; fi
+        if $check; then get_images; echo "Client only. No connection made."; return; fi
         if [[ -e $k3s || -d /etc/rancher/k3s ]]; then
             echo "检测到已安装的 K3s，保留现有节点。"
             return
         fi
         cache=$data/client
         get_k3s
+        get_images
         chmod 700 "$k3s_binary"
         echo "客户端已安装到 $data/client。尚未连接集群，重新运行安装程序即可加入。"
         return
@@ -628,7 +678,7 @@ client_install() {
     if [[ $arch != amd64 ]]; then
         echo "Only compatible workloads can run here. The current Kernel Lab template selects amd64."
     fi
-    if $check; then echo "Invitation format OK. No connection made."; return; fi
+    if $check; then get_images; echo "Invitation format OK. No connection made."; return; fi
     if [[ -e $conf/k3s || -d $conf/cluster ]]; then die "server configuration exists on this host"; fi
     if $wire; then
         getent ahosts "$domain" >/dev/null || die "cannot resolve $domain from this client"

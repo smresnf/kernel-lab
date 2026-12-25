@@ -1,9 +1,11 @@
 """Exercise the standalone CLI with private fixtures, no cluster and no sudo."""
 
+import hashlib
 import os
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,7 @@ from kernel_lab.config import Settings
 ROOT = Path(__file__).resolve().parents[1]
 ENDPOINT = "https://lab.example.test:6443"
 VERSION = "v1.35.12+k3s1"
+RELEASE = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
 # An inert format fixture, not a cluster credential.
 INVITATION = "K10" + "b" * 64 + "::" + "x" * 6 + "." + "z" * 16
 
@@ -33,7 +36,7 @@ def installer(tmp_path):
         tools / "uname",
         """case "$1" in
         -s) echo Linux ;;
-        -m) echo x86_64 ;;
+        -m) echo "$ARCH" ;;
         -r) echo "$KERNEL" ;;
     esac""",
     )
@@ -43,8 +46,10 @@ def installer(tmp_path):
     for tool in ("sudo", "systemctl", "curl", "python3"):
         executable(tools / tool, 'touch "$HOME/unexpected"; exit 99')
 
-    def invoke(*args, kernel="6.8.0-ubuntu", init="systemd", ok=True):
-        env = dict(HOME=str(tmp_path), PATH=f"{tools}:/usr/bin:/bin", KERNEL=kernel, INIT=init)
+    def invoke(*args, kernel="6.8.0-ubuntu", init="systemd", arch="x86_64", ok=True):
+        env = dict(
+            HOME=str(tmp_path), PATH=f"{tools}:/usr/bin:/bin", KERNEL=kernel, INIT=init, ARCH=arch
+        )
         result = subprocess.run(
             ["/bin/bash", str(script), *args], env=env, cwd=tmp_path, capture_output=True, text=True
         )
@@ -137,6 +142,10 @@ def test_first_install_config(mode, tmp_path):
     assert settings.projects["vector"].use_pool == (mode != "local")
     if mode != "local":
         assert settings.pool.key_file == config.parent / "pool.key"
+        if mode == "new":
+            assert settings.pool.image == f"localhost/kernel-lab-cxx:{RELEASE}"
+        else:
+            assert settings.pool.image == "docker.io/library/gcc:14-bookworm"
     else:
         assert settings.pool is None
     config.write_text("# user configuration\n")
@@ -166,7 +175,80 @@ def test_wireguard_standalone_client(installer, tmp_path, kernel):
     assert "agent --server " + WIRE_URL in output
     assert "--flannel-iface klwg --node-ip 10.85.35.2 --bind-address 10.85.35.2" in output
     assert "--node-name lab-worker-2" in output
+    assert f"kernel-lab-runtime-{RELEASE}-amd64.tar.zst" in output
+    assert "kernel-lab-control" not in output
     assert not (tmp_path / ".config").exists()
+
+
+def test_image_plan_matches_architecture_and_is_read_only(installer, tmp_path):
+    args = ("client", "--prepare", "--check")
+    output = installer(*args)
+    assert "k3s-airgap-images-amd64.tar.zst" in output
+    assert f"kernel-lab-runtime-{RELEASE}-amd64.tar.zst" in output
+    assert "kernel-lab-control" not in output
+    arm = installer(*args, arch="aarch64")
+    assert "k3s-airgap-images-arm64.tar.zst" in arm
+    assert "amd64.tar.zst" not in arm
+    assert not (tmp_path / ".local").exists()
+
+
+def test_worker_archives_supplement_but_cannot_replace_pinned_images(installer, tmp_path):
+    d = tmp_path / ".local/share/kernel-lab/client/images"
+    d.mkdir(parents=True)
+    args = ("client", "--prepare", "--check")
+    data = b"offline fixture"
+    digest = hashlib.sha256(data).hexdigest()
+    manifest = d / "SHA256SUMS"
+    extra = d / "extra.tar.zst"
+    extra.write_bytes(data)
+    manifest.write_text(f"{digest}  {extra.name}")
+    assert "kernel-lab-runtime" in installer(*args)
+    extra.write_bytes(b"truncated")
+    assert "checksum mismatch" in installer(*args, ok=False)
+    reserved = d / "k3s-airgap-images-amd64.tar.zst"
+    reserved.write_bytes(data)
+    manifest.write_text(f"{digest}  {reserved.name}\n")
+    assert "checksum mismatch" in installer(*args, ok=False)
+    manifest.write_text(f"{digest}  ../outside.tar.zst\n")
+    assert "invalid offline image list" in installer(*args, ok=False)
+    manifest.write_text("")
+    assert "invalid offline image list" in installer(*args, ok=False)
+
+
+def test_forward_rules_are_limited_to_the_private_interface_and_removed_on_stop(tmp_path):
+    # Capture the actual systemd drop-in without touching a host firewall.
+    command = r"""
+    set -euo pipefail
+    data=$HOME
+    source deploy/install-server.sh
+    systemctl() { return 1; }
+    admin() {
+        case $1 in
+            test) return 1 ;;
+            install) cat ;;
+            *) exit 9 ;;
+        esac
+    }
+    wire_forwarding
+    """
+    out = subprocess.check_output(
+        ["bash", "-c", command], cwd=ROOT, env={"HOME": str(tmp_path)}, text=True
+    )
+    start = "ExecStartPost=iptables -w 10 -A FORWARD "
+    stop = "ExecStopPost=-iptables -w 10 -D FORWARD "
+    rules = [line[len(start) :] for line in out.splitlines() if line.startswith(start)]
+    assert len(rules) == 3
+    assert [line[len(stop) :] for line in out.splitlines() if line.startswith(stop)] == rules
+    for rule in rules:
+        assert rule.startswith("-i klwg -o klwg -s 10.85.35.0/24 -d 10.85.35.0/24 ")
+        assert rule.endswith(" -j ACCEPT")
+    assert {rule.split(" -p ")[1].removesuffix(" -j ACCEPT") for rule in rules} == {
+        "udp --dport 8472",
+        "tcp --dport 10250",
+        "tcp --sport 10250 -m conntrack --ctstate ESTABLISHED",
+    }
+    assert "net.ipv4.conf.klwg.forwarding=1" in out
+    assert "ip_forward=" not in out and " -P " not in out
 
 
 @pytest.mark.parametrize(
@@ -343,7 +425,13 @@ def menu(tmp_path, *steps):
         os.execve(
             "/bin/bash",
             ["bash", "-s", "--", "menu", "--check"],
-            dict(HOME=str(tmp_path), PATH=f"{tmp_path}/bin:/usr/bin:/bin", KERNEL="6.8", INIT="systemd"),
+            dict(
+                HOME=str(tmp_path),
+                PATH=f"{tmp_path}/bin:/usr/bin:/bin",
+                KERNEL="6.8",
+                INIT="systemd",
+                ARCH="x86_64",
+            ),
         )
     output = b""
     done = False

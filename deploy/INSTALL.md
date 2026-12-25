@@ -11,7 +11,7 @@ curl -fsSL https://raw.githubusercontent.com/smresnf/kernel-lab/main/install.sh 
 若要锁定版本或先审阅脚本，在空目录执行以下命令。
 
 ```bash
-release=https://github.com/smresnf/kernel-lab/releases/download/v0.1.0
+release=https://github.com/smresnf/kernel-lab/releases/download/v0.1.1
 curl -fsSLO "$release/install.sh"
 curl -fsSLO "$release/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS && bash install.sh
@@ -35,7 +35,19 @@ bash install.sh client --join "$HOME/kernel-lab.join"
 
 已安装新版时，重复使用同一份配置会保留原服务。若检测到由旧版工作站脚本安装的 client，先在 server 上排空旧节点，正常卸载共享卷，迁移或清理本机卷，撤销旧 WireGuard 对端并删除旧节点登记。为原地址重新签发邀请，可用 `--name` 保留节点名。请确认旧节点无法重新连接，且本地需要保存的内容已备份。安装器只在识别出旧版标记、确认同一私网地址、没有剩余本机卷或外部挂载、用户输入 `REINSTALL` 后才调用 K3s 原生卸载器。它会删除本机旧容器数据。其他来源的 K3s 不会被覆盖。
 
-对使用离线镜像的现有资源池，可把经过核对的 `*.tar.zst` 和匹配的 `SHA256SUMS` 放到 `~/.local/share/kernel-lab/client/images/`。首次加入前安装器会按清单校验，并交给 K3s 自带的镜像导入机制。只使用可信管理员提供的归档。
+### 首次安装和镜像缓存
+
+安装器从 GitHub Releases 下载镜像并核对 SHA-256，启动前交给 [K3s 原生镜像导入](https://docs.k3s.io/add-ons/import-images)。新集群和向量示例不需要访问 Docker Hub。以下是 v0.1.1 的 amd64 镜像下载量，不含主程序和系统依赖。
+
+| 镜像包 | server | client |
+|---|---:|---:|
+| K3s 官方 air-gap 包 | 186 MiB | 186 MiB |
+| OpenSandbox execd、egress 和示例 C++ 工具链 | 378 MiB | 378 MiB |
+| OpenSandbox 控制器、网关和 API 服务 | 203 MiB | 无需下载 |
+
+默认下载缓存为 `~/.cache/kernel-lab/downloads/`。用 `client --prepare` 提前准备的客户端会沿用 `~/.local/share/kernel-lab/client/`。可预先放入同名文件，安装器仍会校验。ARM64 节点只下载相应架构的 K3s 镜像包。已有的 `~/.local/share/kernel-lab/client/images/SHA256SUMS` 和额外镜像仍会导入，清单中与发行包同名的文件必须匹配该版本的校验值。只使用可信管理员提供的归档。
+
+K3s 从 `/var/lib/rancher/k3s/agent/images/` 导入，启用 [K3s 条件导入](https://docs.k3s.io/installation/airgap)。重跑安装时不重写相同文件，K3s 重启时复用 `.cache.json`。若镜像已被手动清除，先排空该节点，再按 K3s 文档重新导入。已有集群模式沿用原有镜像和配置。本地模式无需这些镜像。
 
 ## 先选机器
 
@@ -45,17 +57,19 @@ bash install.sh client --join "$HOME/kernel-lab.join"
 - WSL2 需要在发行版内启动 systemd，检查 `ps -p 1 -o comm=` 的结果。若还没启用，按 [微软的 systemd 说明](https://learn.microsoft.com/windows/wsl/systemd) 设置。WSL 实例停机或宿主休眠时，节点也会离线。
 - server 需要普通用户的 systemd 会话、Python 3.12 以上版本、venv、Git、bubblewrap、g++ 和 curl。使用 apt 的系统会安装缺少的依赖。其他系统请先安装发行版对应的包。使用 LFS 的项目另需 Git LFS。server 和 client 都要能使用 Bash、curl、CA 证书、sha256sum 和管理员权限。
 - 节点名需唯一。按 [K3s 网络要求](https://docs.k3s.io/installation/requirements) 配置私网和防火墙。client 要能访问 server 的 TCP 6443，节点之间需要 UDP 8472 和 TCP 10250。只允许集群内部通信。脚本不改公网入站防火墙或反代。K3s 默认的 Pod 和 Service 网段分别是 `10.42.0.0/16` 和 `10.43.0.0/16`，不能与实际内网冲突。
-- 当前版本使用 K3s v1.35.12+k3s1、Helm v3.19.4 和 OpenSandbox 1.3.1。安装时下载这些固定版本并校验 SHA-256。还需能访问 Python 包源和容器镜像仓库。离线环境可以预置校验一致的下载缓存、Python wheel 和 [K3s 镜像包](https://docs.k3s.io/installation/airgap)。
+- 当前版本使用 K3s v1.35.12+k3s1、Helm v3.19.4 和 OpenSandbox 1.3.1。安装时下载这些固定版本并校验 SHA-256。请确保能访问 GitHub、系统包源、Helm 下载站和 Python 包源，或提前准备这些依赖。自定义项目的镜像需要另行提供。
 
 ## 使用域名和密钥自动组网
 
 1. 给 server 准备一个能从 client 访问的域名，允许 UDP 51885 入站。对动态 IPv6，使用路由器或 DDNS 服务更新 AAAA 记录。推荐使用指向这台机器的独立域名，避免不可达的 A 记录和 HTTP 代理。client 必须有能到达该地址的网络，WSL2 也要在发行版内验证。脚本不需要域名服务商的账号。
-2. 预留 `klwg` 和 `10.85.35.0/24`。两端需要内核支持 WireGuard、VXLAN 和 systemd。在 apt 系统上安装器会补齐 wireguard-tools、iproute2、iptables。其他系统请预装，server 还需要 flock。只允许私网访问 K3s 端口，确保 server 防火墙允许 klwg 内部转发。不要将 UDP 8472 暴露到公网。
+2. 预留 `klwg` 和 `10.85.35.0/24`。两端需要内核支持 WireGuard、VXLAN 和 systemd。在 apt 系统上安装器会补齐 wireguard-tools、iproute2、iptables。其他系统请预装，server 还需要 flock。只允许私网访问 K3s 端口。不要将 UDP 8472 暴露到公网。
 3. 在新 server 上用日后登录 Codex 的普通用户安装。已有容器化 Kernel Lab 工作站可以直接签发，无需重装 server 或已有节点。
 
 ```bash
 bash install.sh server --wireguard
 ```
+
+server 安装器通过 `wg-quick@klwg.service` 的 systemd 配置仅转发进出接口均为 `klwg`、两端均在 `10.85.35.0/24` 的 UDP 8472、TCP 10250 和该 TCP 连接的回包。隧道停止时移除这些规则。系统的默认转发策略和公网入站规则保持不变。如果另有显式拒绝规则，需由管理员核对规则顺序。已有私网、已有集群和 client 不添加这些转发规则。
 
 每台 client 在 server 上单独签发。加 `--check` 只检查服务和可用地址。已有工作站需有原来的 `~/.config/kernel-lab/cluster/compose.yaml` 以及运行中的 vpn 服务。
 
@@ -93,7 +107,7 @@ bash install.sh server
 
 server 启用 `kernel-lab.service` 和本机的 OpenSandbox 隧道，并为当前账号开启 systemd linger，使退出 SSH 后服务继续运行。面板绑定 [127.0.0.1:7820](http://127.0.0.1:7820/)。开放 HTTPS 请按 [网关配置](../README.md#可选的-https-入口) 单独设置身份验证。
 
-首次生成独立的向量示例仓库。示例允许 Agent 向 OpenSandbox 提交单独的远程命令，使用 `docker.io/library/gcc:14-bookworm`，可按需改为已分发的工具镜像。完整的每会话独立 Pod 还需项目执行器镜像、授权的只读资料和项目配置，见 [Pod 配置](../README.md#独立的开发和验收-pod)。安装不会接入任意本地仓库、上传资料或启动模型任务。安装 Codex CLI 后在 server 上运行 `codex login status` 核对登录。
+首次生成独立的向量示例仓库。新集群的示例使用预载的 `localhost/kernel-lab-cxx:0.1.1`，已有配置不会被改写。完整的每会话独立 Pod 还需项目执行器镜像、授权的只读资料和项目配置，见 [Pod 配置](../README.md#独立的开发和验收-pod)。安装不会接入任意本地仓库、上传资料或启动模型任务。安装 Codex CLI 后在 server 上运行 `codex login status` 核对登录。
 
 ## 已有私网签发邀请并加入
 

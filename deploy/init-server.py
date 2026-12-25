@@ -14,8 +14,13 @@ def initialize(mode: str) -> None:
     raw = (examples / "config.toml").read_text()
     if mode != "local":
         raw = raw.replace("[projects.vector]\n", "[projects.vector]\nuse_pool = true\n")
+        image = "docker.io/library/gcc:14-bookworm"
+        if mode == "new":
+            with (examples.parent / "pyproject.toml").open("rb") as metadata:
+                version = tomllib.load(metadata)["project"]["version"]
+            image = f"localhost/kernel-lab-cxx:{version}"
         raw += "\n" + (examples / "opensandbox.toml").read_text().replace(
-            "localhost/kernel-lab-cxx:1", "docker.io/library/gcc:14-bookworm"
+            "localhost/kernel-lab-cxx:1", image
         )
     raw = raw.replace("/home/USER", json.dumps(str(Path.home()), ensure_ascii=False)[1:-1])
     Settings.model_validate(tomllib.loads(raw))
