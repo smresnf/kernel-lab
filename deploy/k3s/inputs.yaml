@@ -31,7 +31,7 @@ spec:
     volumeHandle: "${claim}"
     readOnly: true
     volumeAttributes:
-      source: "//10.85.35.1/${share}"
+      source: "//${storage_ip}/${share}"
     nodeStageSecretRef:
       name: kernel-lab-inputs
       namespace: opensandbox

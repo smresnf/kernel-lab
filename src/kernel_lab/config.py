@@ -93,15 +93,20 @@ class ImageCache(ImageRepository):
     git_cache: bool = False
 
 
+Claim = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{0,62}$")]
+
+
 class PodInputs(Strict):
     exports: dict[Slug, Path] = {}
+    # A dedicated PVC exposes exactly the export root, never the staging share.
+    export_claims: dict[Slug, Claim] = {}
     manage_layouts: bool = False
     ccache_seed: Slug | None = None
     frozen_refs: list[Slug] = []
     node_cache: Path | None = None
     ccache_ref: str | None = Field(default=None, pattern=r"^refs/heads/[a-zA-Z0-9_./-]+$")
     image_inputs: ImageCache | None = None
-    claim: str = Field(pattern=r"^[a-z0-9][a-z0-9.-]{0,62}$")
+    claim: Claim
     staging: Path
     aliases: dict[Slug, str] = {}
     image: str | None = None
@@ -109,6 +114,27 @@ class PodInputs(Strict):
     before_commit: Goal | None = None
     hook_env: Goal | None = None
     hooks: str | None = Field(default=None, pattern=r"^[.a-zA-Z0-9_-]+$")
+
+    @model_validator(mode="after")
+    def check_exports(self):
+        if (
+            not self.export_claims.keys() <= self.exports.keys()
+            or self.claim in self.export_claims.values()
+        ):
+            raise ValueError("独立共享卷需要对应的授权目录，不能使用输入暂存卷")
+        if len(set(self.exports.values())) != len(self.exports):
+            raise ValueError("每个共享目录只能对应一个来源")
+        for path in self.exports.values():
+            if not path.is_absolute() or ".." in path.parts or path in (Path("/"), Path.home()):
+                raise ValueError("共享目录必须使用独立的绝对路径")
+        return self
+
+    def export_for(self, path):
+        return max(
+            (k for k, root in self.exports.items() if path.is_relative_to(root)),
+            key=lambda k: len(self.exports[k].parts),
+            default=None,
+        )
 
 
 Purpose = Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)]

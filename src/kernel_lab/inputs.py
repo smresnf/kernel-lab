@@ -37,6 +37,21 @@ class Projection:
             project = sources.pin(project, directory)
         self.project = project
         self.inputs = project.inputs
+        self.direct = {}
+        for key, path in project.resources.items():
+            if key in project.revisions or (key in project.mounts and project.mounts[key].ref):
+                continue
+            export = self.inputs.export_for(path)
+            if export in self.inputs.export_claims:
+                if key in self.inputs.frozen_refs:
+                    raise ValueError("独立共享卷不可覆盖已固定的文件")
+                relative = path.relative_to(self.inputs.exports[export])
+                if ".." in relative.parts:
+                    raise ValueError("共享卷子路径不能越界")
+                self.direct[key] = (
+                    self.inputs.export_claims[export],
+                    str(relative) if relative.parts else "",
+                )
         self.root = self.inputs.staging / directory.name
         self.base = base
         self.git_history = project.repo
@@ -54,7 +69,7 @@ class Projection:
                     "resources": [
                         k
                         for k in self.cache.resources
-                        if k in project.resources and k not in project.external
+                        if k in project.resources and k not in project.external and k not in self.direct
                     ]
                 }
             )
@@ -90,6 +105,7 @@ class Projection:
         try:
             # Publishing admission rules needs the mount layout, not a copy of every data set.
             self.paths = {} if layout_only else self.resources()
+            self.staged_paths = {path for key, path in self.paths.items() if key not in self.direct}
             self.roots = []
             self.snapshot(base, "baseline")
         except BaseException:
@@ -119,6 +135,9 @@ class Projection:
     def resources(self):
         paths = {}
         for key, path in self.project.resources.items():
+            if key in self.direct:
+                paths[key] = self.direct[key][1]
+                continue
             if key in self.project.revisions:
                 paths[key] = "inputs/" + path.relative_to(self.inputs.staging).as_posix()
                 continue
@@ -126,12 +145,8 @@ class Projection:
                 paths[key] = "refs/" + key
                 continue
             if key in self.project.external:
-                shared = next(
-                    ((k, base) for k, base in self.inputs.exports.items() if path.is_relative_to(base)),
-                    None,
-                )
-                if shared:
-                    name, base = shared
+                if name := self.inputs.export_for(path):
+                    base = self.inputs.exports[name]
                     paths[key] = (Path("refs") / name / path.relative_to(base)).as_posix()
                     continue
             target = self.root / "mounts" / key
@@ -249,10 +264,16 @@ class Projection:
         return entries
 
     def _volumes(self, entries):
+        claims = {
+            mount: claim
+            for key, (claim, _) in self.direct.items()
+            for mount in (self.project.target(key), self.inputs.aliases.get(key))
+            if mount
+        }
         return [
             dict(
                 name=f"input-{i}",
-                pvc=dict(claimName=self.inputs.claim, createIfNotExists=False),
+                pvc=dict(claimName=claims.get(mount, self.inputs.claim), createIfNotExists=False),
                 subPath=sub,
                 mountPath=mount,
                 readOnly=True,

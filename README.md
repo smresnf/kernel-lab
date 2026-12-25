@@ -21,6 +21,8 @@ curl -fsSL https://github.com/smresnf/kernel-lab/releases/latest/download/instal
 
 首次加入须在一小时内完成。WireGuard 密钥长期有效，请勿复用或公开。加入后删除两端的邀请文件。没有密钥时可以先安装，拿到密钥再运行同一条命令。
 
+原生 WireGuard 集群自动发现新节点并建立直连。任何节点都可以提供只读共享，Windows 也可以单独担任存储节点，无需运行 K3s。开发和验收 Pod 通过 SMB CSI 直接读取数据。配置示例见[节点直连与只读存储](deploy/INSTALL.md#节点直连与只读存储)。
+
 默认由各节点的 containerd 按需拉取镜像，自动沿用安装终端里的代理环境变量。集群内部通信直连。镜像站不可达时，在 server 和 client 上都用 `bash install.sh menu --offline-images` 预载镜像。具体用法见[代理与离线镜像](deploy/INSTALL.md#镜像拉取与代理)。
 
 要先审阅脚本，可从 [Releases](https://github.com/smresnf/kernel-lab/releases) 下载 `install.sh` 和 `SHA256SUMS`。固定版本、非交互安装、已有私网和旧版客户端迁移见[安装说明](deploy/INSTALL.md)。

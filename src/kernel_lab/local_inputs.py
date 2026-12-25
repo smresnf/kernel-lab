@@ -276,9 +276,11 @@ def mounts(projection, volumes, roots, source, digest, node):
 
     for item in volumes:
         sub = item["subPath"]
-        if (
+        if item["pvc"]["claimName"] != projection.inputs.claim:
+            add(item, sub, item["pvc"]["claimName"])
+        elif (
             item["mountPath"] == "/kl-ccache"
-            or sub in projection.paths.values()
+            or sub in projection.staged_paths
             and not sub.startswith("refs/")
         ):
             add(item, sub, projection.inputs.claim)

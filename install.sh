@@ -12,7 +12,7 @@ conf="$HOME/.config/kernel-lab"
 data="$HOME/.local/share/kernel-lab"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/kernel-lab/downloads"
 version=v1.35.12+k3s1
-lab_version=0.1.6
+lab_version=0.1.7
 image_version=0.1.1
 releases=https://github.com/smresnf/kernel-lab/releases/download
 k3s=/usr/local/bin/k3s
@@ -29,6 +29,8 @@ images=()
 code=
 url='' out='' join='' iface='' name=''
 wire=false
+storage_only=false
+node='' share='' claim='' credentials=''
 domain='' peer='' client_key=''
 wgfile=/etc/wireguard/klwg.conf
 wire_ip=10.85.35.1
@@ -38,6 +40,10 @@ usage() {
 Kernel Lab | Linux and WSL2 with systemd
   bash install.sh                         # interactive setup
   bash install.sh menu --offline-images  # interactive setup with image archives
+  bash install.sh mesh                   # upgrade an existing native klwg node
+  bash install.sh invite --wireguard --storage-only --server lab.example.com --out /private/peer.join
+  bash install.sh storage --join /private/peer.join
+  bash install.sh volume --node NAME_OR_WG_IP --share SHARE --claim PVC --credentials FILE
   bash install.sh client --prepare        # cache K3s locally, join later
   bash install.sh server [--wireguard | --interface IFACE | --existing | --local] [--no-start]
   bash install.sh invite --wireguard [--server lab.example.com [--name NAME]] --out /private/client.join
@@ -46,7 +52,10 @@ Kernel Lab | Linux and WSL2 with systemd
   bash install.sh client --join /private/client.join [--interface IFACE] [--name NAME]
 
   server       Install the dashboard, K3s and OpenSandbox as a regular user.
-  --wireguard  Create or enroll workers in the private klwg network (UDP 51885).
+  --wireguard  Join the private klwg mesh (server UDP 51885, peer directory inside the tunnel).
+  mesh         Upgrade an existing native WireGuard installation in place.
+  storage      Enroll a Linux storage host with a storage-only key. Does not install K3s.
+  volume       Register a read-only SMB share on the server. Use a private username/password file.
   --offline-images  Preload verified image archives on a new K3s server or client.
                     By default containerd pulls on demand using the node's proxy.
   --server     WireGuard server DNS name. On invite, include it in a one-line key.
@@ -62,9 +71,19 @@ HELP
 die() { echo "Kernel Lab: $*" >&2; exit 1; }
 admin() { if (( EUID == 0 )); then "$@"; else sudo -- "$@"; fi; }
 
+# Some coreutils implementations cannot replace a target from /dev/stdin.
+# Stage private input in a regular, owner-only file before installing it.
+install_input() (
+    local temp
+    temp=$(mktemp)
+    trap 'unlink -- "$temp"' EXIT
+    cat >"$temp"
+    admin install -D -m"$1" "$temp" "$2"
+)
+
 case "$role" in
     help|-h|--help) usage; exit 0 ;;
-    server|invite|client|menu) ;;
+    server|invite|client|mesh|storage|volume|menu) ;;
     *) die "expected server, invite or client (see --help)" ;;
 esac
 while (($#)); do
@@ -76,13 +95,18 @@ while (($#)); do
             [[ $mode == new ]] || die "choose only one server mode"
             mode=${1#--} ;;
         server:--wireguard|invite:--wireguard) wire=true ;;
+        invite:--storage-only) storage_only=true ;;
         client:--prepare) prepare=true ;;
         invite:--server|client:--server) domain=${2:?missing DNS name}; shift ;;
         server:--no-start) start=false ;;
         server:--interface|client:--interface) iface=${2:?missing interface}; shift ;;
         invite:--url) url=${2:?missing URL}; shift ;;
         invite:--out) out=${2:?missing output file}; shift ;;
-        client:--join) join=${2:?missing join file}; shift ;;
+        client:--join|storage:--join) join=${2:?missing join file}; shift ;;
+        volume:--node) node=${2:?missing storage peer}; shift ;;
+        volume:--share) share=${2:?missing share}; shift ;;
+        volume:--claim) claim=${2:?missing claim}; shift ;;
+        volume:--credentials) credentials=${2:?missing credentials file}; shift ;;
         invite:--name|client:--name) name=${2:?missing node name}; shift ;;
         *) die "unsupported option for $role (see --help)" ;;
     esac
@@ -212,7 +236,7 @@ select_peer() {
     local recorded live key route octet
     local -A used=()
     compose=false
-    if [[ -f $conf/cluster/compose.yaml ]]; then
+    if [[ -f $conf/cluster/compose.yaml && -f $conf/cluster/klwg.conf ]]; then
         compose=true
         wgfile=$conf/cluster/klwg.conf
     else
@@ -253,7 +277,13 @@ write_wire_invite() (
     valid_key "$pub"
     temp=$(mktemp -- "$(dirname -- "$out")/.kl-join.XXXXXXXX")
     trap 'unlink -- "$temp"' EXIT
-    if [[ -n $domain ]]; then
+    if $storage_only; then
+        {
+            printf 'KLS1-'
+            printf '%s\n' "$wire_ip" "$peer" "$client_key" "$domain" | base64 -w0
+            printf '\n'
+        } >"$temp"
+    elif [[ -n $domain ]]; then
         {
             printf 'KL1-'
             local -a fields=("$version" "$url" "$token" "$wire_ip" "$peer" "$client_key" "$domain")
@@ -278,6 +308,9 @@ write_wire_invite() (
     ln -T -- "$temp" "$out" || die "peer reserved at $wire_ip but could not publish invitation"
 )
 invite() {
+    if $storage_only; then
+        $wire && [[ -n $domain && -z $name ]] || die "--storage-only requires --wireguard and --server, without --name"
+    fi
     if [[ -n $name ]]; then
         [[ -n $domain && $name =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "invalid invite name or missing --server"
     fi
@@ -302,6 +335,15 @@ invite() {
         select_peer
     fi
     if $check; then echo "K3s ready. No token issued."; return; fi
+    if $wire && ! $compose && ! systemctl is-active --quiet kernel-lab-peers.socket; then
+        mesh_directory
+    fi
+    if $storage_only; then
+        ! $compose || die "upgrade to a native WireGuard server first"
+        write_wire_invite
+        echo "Storage peer invitation saved to $out (no K3s access). Transfer it privately."
+        return
+    fi
     local token
     token=$("$k3s" token create --kubeconfig "$kubeconfig" --ttl 1h --description "Kernel Lab worker")
     valid_token "$token"
@@ -322,6 +364,16 @@ read_invite() {
         [[ $(stat -c '%s' -- "$join") -le 4096 ]] || die "invitation too large"
         mapfile -t lines <"$join"
         if [[ ${#lines[@]} == 1 && ${lines[0]} == KL1-* ]]; then code=${lines[0]}; fi
+    fi
+    if [[ $role == storage ]]; then
+        [[ ${#lines[@]} == 1 && ${lines[0]} =~ ^KLS1-[a-zA-Z0-9+/]+=*$ ]] || die "use a storage-only key"
+        decoded=$(printf '%s' "${lines[0]#KLS1-}" | base64 -d) || die "invalid storage key"
+        mapfile -t lines <<<"$decoded"
+        [[ ${#lines[@]} == 4 ]] || die "invalid storage key"
+        wire_ip=${lines[0]}; peer=${lines[1]}; client_key=${lines[2]}; domain=${lines[3]}
+        valid_domain
+        valid_wire_peer
+        return
     fi
     if [[ -n $code ]]; then
         [[ ${#code} -le 4096 && $code =~ ^KL1-[a-zA-Z0-9+/]+=*$ ]] || die "invalid key"
@@ -350,16 +402,19 @@ read_invite() {
         [[ -z $iface && $url == "$wire_url" ]] || die "unexpected WireGuard interface or K3s address"
         wire=true
         wire_ip=${lines[3]}; peer=${lines[4]}; client_key=${lines[5]}
-        [[ $wire_ip =~ ^10\.85\.35\.([1-9][0-9]{0,2})$ ]] || die "invalid WireGuard address"
-        local octet=${BASH_REMATCH[1]}
-        ((octet >= 2 && octet <= 254)) || die "invalid WireGuard worker address"
-        valid_key "$peer"
-        valid_key "$client_key"
-        name=${name:-lab-worker-$octet}
+        valid_wire_peer
+        name=${name:-lab-worker-${wire_ip##*.}}
     elif [[ -n $domain ]]; then
         die "--server requires a WireGuard invitation"
     fi
     [[ -z $name || $name =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || die "invalid --name"
+}
+valid_wire_peer() {
+    [[ $wire_ip =~ ^10\.85\.35\.([1-9][0-9]{0,2})$ ]] || die "invalid WireGuard address"
+    local octet=${BASH_REMATCH[1]}
+    ((octet >= 2 && octet <= 254)) || die "invalid WireGuard worker address"
+    valid_key "$peer"
+    valid_key "$client_key"
 }
 download() {
     local file=$cache/$1 hash=$2 source=$3
@@ -394,14 +449,193 @@ get_k3s() {
     download "$binary" "$digest" "https://github.com/k3s-io/k3s/releases/download/$release/$binary"
     k3s_binary="$cache/$binary"
 }
-wire_dependencies() {
-    if ! command -v wg >/dev/null || ! command -v wg-quick >/dev/null ||
-       ! command -v ip >/dev/null || ! command -v iptables >/dev/null; then
-        command -v apt-get >/dev/null || die "install wireguard-tools, iproute2 and iptables"
-        if ! apt-cache show wireguard-tools >/dev/null 2>&1; then admin apt-get update; fi
-        admin apt-get install -y --no-install-recommends wireguard-tools iproute2 iptables
+# Only the WireGuard control address serves the authenticated peers' public routes.
+# No private key, K3s token or storage credential is distributed here.
+mesh_directory() {
+    [[ -n $src && -e $src/deploy/mesh_directory.py ]] || server_source
+    admin install -Dm644 "$src/deploy/mesh_directory.py" /usr/local/lib/kernel-lab/mesh_directory.py
+    install_input 644 /etc/systemd/system/kernel-lab-peers.socket <<'EOF'
+[Unit]
+Description=Kernel Lab WireGuard peer directory
+After=wg-quick@klwg.service
+PartOf=wg-quick@klwg.service
+[Socket]
+BindToDevice=klwg
+ListenStream=10.85.35.1:51886
+Accept=yes
+MaxConnections=32
+[Install]
+WantedBy=wg-quick@klwg.service
+EOF
+    install_input 644 /etc/systemd/system/kernel-lab-peers@.service <<'EOF'
+[Unit]
+Description=Publish the public klwg peers
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/kernel-lab/mesh_directory.py
+StandardInput=socket
+StandardError=journal
+DynamicUser=true
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RuntimeMaxSec=12
+EOF
+    admin systemctl daemon-reload
+    admin systemctl enable --now kernel-lab-peers.socket
+}
+
+mirrored_wsl() {
+    [[ $platform_name == WSL2 ]] && command -v wslinfo >/dev/null &&
+        [[ $(wslinfo --networking-mode) == mirrored ]]
+}
+
+# Windows mirrors its tunnel address and control route into WSL. Select the
+# Linux tunnel for this one subnet before the mirrored-host policy rules.
+mesh_routing() {
+    mirrored_wsl || return 0
+    local unit=/etc/systemd/system/wg-quick@klwg.service.d/kernel-lab-routes.conf
+    install_input 755 /usr/local/lib/kernel-lab/mesh-routes <<'EOF'
+#!/bin/bash
+set -euo pipefail
+net=10.85.35.0/24
+table=51885
+if [[ $1 = down ]]; then
+    ip -4 rule del pref 0 to "$net" lookup "$table" 2>/dev/null || true
+    ip -4 route del table "$table" local "$2/32" dev lo 2>/dev/null || true
+    exit 0
+fi
+addr=$(ip -o -4 addr show dev klwg | awk '{split($4,a,"/");print a[1]}')
+[[ $addr = "$2" ]]
+other=$(ip -4 route show table "$table" 2>/dev/null || true)
+while read -r route; do
+    [[ -z $route || $route == "$net dev klwg "* || $route == "local $addr dev lo "* ]] ||
+        { echo "Policy table $table already in use" >&2; exit 1; }
+done <<<"$other"
+ip -4 route replace table "$table" "$net" dev klwg src "$addr"
+ip -4 route replace table "$table" local "$addr/32" dev lo
+if ! ip -4 rule show pref 0 | grep -Fq "to $net lookup $table"; then
+    ip -4 rule add pref 0 to "$net" lookup "$table"
+fi
+EOF
+    install_input 644 "$unit" <<EOF
+[Service]
+ExecStartPost=/usr/local/lib/kernel-lab/mesh-routes up $wire_ip
+ExecStopPost=-/usr/local/lib/kernel-lab/mesh-routes down $wire_ip
+EOF
+    if ip link show klwg &>/dev/null; then
+        admin /usr/local/lib/kernel-lab/mesh-routes up "$wire_ip"
     fi
-    if [[ $role == client ]]; then
+}
+
+mesh_client() {
+    install_input 755 /usr/local/lib/kernel-lab/mesh-sync <<'EOF'
+#!/bin/bash
+# A native wg set transaction updates just the peer routes. Leave live sessions alone.
+set -euo pipefail
+export LC_ALL=C
+iface=klwg
+conf=/etc/wireguard/klwg.conf
+server=$(awk '$1=="PublicKey" {print $3;exit}' "$conf")
+self=$(wg show "$iface" public-key)
+address=$(ip -o -4 addr show dev "$iface" | awk '{split($4,a,"/");print a[1]}')
+[[ -n $server && -n $self && -n $address ]]
+snapshot=$(curl --fail --noproxy '*' --silent --show-error --max-time 10 --max-filesize 65536 \
+    --interface "$iface" http://10.85.35.1:51886/peers)
+declare -A current=() endpoints=() seen=() used=()
+while read -r key value; do current[$key]=$value; done <<<"$(wg show "$iface" allowed-ips)"
+while read -r key value; do endpoints[$key]=$value; done <<<"$(wg show "$iface" endpoints)"
+[[ -n ${current[$server]:-} ]]
+changes=()
+if [[ ${current[$server]} != 10.85.35.1/32 ]]; then
+    changes+=(peer "$server" allowed-ips 10.85.35.1/32)
+fi
+while read -r key ip endpoint extra; do
+    [[ $key =~ ^[A-Za-z0-9+/]{43}=$ && $key != "$server" && -z $extra ]]
+    [[ $ip =~ ^10\.85\.35\.([1-9][0-9]{0,2})$ ]]
+    ((BASH_REMATCH[1]>1 && BASH_REMATCH[1]<255))
+    [[ $endpoint = - || $endpoint =~ ^(\[[A-Fa-f0-9:.]+\]|[0-9.]+):[0-9]{1,5}$ ]]
+    [[ ! -v used[$ip] && ! -v seen[$key] ]]
+    seen[$key]=$ip
+    used[$ip]=1
+    [[ $key != "$self" && $endpoint != - ]] || continue
+    # In mirrored WSL, the Windows host's tunnel IP is also a local interface.
+    # Its public IPv6 would route back to Linux. Use the native shared loopback.
+    if [[ -e /etc/systemd/system/wg-quick@klwg.service.d/kernel-lab-routes.conf ]] &&
+        ip -o -4 addr show | awk -v ip="$ip" '$2!="klwg" && index($4,ip "/")==1 {ok=1} END{exit !ok}'; then
+        endpoint="127.0.0.1:${endpoint##*:}"
+    fi
+    if [[ ${current[$key]:-} != "$ip/32" ]]; then
+        changes+=(peer "$key" allowed-ips "$ip/32" endpoint "$endpoint" persistent-keepalive 25)
+    elif [[ ${endpoints[$key]:-} != "$endpoint" ]]; then
+        changes+=(peer "$key" endpoint "$endpoint")
+    fi
+done <<<"$snapshot"
+[[ ${seen[$self]:-} = "$address" ]]
+for key in "${!current[@]}"; do
+    if [[ $key != "$server" && ! -v seen[$key] ]]; then changes+=(peer "$key" remove); fi
+done
+if ((${#changes[@]})); then wg set "$iface" "${changes[@]}"; fi
+EOF
+    install_input 644 /etc/systemd/system/kernel-lab-mesh.service <<'EOF'
+[Unit]
+Description=Apply direct WireGuard peer routes
+After=network-online.target wg-quick@klwg.service
+ConditionPathExists=/sys/class/net/klwg
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/kernel-lab/mesh-sync
+TimeoutStartSec=25
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+EOF
+    install_input 644 /etc/systemd/system/kernel-lab-mesh.timer <<'EOF'
+[Unit]
+Description=Discover new Kernel Lab peers and refresh unreachable endpoints
+PartOf=wg-quick@klwg.service
+After=wg-quick@klwg.service
+[Timer]
+OnActiveSec=5s
+OnUnitActiveSec=30s
+AccuracySec=1s
+[Install]
+WantedBy=wg-quick@klwg.service
+EOF
+    admin systemctl daemon-reload
+    admin systemctl enable --now kernel-lab-mesh.timer
+    admin systemctl start kernel-lab-mesh.service
+    # Persist the /32 control peer only after a complete successful reconciliation.
+    admin sed -i 's@^AllowedIPs = 10\.85\.35\.0/24$@AllowedIPs = 10.85.35.1/32@' "$wgfile"
+}
+mesh_upgrade() {
+    if admin grep -Fxq '# Kernel Lab server' "$wgfile"; then
+        $check || mesh_directory
+    elif admin grep -Eq '^# Kernel Lab (client|storage)$' "$wgfile"; then
+        if ! $check; then
+            wire_ip=$(ip -o -4 addr show dev klwg | awk '{split($4,a,"/");print a[1]}')
+            [[ $wire_ip =~ ^10\.85\.35\.[0-9]+$ ]] || die "unexpected klwg address"
+            mesh_routing
+            mesh_client
+        fi
+    else
+        die "requires a managed klwg installation"
+    fi
+}
+
+wire_dependencies() {
+    if ! command -v curl >/dev/null || ! command -v wg >/dev/null || ! command -v wg-quick >/dev/null ||
+       ! command -v ip >/dev/null || ! command -v iptables >/dev/null; then
+        command -v apt-get >/dev/null || die "install curl wireguard-tools, iproute2 and iptables"
+        if ! apt-cache show wireguard-tools >/dev/null 2>&1; then admin apt-get update; fi
+        admin apt-get install -y --no-install-recommends curl wireguard-tools iproute2 iptables
+    fi
+    if [[ $role != server ]]; then
         resolver=/usr/share/doc/wireguard-tools/examples/reresolve-dns/reresolve-dns.sh
         if [[ ! -x $resolver ]]; then
             download reresolve-dns.sh e29ac2553d5af4db0c5b0923d99a547332e8703319a1713115ef520049b740df \
@@ -412,7 +646,7 @@ wire_dependencies() {
     fi
 }
 wire_dns() {
-    admin install -m644 /dev/stdin /etc/systemd/system/kernel-lab-wg-dns.service <<EOF
+    install_input 644 /etc/systemd/system/kernel-lab-wg-dns.service <<EOF
 [Unit]
 Description=Refresh the WireGuard endpoint after stale handshakes
 After=network-online.target wg-quick@klwg.service
@@ -427,7 +661,7 @@ ProtectSystem=strict
 PrivateTmp=true
 CapabilityBoundingSet=CAP_NET_ADMIN
 EOF
-    admin install -m644 /dev/stdin /etc/systemd/system/kernel-lab-wg-dns.timer <<'EOF'
+    install_input 644 /etc/systemd/system/kernel-lab-wg-dns.timer <<'EOF'
 [Unit]
 Description=Check the klwg peer DNS endpoint every 30 seconds
 PartOf=wg-quick@klwg.service
@@ -445,7 +679,7 @@ wire_config() {
     if [[ $role == server ]]; then
         echo 'ListenPort = 51885'
     else
-        printf '\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.85.35.0/24\nEndpoint = %s:51885\nPersistentKeepalive = 25\n' \
+        printf '\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.85.35.1/32\nEndpoint = %s:51885\nPersistentKeepalive = 25\n' \
             "$peer" "$domain"
     fi
 }
@@ -454,33 +688,45 @@ wire_install() {
     wire_dependencies
     if admin test -e "$wgfile"; then
         admin grep -Fxq "# Kernel Lab $role" "$wgfile" || die "existing unmanaged $wgfile"
-        if [[ $role == client ]]; then
+        if [[ $role != server ]]; then
             wire_config | admin cmp -s - "$wgfile" || die "WireGuard already uses another key or domain"
         fi
     else
         local routes
         routes=$(ip -4 route show match 10.85.35.0/24)
-        if ip link show klwg &>/dev/null || grep -qvE '^(default |$)' <<<"$routes" ||
-           [[ -n $(ip -4 route show root 10.85.35.0/24) ]]; then
+        if mirrored_wsl && [[ $role != server ]] &&
+           ip -o -4 addr show | grep -Eq ' inet 10\.85\.35\.[0-9]+/24 '; then
+            # This host can itself be a storage peer. Never reuse its tunnel IP.
+            ip -o -4 addr show | grep -Fq " inet $wire_ip/" && die "duplicate WireGuard address"
+        elif grep -qvE '^(default |$)' <<<"$routes" || [[ -n $(ip -4 route show root 10.85.35.0/24) ]]; then
+            die "subnet 10.85.35.0/24 already in use"
+        fi
+        if ip link show klwg &>/dev/null; then
             die "interface klwg or subnet 10.85.35.0/24 already in use"
         fi
         if [[ $role == server ]]; then private=$(wg genkey); fi
         admin install -d -m700 /etc/wireguard
-        wire_config | admin install -m600 /dev/stdin "$wgfile"
+        wire_config | install_input 600 "$wgfile"
     fi
-    if [[ $role == client ]]; then wire_dns; else wire_forwarding; fi
-    admin install -D -m644 /dev/stdin "/etc/systemd/system/$unit.service.d/kernel-lab-wg.conf" <<'EOF'
+    if [[ $role != server ]]; then wire_dns; fi
+    mesh_routing
+    if [[ $role != storage ]]; then
+        install_input 644 "/etc/systemd/system/$unit.service.d/kernel-lab-wg.conf" <<'EOF'
 [Unit]
 Requires=wg-quick@klwg.service
 After=wg-quick@klwg.service
 EOF
+    fi
     admin systemctl daemon-reload
     admin systemctl enable --now wg-quick@klwg.service
     ip -o -4 address show dev klwg | grep -Fq " $wire_ip/24 " || die "unexpected klwg address"
-    if [[ $role == client ]]; then
+    if [[ $role == server ]]; then
+        mesh_directory
+    else
         admin systemctl enable --now kernel-lab-wg-dns.timer
         for ((i=0; i<30; i++)); do
             if admin wg show klwg latest-handshakes | awk -v key="$peer" '$1==key && $2>0 && systime()-$2<180 {ok=1} END {exit !ok}'; then
+                mesh_client
                 echo "WireGuard connected to $domain"
                 return
             fi
@@ -531,8 +777,8 @@ install_proxy() {
         admin cmp -s - "$dropin" <<<"$config" || die "refusing to replace $dropin"
         if admin cmp -s - "$file" <<<"$proxy_env"; then return; fi
     fi
-    admin install -m600 /dev/stdin "$file" <<<"$proxy_env"
-    admin install -D -m644 /dev/stdin "$dropin" <<<"$config"
+    install_input 600 "$file" <<<"$proxy_env"
+    install_input 644 "$dropin" <<<"$config"
     admin systemctl daemon-reload
     if systemctl is-active --quiet "$unit"; then
         echo "Proxy saved. Drain this node and restart $unit to apply the change."
@@ -701,7 +947,7 @@ native_install() {
         # The regular user runs k3s token with a private kubeconfig. Allow the CLI to
         # check for config.yaml.d without granting directory listing or file access.
         admin install -d -m711 /etc/rancher/k3s
-        printf '%s\n' "$fingerprint" | admin install -m600 /dev/stdin "$marker"
+        printf '%s\n' "$fingerprint" | install_input 600 "$marker"
     fi
     if $wire; then wire_install; fi
     install_proxy
@@ -711,7 +957,7 @@ native_install() {
         return
     fi
     if [[ $role == client ]]; then
-        printf '%s\n' "$token" | admin install -m600 /dev/stdin /etc/rancher/k3s/kernel-lab.token
+        printf '%s\n' "$token" | install_input 600 /etc/rancher/k3s/kernel-lab.token
     fi
     admin install -m755 "$k3s_binary" "$k3s"
     echo "Starting $unit. First boot may take several minutes. Check journalctl -u $unit if needed."
@@ -757,11 +1003,43 @@ client_install() {
     native_install
     echo "K3s agent started. Confirm Ready on the server. No Kernel Lab server was installed."
 }
+storage_install() {
+    read_invite
+    if $check; then echo "Storage invitation OK. No K3s access."; return; fi
+    getent ahosts "$domain" >/dev/null || die "cannot resolve $domain"
+    wire_install
+    echo "Storage peer ready at $wire_ip. Publish a read-only SMB share on klwg."
+}
+
+volume_install() {
+    [[ -n $node && -n $share && -n $claim && -f $credentials ]] ||
+        die "supply --node, --share, --claim and --credentials"
+    export PATH="$data/server/bin:$PATH" KUBECONFIG="$kubeconfig"
+    [[ -r $kubeconfig ]] && command -v kubectl >/dev/null || die "run volume on the server"
+    server_source
+    if [[ -z $(kubectl get csidriver smb.csi.k8s.io --ignore-not-found -o name) ]]; then
+        $check && die "SMB CSI not installed. Running without --check installs the driver"
+        command -v helm >/dev/null || die "install Helm or provision the SMB CSI driver"
+        local chart=csi-driver-smb-1.20.4.tgz
+        download "$chart" 27116d0a703d9b7dee87ae65a0ffc95d47dfa4092b0191f1bb7e7cab79abb7f0 \
+            "https://raw.githubusercontent.com/kubernetes-csi/csi-driver-smb/master/charts/v1.20.4/$chart"
+        helm upgrade --install csi-driver-smb "$cache/$chart" --namespace kube-system \
+            --set windows.enabled=false --wait --timeout 5m
+    fi
+    local flags=()
+    if $check; then flags+=(--check); fi
+    python3 "$src/deploy/k3s/storage.py" --node "$node" --share "$share" --claim "$claim" \
+        --credentials "$credentials" "${flags[@]}"
+}
+
 main() {
     token=
     if [[ $role == menu ]]; then choose_role; fi
     platform
     case $role in
+        storage) storage_install ;;
+        volume) volume_install ;;
+        mesh) mesh_upgrade ;;
         invite) invite ;;
         client) client_install ;;
         server)

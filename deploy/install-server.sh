@@ -5,43 +5,6 @@ units=$HOME/.config/systemd/user
 venv=$server/venv
 py=$venv/bin/python
 
-# Docker may set FORWARD to DROP. Only relay Flannel and kubelet packets
-# between authenticated peers on the server's private WireGuard interface.
-wire_forwarding() {
-    local target=/etc/systemd/system/wg-quick@klwg.service.d/kernel-lab-k3s.conf
-    local subnet=10.85.35.0/24 rule config
-    local -a common=(-i klwg -o klwg -s "$subnet" -d "$subnet" -m comment --comment kernel-lab-k3s)
-    local -a ports=(
-        "-p udp --dport 8472"
-        "-p tcp --dport 10250"
-        "-p tcp --sport 10250 -m conntrack --ctstate ESTABLISHED"
-    )
-    config=$(
-        echo '[Service]'
-        echo 'ExecStartPost=sysctl -qw net.ipv4.conf.klwg.forwarding=1'
-        for rule in "${ports[@]}"; do
-            echo "ExecStartPost=iptables -w 10 -A FORWARD ${common[*]} $rule -j ACCEPT"
-            echo "ExecStopPost=-iptables -w 10 -D FORWARD ${common[*]} $rule -j ACCEPT"
-        done
-    )
-    if admin test -e "$target"; then
-        admin cmp -s - "$target" <<<"$config" || die "refusing to replace $target"
-    else
-        admin install -D -m644 /dev/stdin "$target" <<<"$config"
-    fi
-    # A retry can find the interface already up. Reconcile without a restart.
-    if systemctl is-active --quiet wg-quick@klwg.service; then
-        local -a match
-        admin sysctl -qw net.ipv4.conf.klwg.forwarding=1
-        for rule in "${ports[@]}"; do
-            read -ra match <<<"$rule"
-            if ! admin iptables -w 10 -C FORWARD "${common[@]}" "${match[@]}" -j ACCEPT 2>/dev/null; then
-                admin iptables -w 10 -A FORWARD "${common[@]}" "${match[@]}" -j ACCEPT
-            fi
-        done
-    fi
-}
-
 server_dependencies() {
     local packages=() cmd
     for cmd in curl git bwrap g++ python3; do

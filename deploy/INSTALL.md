@@ -11,7 +11,7 @@ curl -fsSL https://github.com/smresnf/kernel-lab/releases/latest/download/instal
 若要锁定版本或先审阅脚本，在空目录执行以下命令。
 
 ```bash
-release=https://github.com/smresnf/kernel-lab/releases/download/v0.1.6
+release=https://github.com/smresnf/kernel-lab/releases/download/v0.1.7
 curl -fsSLO "$release/install.sh"
 curl -fsSLO "$release/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS && bash install.sh
@@ -64,7 +64,7 @@ bash install.sh client --prepare --offline-images
 bash install.sh client --join "$HOME/kernel-lab.join" --offline-images
 ```
 
-该选项只预载镜像。安装器从 GitHub Releases 下载归档并核对 SHA-256，启动前交给 [K3s 原生镜像导入](https://docs.k3s.io/add-ons/import-images)。主程序和系统依赖仍需下载或提前准备。v0.1.6 沿用 v0.1.1 的镜像，amd64 归档的下载量如下。
+该选项只预载镜像。安装器从 GitHub Releases 下载归档并核对 SHA-256，启动前交给 [K3s 原生镜像导入](https://docs.k3s.io/add-ons/import-images)。主程序和系统依赖仍需下载或提前准备。v0.1.7 沿用 v0.1.1 的镜像，amd64 归档的下载量如下。
 
 | 镜像包 | server | client |
 |---|---:|---:|
@@ -90,15 +90,13 @@ K3s 从 `/var/lib/rancher/k3s/agent/images/` 导入，启用 [K3s 条件导入](
 
 1. 给 server 准备一个能从 client 访问的域名，允许 UDP 51885 入站。对动态 IPv6，使用路由器或 DDNS 服务更新 AAAA 记录。推荐使用指向这台机器的独立域名，避免不可达的 A 记录和 HTTP 代理。client 必须有能到达该地址的网络，WSL2 也要在发行版内验证。脚本不需要域名服务商的账号。
 2. 预留 `klwg` 和 `10.85.35.0/24`。两端需要内核支持 WireGuard、VXLAN 和 systemd。在 apt 系统上安装器会补齐 wireguard-tools、iproute2、iptables。其他系统请预装，server 还需要 flock。只允许私网访问 K3s 端口。不要将 UDP 8472 暴露到公网。
-3. 在新 server 上用日后登录 Codex 的普通用户安装。已有容器化 Kernel Lab 工作站可以直接签发，无需重装 server 或已有节点。
+3. 在新 server 上用日后登录 Codex 的普通用户安装。已有原生集群可按下文单独升级组网服务。
 
 ```bash
 bash install.sh server --wireguard
 ```
 
-server 安装器通过 `wg-quick@klwg.service` 的 systemd 配置仅转发进出接口均为 `klwg`、两端均在 `10.85.35.0/24` 的 UDP 8472、TCP 10250 和该 TCP 连接的回包。隧道停止时移除这些规则。系统的默认转发策略和公网入站规则保持不变。如果另有显式拒绝规则，需由管理员核对规则顺序。已有私网、已有集群和 client 不添加这些转发规则。
-
-每台 client 在 server 上单独签发。加 `--check` 只检查服务和可用地址。已有工作站需有原来的 `~/.config/kernel-lab/cluster/compose.yaml` 以及运行中的 vpn 服务。
+节点间的 Flannel、kubelet 和存储流量经过各自的 WireGuard 直连链路。每台 client 在 server 上单独签发。加 `--check` 只检查服务和可用地址。
 
 ```bash
 bash install.sh invite --wireguard --out "$HOME/client.join"
@@ -120,6 +118,61 @@ client 先用 `wg-quick` 建立隧道，握手成功后再连接 `https://10.85.
 - 撤销权限时，对已加入节点先排空工作并移除 K3s 节点。在 server 上按地址核对 `sudo wg show klwg allowed-ips`，把相应的公钥保存到变量 `peer`，用 `sudo wg set klwg peer "$peer" remove` 移除该对端，同时从 `/etc/wireguard/klwg.conf` 删除相应的 `[Peer]` 段。容器化工作站在 vpn 服务内运行 wg，持久配置位于 `~/.config/kernel-lab/cluster/klwg.conf`。若邀请泄露，立即撤销对端并用 [K3s token delete](https://docs.k3s.io/cli/token) 删除尚未过期的入群令牌。不要粘贴令牌或私钥。
 - 使用动态 IPv6 时，配置始终保留域名。client 每 30 秒调用 [WireGuard 官方 DNS 脚本](https://git.zx2c4.com/wireguard-tools/tree/contrib/reresolve-dns/reresolve-dns.sh)，距上次握手超过 135 秒才重新解析。恢复时间也受 DNS 缓存、DDNS 更新和握手重试影响。使用系统随附的脚本，缺少时下载固定版本并校验 SHA-256。
 - 在 client 查看 `systemctl is-active wg-quick@klwg kernel-lab-wg-dns.timer k3s-agent`、`sudo wg show klwg endpoints` 及 `sudo wg show klwg latest-handshakes`。在 server 按下文检查节点状态。IPv6 改变后无需重装 K3s。
+
+## 节点直连与只读存储
+
+新装的原生 server 和 client 自动加入全互联网络。已有原生集群先在 server、再在每台 client 上执行 `bash install.sh mesh`。只更新组网服务，保留 WireGuard 身份和 K3s 注册。容器化 vpn 旧部署请先迁移到原生 server。升级期间没有完成互联的节点之间可能暂时无法通信，先排空工作。
+
+- 每个节点只给对端一个 `/32`。server 在隧道内的 `10.85.35.1:51886` 提供 [WireGuard](https://www.wireguard.com/) 已知的公钥、内网 IP 和最近认证的 UDP 地址。Linux 用 systemd 定时器每 30 秒获取一次，Windows 用计划任务每分钟获取一次。新节点第一次握手后，其他机器用 `wg set` 增量更新。撤销也在下一次成功同步时生效。目录短暂离线时保留原有连接。
+- server 仍需域名和 DDNS。其他节点可以使用动态公网 IPv6，无需逐台维护 DNS。节点之间需要可达的 UDP 路径，受限 NAT 或入站防火墙可能阻止直连。不会自动改用 server 中继。只通过隧道开放服务端口。`sudo wg show klwg allowed-ips` 和 `sudo wg show klwg latest-handshakes` 可核对每个对端。
+- Windows 同机运行 [WSL2 镜像网络](https://learn.microsoft.com/windows/wsl/networking#mirrored-mode-networking) 时，两个系统要分别领取邀请，使用不同地址和端口。Windows 默认 UDP 51887，Linux 自动选端口。同机 WireGuard 通过本机回环通信。安装器为 WSL 的实验网段设置独立路由，不改变默认上网路径。
+
+### 一台机器提供共享
+
+已有的 server、client 直接使用各自的 WireGuard 地址。仅用于存储的机器，在 server 上另签发一份邀请。这份邀请只含隧道信息，没有 K3s 令牌。仅授予可信设备。请通过私密通道传输邀请文件和共享凭据。
+
+```bash
+bash install.sh invite --wireguard --storage-only --server lab.example.com --out "$HOME/storage.join"
+```
+
+**Linux** 上仅存储的主机运行 `bash install.sh storage --join "$HOME/storage.join"`。已有集群节点跳过这步。使用本机 Samba 在 klwg 地址上提供已有目录，限制来源为隧道网段，使用专门的只读账号，禁用访客并要求 SMB 3.1.1 加密。保留主机原有 Samba 服务和权限管理。暂存卷的配置模板也可用 `project_mounts.py --storage-ip` 指定其实际宿主地址。
+
+**Windows x64** 上从同一版本的 Releases 获取 `install-storage.ps1` 并核对 SHA-256。准备已有目录和专用账号凭据。凭据文本文件只有两行，分别是 `username=` 加一个新本地账号名，以及 `password=` 加至少 30 位随机密码。建议使用随机生成的 Base64 文本，使用 ASCII 文件，权限只给管理员。以管理员身份执行以下命令。
+
+```powershell
+.\install-storage.ps1 -Join .\storage.join -Share Models -Path 'D:\data' -CredentialFile .\reader.ini
+```
+
+脚本使用[官方隧道服务](https://github.com/WireGuard/wireguard-windows/blob/master/docs/enterprise.md)，缺少 WireGuard 时校验 MSI 签名后安装。只为指定目录新建加密的只读共享。请确认 NTFS 权限允许专用账号读取该目录，脚本不会递归修改磁盘权限。仅在 klwg 上为隧道网段添加 TCP 445 入站规则，不要在公网开放 SMB。若已安装这个存储节点，后续更新脚本可以省略 `-Join`。
+
+### 在 server 注册共享
+
+在 server 上使用同一份专用凭据文件，以普通用户运行。`--node` 可以是 K3s 节点名或存储机的 WireGuard 地址。以下假设该机器分到了 `10.85.35.4`。
+
+```bash
+chmod 600 "$HOME/reader.ini"
+bash install.sh volume --node 10.85.35.4 --share Models --claim project-models --credentials "$HOME/reader.ini"
+```
+
+该命令在缺少 [SMB CSI](https://github.com/kubernetes-csi/csi-driver-smb/blob/master/docs/driver-parameters.md) 时通过 Helm 安装驱动，然后创建 Secret、保留数据的静态 PV 和 opensandbox 命名空间的只读 PVC。`--check` 使用 API server 的 dry-run，不能替代实际挂载测试。每个共享单独使用一个卷，更换来源时使用新卷名。确认加入和挂载后删除两端临时邀请与凭据文件，将所需备份留在受限存储中。
+
+在 `~/.config/kernel-lab/config.toml` 中，把项目已经授权的目录名映射到该 PVC。已有 `exports` 时只添加对应的 `export_claims` 项。面板从空白创建的项目沿用 `default_inputs`，需要时也在该处填写相同映射。
+
+```toml
+[repositories.example.inputs.exports]
+models = "/mnt/models"
+
+[repositories.example.inputs.export_claims]
+models = "project-models"
+```
+
+本机主 Agent 和路径校验仍使用原有授权路径，它应指向同一数据。开发和验收 Pod 直接从工作节点挂载存储机上的卷，根目录和子目录都按项目选定的沙盒路径只读挂载。Git 固定版本仍使用独立快照。缺少独立卷会导致 Pod 挂载失败，不会退回暂存卷。共享中的文件可以由数据所有者更新，不能当作固定版本。
+
+迁移原有暂存共享时按以下顺序操作。只注册新的独立 PVC 不需要重建暂存共享。
+
+1. 用 `deploy/k3s/project_mounts.py` 重新生成清单。它会排除独立卷，核对没有其他上层目录重复共享这份数据。
+2. 排空会话，暂停面板。若需要重建 Samba 容器，先停止所有引用暂存 PVC 的 Pod。使用本仓库的镜像服务时还需暂时移除 `kernel-lab-reader` DaemonSet，保存原始清单。保留 PVC、PV 和数据。各节点用 `findmnt -t cifs` 确认 CSI 已卸载暂存共享，否则旧文件句柄可能导致 `stale file handle`。
+3. 应用共享清单，确认共享就绪，再用原清单恢复镜像服务并等待 DaemonSet 就绪。重启面板后在实际 Pod 中检查 `/proc/mounts` 的服务器地址和只读标志，也可在 Windows 通过 `Get-SmbSession` 核对各工作节点的来源。
 
 ## 沿用已有私网新建 server
 

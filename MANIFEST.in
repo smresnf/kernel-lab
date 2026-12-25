@@ -1,5 +1,6 @@
 include install.sh
-include deploy/INSTALL.md deploy/init-server.py
+include deploy/INSTALL.md deploy/init-server.py deploy/mesh_directory.py
+recursive-include deploy/windows *.ps1
 recursive-include deploy *.conf *.caddy *.service *.sh *Dockerfile
 recursive-include deploy/k3s *.yaml *.txt *.py *.md cri-containerd.apparmor.d LICENSE.containerd
 recursive-include examples *.toml *.py *.hpp *.cpp *.md

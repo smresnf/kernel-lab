@@ -128,10 +128,13 @@ async def crane(channel, *args, missing=False):
 def shared_volumes(projection, volumes):
     shared = []
     for v in volumes:
+        if v["pvc"]["claimName"] != projection.inputs.claim:
+            shared.append(v)
+            continue
         if (
             v["mountPath"] != "/kl-ccache"
             and not v["subPath"].startswith("refs/")
-            and v["subPath"] not in projection.paths.values()
+            and v["subPath"] not in projection.staged_paths
         ):
             continue
         key = v["subPath"].removeprefix("refs/")

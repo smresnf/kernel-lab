@@ -1,5 +1,6 @@
 """Exercise the standalone CLI with private fixtures, no cluster and no sudo."""
 
+import base64
 import hashlib
 import os
 import shutil
@@ -288,40 +289,73 @@ def test_k3s_api_download_rejects_wrong_content_before_sudo(installer, tmp_path)
     assert not list((tmp_path / ".cache/kernel-lab/downloads").iterdir())
 
 
-def test_forward_rules_are_limited_to_the_private_interface_and_removed_on_stop(tmp_path):
-    # Capture the actual systemd drop-in without touching a host firewall.
-    command = r"""
-    set -euo pipefail
-    data=$HOME
-    source deploy/install-server.sh
-    systemctl() { return 1; }
-    admin() {
-        case $1 in
-            test) return 1 ;;
-            install) cat ;;
-            *) exit 9 ;;
-        esac
-    }
-    wire_forwarding
-    """
-    out = subprocess.check_output(
-        ["bash", "-c", command], cwd=ROOT, env={"HOME": str(tmp_path)}, text=True
+def test_mesh_updates_are_direct_and_atomic(tmp_path):
+    script = (ROOT / "install.sh").read_text()
+    script = script.split(" /usr/local/lib/kernel-lab/mesh-sync <<'EOF'\n", 1)[1].split("\nEOF", 1)[0]
+    script = script.replace("/etc/wireguard/klwg.conf", '"$HOME/klwg.conf"').replace(
+        "/etc/systemd/system/", "$HOME/units/"
     )
-    start = "ExecStartPost=iptables -w 10 -A FORWARD "
-    stop = "ExecStopPost=-iptables -w 10 -D FORWARD "
-    rules = [line[len(start) :] for line in out.splitlines() if line.startswith(start)]
-    assert len(rules) == 3
-    assert [line[len(stop) :] for line in out.splitlines() if line.startswith(stop)] == rules
-    for rule in rules:
-        assert rule.startswith("-i klwg -o klwg -s 10.85.35.0/24 -d 10.85.35.0/24 ")
-        assert rule.endswith(" -j ACCEPT")
-    assert {rule.split(" -p ")[1].removesuffix(" -j ACCEPT") for rule in rules} == {
-        "udp --dport 8472",
-        "tcp --dport 10250",
-        "tcp --sport 10250 -m conntrack --ctstate ESTABLISHED",
-    }
-    assert "net.ipv4.conf.klwg.forwarding=1" in out
-    assert "ip_forward=" not in out and " -P " not in out
+    (tmp_path / "klwg.conf").write_text(f"PublicKey = {SERVER_PUB}\n")
+    peer, new, revoked = (c * 42 + "A=" for c in "bcd")
+    executable(tmp_path / "curl", 'cat "$HOME/peers"')
+    executable(tmp_path / "ip", "echo '4: klwg inet 10.85.35.2/24 scope global klwg'")
+    executable(
+        tmp_path / "wg",
+        f"""case "$*" in
+        "show klwg public-key") echo '{WORKER_PUB}' ;;
+        "show klwg allowed-ips")
+            printf '%s\\t%s\\n' '{SERVER_PUB}' 10.85.35.0/24 '{peer}' 10.85.35.3/32 '{revoked}' 10.85.35.5/32 ;;
+        "show klwg endpoints")
+            printf '%s\\t%s\\n' '{SERVER_PUB}' '[2001:db8::1]:51885' '{peer}' '[2001:db8::3]:40321' ;;
+        "set klwg "*) echo "$@" >>"$HOME/applied" ;;
+        *) exit 42 ;;
+        esac""",
+    )
+    applied = tmp_path / "applied"
+    me = f"{WORKER_PUB}\t10.85.35.2\t[2001:db8::2]:40322\n"
+    changed = f"{peer}\t10.85.35.3\t[2001:db8::7]:40555\n"
+    joined = f"{new}\t10.85.35.4\t[2001:db8::4]:51887\n"
+
+    def run(data):
+        (tmp_path / "peers").write_text(data)
+        return subprocess.run(
+            ["/bin/bash", "-c", script],
+            cwd=tmp_path,
+            env={"PATH": f"{tmp_path}:/usr/bin:/bin", "HOME": str(tmp_path)},
+        ).returncode
+
+    for invalid in (
+        "",
+        changed,
+        me + me,
+        me + changed + joined.replace(".4", ".3"),
+        me + joined.replace("10.85.35.4", "10.85.35.0/24"),
+        me + joined + "broken",
+    ):
+        assert run(invalid) != 0
+        assert not applied.exists()
+    assert run(me + changed + joined) == 0
+    assert applied.read_text().splitlines() == [
+        f"set klwg peer {SERVER_PUB} allowed-ips 10.85.35.1/32 "
+        f"peer {peer} endpoint [2001:db8::7]:40555 "
+        f"peer {new} allowed-ips 10.85.35.4/32 endpoint [2001:db8::4]:51887 persistent-keepalive 25 "
+        f"peer {revoked} remove"
+    ]
+    applied.unlink()
+    assert run(me + f"{peer}\t10.85.35.3\t-\n") == 0
+    assert peer not in applied.read_text()
+
+
+def test_storage_only_invitation_is_not_a_worker_token(installer, tmp_path):
+    join = tmp_path / "storage.join"
+    payload = f"10.85.35.7\n{SERVER_PUB}\n{WORKER_PRIVATE}\nlab.example.test\n"
+    join.write_text("KLS1-" + base64.b64encode(payload.encode()).decode() + "\n")
+    join.chmod(0o600)
+    assert "No K3s" in installer("storage", "--join", join, "--check")
+    installer("client", "--join", join, "--check", ok=False)
+    installer("storage", "--join", wire_file(tmp_path / "client.join"), "--check", ok=False)
+    join.write_text("KLS1-" + base64.b64encode(payload.replace(".7\n", ".255\n").encode()).decode())
+    installer("storage", "--join", join, "--check", ok=False)
 
 
 @pytest.mark.parametrize(
