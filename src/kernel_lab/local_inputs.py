@@ -276,7 +276,11 @@ def mounts(projection, volumes, roots, source, digest, node):
 
     for item in volumes:
         sub = item["subPath"]
-        if item["mountPath"] == "/kl-ccache":
+        if (
+            item["mountPath"] == "/kl-ccache"
+            or sub in projection.paths.values()
+            and not sub.startswith("refs/")
+        ):
             add(item, sub, projection.inputs.claim)
         elif sub.startswith("refs/"):
             if sub.removeprefix("refs/") in cache.resources:

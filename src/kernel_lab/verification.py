@@ -337,7 +337,14 @@ async def run(
             try:
                 command = (
                     "set -o pipefail\npython3 -I -c "
-                    + shlex.quote(ccache.EXPORT)
+                    + shlex.quote(
+                        ccache.export(
+                            projection.project.target(key)
+                            if (key := projection.inputs.ccache_seed)
+                            and key in projection.project.resources
+                            else None
+                        )
+                    )
                     + f" | head -c {ccache.MAX_ARCHIVE + 1}"
                 )
                 payload = await execute(executor, pod, command, 120, binary_limit=ccache.MAX_ARCHIVE)

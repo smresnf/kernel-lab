@@ -11,7 +11,6 @@
 .projectEntry .line > b,
 .projectEntry .projectRefs,
 .projectEntry .projectFacts,
-.sourceInfo span,
 .projectTabs {
   display: flex;
   gap: 8px;
@@ -33,7 +32,6 @@
 .projectEntry p,
 .projectRefs,
 .projectFacts,
-.sourceInfo,
 .projectCheck small {
   color: var(--sub);
   font-size: 12px;
@@ -53,14 +51,13 @@
 .projectRefs span {
   margin-left: 6px;
 }
-.projectRefs svg,
-.sourceInfo svg {
+.projectRefs svg {
   height: 14px;
   width: 14px;
 }
 dialog.projectEditor {
-  width: min(650px, 95vw);
-  height: min(650px, 91dvh);
+  width: min(760px, 95vw);
+  height: min(770px, 91dvh);
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -117,15 +114,6 @@ dialog.projectEditor:not([open]) {
   color: var(--sub);
   background: var(--gray);
   opacity: 1;
-}
-.sourceInfo {
-  display: flex;
-  gap: 10px;
-  overflow-wrap: anywhere;
-  margin: 8px 0 16px;
-}
-.sourceInfo span {
-  flex: none;
 }
 .projectCheck {
   display: flex;
@@ -190,11 +178,133 @@ dialog.projectEditor:not([open]) {
   .projectBody .fields {
     grid-template-columns: 1fr;
   }
-  .sourceInfo {
-    flex-wrap: wrap;
-    gap: 3px;
-  }
   .projectEntry .row {
     flex-wrap: nowrap;
+  }
+}
+
+.projectTabs {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow: auto;
+  flex: none;
+}
+.projectTabs button {
+  white-space: nowrap;
+}
+.projectTabs small:not(:empty) {
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: 6px;
+  background: var(--gray);
+}
+.projectBody section > .fields,
+.projectBody section > .field + .field,
+.projectBody .mountRow .fields,
+.mountRow .fields + .field {
+  margin-top: 13px;
+}
+.projectBody .field textarea {
+  min-height: 90px;
+}
+.sourcePaths {
+  font-size: 12px;
+  color: var(--sub);
+  margin: 5px 0 0;
+}
+.sourcePaths summary {
+  cursor: pointer;
+}
+.sourcePaths div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+  overflow-wrap: anywhere;
+}
+.mountHead {
+  font-size: 13px;
+  color: var(--sub);
+  margin-bottom: 12px;
+}
+.mountHead button {
+  flex: none;
+  color: var(--ink);
+}
+.mountRow {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  margin: 0 0 12px;
+  padding: 12px 16px 16px;
+}
+.mountRow .line {
+  margin-bottom: 8px;
+}
+.mountRow strong {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.mountRow strong svg {
+  color: var(--teal);
+  flex: none;
+}
+.mountRow .fields {
+  grid-template-columns: minmax(95px, 1fr) 2fr;
+}
+.mountRow[data-kind="git"] .fields {
+  grid-template-columns: 1fr 1fr 1.4fr;
+}
+.mountRow button {
+  font-size: 12px;
+  padding: 5px 8px;
+}
+.mountRow button[data-remove] {
+  color: var(--red);
+}
+.alsoMount {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  margin-top: 9px;
+  color: var(--sub);
+  overflow-wrap: anywhere;
+}
+.alsoMount input {
+  accent-color: var(--teal);
+}
+@media (max-width: 600px) {
+  .projectTabs {
+    gap: 0;
+    padding: 0 6px;
+    justify-content: space-between;
+  }
+  .projectTabs button {
+    font-size: 12px;
+    gap: 2px;
+  }
+  .projectTabs small {
+    display: none;
+  }
+  .mountRow {
+    padding: 11px;
+  }
+  .mountRow .fields,
+  .mountRow[data-kind="git"] .fields {
+    grid-template-columns: 1fr;
+  }
+  .mountHead span {
+    max-width: 60%;
+  }
+  .mountRow .line {
+    flex-wrap: wrap;
+  }
+  .mountRow .row {
+    margin-left: auto;
   }
 }

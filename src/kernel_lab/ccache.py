@@ -13,12 +13,14 @@ MAX_BYTES = 96 * 1024**2
 MAX_ARCHIVE = MAX_BYTES + 4 * 1024**2
 ENTRY = r"(?:[0-9a-z]/){2,4}[0-9a-z]{24,40}[MR]"
 
+
 # Runs as the unprivileged build user. Keep config, statistics, raw files and
 # symlinks out of the archive. Results are already compressed by ccache.
-EXPORT = f"""
+def export(seed_path):
+    return f"""
 import filecmp, pathlib, re, sys, zipfile, zlib
 root = pathlib.Path('/out/ccache')
-seed = pathlib.Path('/refs/cache')
+seed = pathlib.Path({seed_path!r}) if {seed_path is not None} else None
 published = pathlib.Path('/kl-ccache/entries.zip')
 prior = {{}}
 if published.is_file():
@@ -30,7 +32,7 @@ with zipfile.ZipFile(sys.stdout.buffer, 'w') as archive:
         key = path.relative_to(root).as_posix()
         if not re.fullmatch({ENTRY!r}, key) or not path.is_file() or path.resolve() != path:
             continue
-        if (seed/key).is_file() and filecmp.cmp(seed/key, path, shallow=False):
+        if seed and (seed/key).is_file() and filecmp.cmp(seed/key, path, shallow=False):
             continue
         if key in prior and prior[key] == zlib.crc32(path.read_bytes()):
             continue

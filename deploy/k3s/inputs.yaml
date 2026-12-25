@@ -1,7 +1,7 @@
 apiVersion: v1
 kind: PersistentVolume
 metadata:
-  name: kernel-lab-zm-ro
+  name: "${claim}"
 spec:
   storageClassName: ""
   accessModes: [ReadOnlyMany]
@@ -9,7 +9,7 @@ spec:
   persistentVolumeReclaimPolicy: Retain
   claimRef:
     namespace: opensandbox
-    name: kernel-lab-zm-ro
+    name: "${claim}"
   mountOptions:
     - ro
     - vers=3.1.1
@@ -28,10 +28,10 @@ spec:
     - nosharesock
   csi:
     driver: smb.csi.k8s.io
-    volumeHandle: kernel-lab-zm-ro
+    volumeHandle: "${claim}"
     readOnly: true
     volumeAttributes:
-      source: "//10.85.35.1/zm"
+      source: "//10.85.35.1/${share}"
     nodeStageSecretRef:
       name: kernel-lab-inputs
       namespace: opensandbox
@@ -39,12 +39,12 @@ spec:
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: kernel-lab-zm-ro
+  name: "${claim}"
   namespace: opensandbox
 spec:
   storageClassName: ""
   accessModes: [ReadOnlyMany]
-  volumeName: kernel-lab-zm-ro
+  volumeName: "${claim}"
   resources:
     requests: {storage: 10Gi}
 ---

@@ -29,7 +29,16 @@ kubectl get nodes -o wide
 kubectl -n opensandbox get pvc,pods -o wide
 ```
 
-更新服务前先排空实验。OpenSandbox 的控制器、入口和 API 以及 SMB CSI 控制器固定在常开的 lab-server，开发与验收 Pod 由 Kubernetes 按节点分散。通过 `services.Dockerfile` 的 network 和 shares 两个构建目标生成 Compose 对应镜像。只将该 Dockerfile 发送给构建器。将 `compose.yaml` 和 `smb.conf` 部署到配置目录，使用 `.venv/bin/python deploy/k3s/project_mounts.py "$HOME/.config/kernel-lab/config.toml" zm` 生成同目录下的 `refs.yaml`。先检查渲染结果再运行 Compose。用 `bash deploy/k3s/install-services.sh` 更新固定版本的 OpenSandbox 和 SMB CSI。切换前保留原来的 kind 配置。
+更新服务前先排空实验。OpenSandbox 的控制器、入口和 API 以及 SMB CSI 控制器固定在常开的 lab-server，开发与验收 Pod 由 Kubernetes 按节点分散。通过 `services.Dockerfile` 的 network 和 shares 两个构建目标生成 Compose 对应镜像。只将该 Dockerfile 发送给构建器。将 `compose.yaml` 部署到配置目录。选定用于发布共享卷的预设、共享名和容器内共享根目录，保持已有集群的名称和路径不变。示例命令中的值应替换成部署的实际配置。工具读取预设的 `inputs.claim`、`inputs.staging`、`inputs.exports` 和资源表，生成只读共享、Compose 覆盖、PV/PVC 和 reader 清单。AppArmor 加载器默认用预设镜像，也可用 `--loader-image` 指定每个目标节点上已有的镜像。
+
+```bash
+export KERNEL_LAB_PROJECT=geometry
+conf="$HOME/.config/kernel-lab"
+.venv/bin/python deploy/k3s/project_mounts.py "$conf/config.toml" "$KERNEL_LAB_PROJECT" \
+    --share team --share-root /srv/team --output "$cluster"
+```
+
+检查渲染结果后再运行 Compose。用 `bash deploy/k3s/install-services.sh` 更新固定版本的 OpenSandbox 和 SMB CSI。切换前保留原来的 kind 配置。
 
 ## 镜像和入群
 
@@ -38,6 +47,7 @@ kubectl -n opensandbox get pvc,pods -o wide
 ```bash
 set -eo pipefail
 mapfile -t app < deploy/k3s/app-images.txt
+# 按需把本地项目镜像加到 app 数组
 mapfile -t smb < deploy/k3s/smb-images.txt
 docker image save "${app[@]}" | zstd -T2 -3 > "$cluster/images/lab-amd64.tar.zst.new"
 docker image save "${smb[@]}" | zstd -T2 -3 > "$cluster/images/smb-amd64.tar.zst.new"
@@ -56,23 +66,23 @@ done
 2. 开发用的 Git 包按需创建源码卷。未启用跨节点验收时，Pod 的只读快照也会单独创建源码卷。缓存按仓库、固定提交、依赖发布清单和挂载布局区分版本。开发 Pod 各自在私有工作区解包，候选提交使用自己的快照。首次准备时，Kubernetes 调度非特权解包 Job，[WaitForFirstConsumer](https://kubernetes.io/docs/concepts/storage/storage-classes/#volume-binding-mode) 将新卷绑定到该节点。Job 只读本次归档，验证 SHA-256 后解包。
 3. 命中时直接复用本地只读卷，跳过打包、上传和解包 Job。先核对节点可用性、Job 成功记录、PVC 归属、节点绑定和摘要。每次验收仍创建独立的新 Pod。完成的 Job 连同源码卷保留 24 小时，最后 11 分钟不再用于新请求，给调度和挂载留足时间。由 [Kubernetes Job TTL](https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/) 级联回收，命中不续期。已完成的解包 Job 和 Pod 不代表仍有实验运行。local-path 的容量声明不限制目录真实用量，需监控剩余空间。
 
-控制端需要 kubectl，安装 pigz 可加快压缩，项目镜像需有支持 tarfile 安全解包的 Python 3.12。控制端需要列出节点，并在 opensandbox 命名空间列出和管理 Job、PVC。配置命令沿用上文的环境变量。将 SHA 设为准备运行的提交。发布前确认各节点已有对应镜像和 SMB CSI，并应用本目录的 inputs.yaml 和 sandbox.yaml。
+控制端需要 kubectl，安装 pigz 可加快压缩，项目镜像需有支持 tarfile 安全解包的 Python 3.12。控制端需要列出节点，并在 opensandbox 命名空间列出和管理 Job、PVC。配置命令沿用上文的环境变量。将 SHA 设为准备运行的提交。发布前确认各节点已有对应镜像和 SMB CSI，并应用渲染后的 inputs.yaml 和本目录的 sandbox.yaml。
 
 ```bash
 conf="$HOME/.config/kernel-lab"
-release="$conf/zm-cache-$(date +%Y%m%d-%H%M%S).json"
-.venv/bin/python deploy/k3s/prewarm.py "$conf/config.toml" zm "$SHA" "$release" \
+release="$conf/${KERNEL_LAB_PROJECT}-cache-$(date +%Y%m%d-%H%M%S).json"
+.venv/bin/python deploy/k3s/prewarm.py "$conf/config.toml" "$KERNEL_LAB_PROJECT" "$SHA" "$release" \
     --node lab-server --node lab-worker-2 --node lab-worker-3 \
-    --resource env --resource build --resource llvm --resource cuda --resource cache \
-    --resource guidelines --resource todo --resource decisions \
-    --resource occt --resource occtSdk --resource parasolid
+    --resource sdk --resource cache
 ```
 
-排空实验后，在配置的 `[projects.zm.inputs]` 下将 `node_cache` 设为上面生成的 JSON 清单绝对路径，再重启 kernel-lab.service。清单包含节点和 PVC 的对应关系、归档摘要及 Git 依赖指纹。不要在原卷上刷新。文档、参考资料、工具链、只读 ccache 或构建脚本变更后需发布新版本，切换前仍使用发布时的版本。子模块提交或 LFS 对象不匹配时会拒绝启动。只调整普通源码无需重发。新增节点要先为它准备缓存。恢复共享卷方式时，先移除已配置的 `image_inputs` 和 `node_cache`，再重启服务。旧版本的 PVC 等确认不再需要回退后按对应清单逐个回收。
+排空实验后，在配置的 `[projects.<ID>.inputs]` 下将 `node_cache` 设为上面生成的 JSON 清单绝对路径，再重启 kernel-lab.service。清单包含节点和 PVC 的对应关系、归档摘要及 Git 依赖指纹。不要在原卷上刷新。文档、参考资料、工具链、只读 ccache 或构建脚本变更后需发布新版本，切换前仍使用发布时的版本。子模块提交或 LFS 对象不匹配时会拒绝启动。只调整普通源码无需重发。新增节点要先为它准备缓存。恢复共享卷方式时，先移除已配置的 `image_inputs` 和 `node_cache`，再重启服务。旧版本的 PVC 等确认不再需要回退后按对应清单逐个回收。
+
+使用镜像卷时，在对应项目的 `inputs` 设置 `manage_layouts = true` 可在面板保存时发布开发与验收两套挂载规则。服务端需要权限管理 MutatingAdmissionPolicy 及其绑定。手动管理规则的集群升级后，先按下文重新生成并应用规则。挂载按目录选择子路径，删除某项后其余资料不会把该项重新带进 Pod。新建的普通项目只需通用 PVC，无需镜像卷规则。
 
 ## 跨 Pod 编译缓存
 
-节点长期依赖卷中的 `cache` 是只读的初始副本。示例项目在 `[projects.zm.inputs]` 中设置 `ccache_ref = "refs/heads/main"` 后，开发和验收还会挂载一个按仓库、可信分支、验收镜像和依赖版本隔离的只读目录。它位于共享卷的 `inputs/ccache/<摘要>`，Pod 内路径为 `/kl-ccache`。使用新版 [构建脚本](../../examples/zmproject/build.sh) 并重新发布一次依赖即可启用。普通源码更新无需重新制作初始副本。
+上面两个资源名仅为示例。需要排除只读的初始编译缓存时，在项目输入表中设置 `ccache_seed = "cache"`，名称与实际资源一致。示例项目在 `[projects.<ID>.inputs]` 中设置 `ccache_ref = "refs/heads/main"` 后，开发和验收还会挂载一个按仓库、可信分支、验收镜像和依赖版本隔离的只读目录。它位于共享卷的 `inputs/ccache/<摘要>`，Pod 内路径为 `/kl-ccache`。使用新版 [构建脚本](../../examples/zmproject/build.sh) 并重新发布一次依赖即可启用。普通源码更新无需重新制作初始副本。
 
 每个 Pod 在自己的 `/out/ccache` 编译。控制端仅允许与指定分支头一致的基线在 Pod 固定检查成功后，通过验收产物提交新增的 ccache 清单和编译结果。开发者、候选和整合提交都不能写入共享目录。控制端检查归档大小、文件名与格式，对同一目录加锁后合并并原子替换 `entries.zip`，条目总大小最多 96 MiB，优先保留新条目。发布失败在原作业记录中显示，测试退出码仍取自验收进程。运行记录中的 `ccache_entries` 统计本次提交的条目数，编译命中率见固定命令输出中的 `ccache --show-log-stats`。
 
@@ -84,9 +94,9 @@ release="$conf/zm-cache-$(date +%Y%m%d-%H%M%S).json"
 
 ### 开发和验收共用 Git 增量缓存
 
-在已配置的 `[projects.zm.inputs.image_inputs]` 表内设置 `git_cache = true`，保留原来的依赖摘要和地址。项目镜像需要 Git 和 Python 3，验收必须设置非 root 的 `run_uid`。按下文重新生成两种角色的准入策略，等实验排空后重载控制面。关闭此选项可恢复原路径。
+在已配置的 `[projects.<ID>.inputs.image_inputs]` 表内设置 `git_cache = true`，保留原来的依赖摘要和地址。项目镜像需要 Git 和 Python 3，验收必须设置非 root 的 `run_uid`。按下文重新生成两种角色的准入策略，等实验排空后重载控制面。关闭此选项可恢复原路径。
 
-启用后，在 `[projects.zm.inputs]` 设置 `frozen_refs = ["guidelines", "decisions", "todo", "build"]`。只列出已获授权、已在节点缓存发布的小文件。每轮读取一次原文件，本地会话挂载该副本，开发和验收 Pod 通过按内容复用的独立镜像层读取同一份副本。准备开发环境和执行验收前核对原路径与别名的 SHA-256。更新这些文件只影响新实验，无需重新发布工具链。
+启用后，在 `[projects.<ID>.inputs]` 设置 `frozen_refs = ["guidelines", "decisions", "todo", "build"]`。只列出已获授权、已在节点缓存发布的小文件。每轮读取一次原文件，本地会话挂载该副本，开发和验收 Pod 通过只读子路径读取同一份副本，工作区文件别名由检出容器从对应镜像层生成。准备开发环境和执行验收前核对原路径与别名的 SHA-256。更新这些文件只影响新实验，无需重新发布工具链。
 
 1. 控制端先固定一个提交。首次使用时，Git 只打包这个提交和目录树可达的对象。后续从同仓库、同依赖的第一父提交历史中查找最近已发布的基线，比较两棵 Git 树的对象 ID，用 `git pack-objects` 生成新增对象包和索引。候选和整合各从该轮基线生成独立镜像，不会成为后续基线的增量来源。
 2. 每次只追加一个只读 OCI 层。各层叠加成一个裸仓库，HEAD 和浅边界固定到目标提交。K3s 调度后由 kubelet 通过本机 reader 拉取缺失层，containerd 跨 Pod 复用。无可用祖先或父镜像已达 48 层时生成完整源码层。节点若被回收缓存，下次会自动补齐缺失层。子模块或 LFS 变化仍需重新发布依赖。
@@ -113,12 +123,12 @@ echo "0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0  $setup/c
 tar -xzf "$setup/crane.tgz" -C "$root" crane
 ```
 
-工作节点使用安装器导入离线镜像。已安装的工作节点也可按 [K3s 在线导入](https://docs.k3s.io/add-ons/import-images) 将校验过的归档放入各自的 `/var/lib/rancher/k3s/agent/images/`。执行 `kubectl apply -f deploy/k3s/registry.yaml`，确认三台节点的只读服务均 Ready。生成密码需要本项目开发依赖中的 bcrypt。
+工作节点使用安装器导入离线镜像。已安装的工作节点也可按 [K3s 在线导入](https://docs.k3s.io/add-ons/import-images) 将校验过的归档放入各自的 `/var/lib/rancher/k3s/agent/images/`。执行 `kubectl apply -f "$cluster/registry.yaml"`，确认三台节点的只读服务均 Ready。生成密码需要本项目开发依赖中的 bcrypt。
 
-首次启用时在 `prewarm.py` 参数中增加 `--publish-verification`，后续已有配置会自动发布。将 `node_cache` 设为新清单的路径，在项目配置中单独填入同一次发布产生的 `[projects.zm.inputs.image_inputs]` 表。先确认每台节点的 reader 已就绪，发布清单不代表节点已拉取镜像。不要将镜像摘要或依赖清单混用。分发只包括明确授权的内容。containerd 2.2 的镜像卷仅支持目录子路径，文件别名在发布时就进入固定层。开发和验收使用相同的依赖版本。当前部署支持整目录的子模块和 LFS 数据，挂载布局改变时需要重新发布。
+首次启用时在 `prewarm.py` 参数中增加 `--publish-verification`，后续已有配置会自动发布。将 `node_cache` 设为新清单的路径，在项目配置中单独填入同一次发布产生的 `[projects.<ID>.inputs.image_inputs]` 表。先确认每台节点的 reader 已就绪，发布清单不代表节点已拉取镜像。不要将镜像摘要或依赖清单混用。分发只包括明确授权的内容。containerd 2.2 的镜像卷仅支持目录子路径，文件别名在发布时就进入固定层。开发和验收使用相同的依赖版本。当前部署支持整目录的子模块和 LFS 数据，挂载布局改变时需要重新发布。
 
 ```bash
-.venv/bin/python deploy/k3s/volume_policy.py "$conf/config.toml" zm "$SHA" > "$setup/verification-inputs.json"
+.venv/bin/python deploy/k3s/volume_policy.py "$conf/config.toml" "$KERNEL_LAB_PROJECT" "$SHA" > "$setup/verification-inputs.json"
 kubectl apply --dry-run=server -f "$setup/verification-inputs.json"
 kubectl apply -f "$setup/verification-inputs.json"
 systemctl --user restart kernel-lab.service
@@ -138,7 +148,7 @@ OpenSandbox 1.3.1 接受 PVC 和元数据。按发布清单生成的准入策略
 kubectl get node lab-worker-3 -o jsonpath='{.status.nodeInfo.containerRuntimeVersion}'
 kubectl label node lab-worker-3 kernel-lab.dev/stacked-apparmor=containerd-2.2.10
 kubectl -n kube-system create configmap kernel-lab-apparmor --from-file=deploy/k3s/cri-containerd.apparmor.d --dry-run=client -o yaml | kubectl apply -f -
-kubectl apply -f deploy/k3s/apparmor.yaml
+kubectl apply -f "$cluster/apparmor.yaml"
 kubectl -n kube-system rollout status daemonset/kernel-lab-apparmor
 ```
 
@@ -146,7 +156,7 @@ kubectl -n kube-system rollout status daemonset/kernel-lab-apparmor
 
 ## 并行开发和验收
 
-工作站的 `[executor]` 为开发 Pod 申请 4 核、6144 MiB，`[projects.zm.pod_check]` 为验收申请 4 核、10240 MiB。当前三台机器各能同时放下 3 个开发 Pod，开发可以占满 9 个位置。配置中的 `max_agents`、`max_slots` 和 `[pool].capacity` 均为 16，允许多余请求进入 Kubernetes 排队。新 Pod 实验默认启动 2 个开发会话，本轮沙箱总上限默认取 `max_slots`，显式指定的上限仍有效。
+工作站的 `[executor]` 为开发 Pod 申请 4 核、6144 MiB，`[projects.<ID>.pod_check]` 为验收申请 4 核、10240 MiB。当前三台机器各能同时放下 3 个开发 Pod，开发可以占满 9 个位置。配置中的 `max_agents`、`max_slots` 和 `[pool].capacity` 均为 16，允许多余请求进入 Kubernetes 排队。新 Pod 实验默认启动 2 个开发会话，本轮沙箱总上限默认取 `max_slots`，显式指定的上限仍有效。
 
 OpenSandbox 1.3.1 传递元数据。K3s 1.35 的[原生准入策略](https://v1-35.docs.kubernetes.io/docs/reference/access-authn-authz/mutating-admission-policy/)只为 OpenSandbox 服务账号在 opensandbox 命名空间新建、标记为 `client=kernel-lab,role=review` 的 BatchSandbox 设置优先级类。开发 Pod 优先级为 0，验收 Pod 为 1000，使用[非抢占式优先级](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/#non-preempting-priorityclass)。Kubernetes 优先尝试调度验收，不会为它驱逐正在运行的开发 Pod。调度仍受退避、CPU、内存和工作节点约束。使用跨节点镜像卷时，验收等待任一符合条件的节点。仅使用 local-path 时，需要在卷所在节点腾出资源。
 
@@ -167,13 +177,15 @@ systemctl --user restart kernel-lab-tunnel.service kernel-lab.service
 
 ## 独立验证
 
-开发与验收用 `uname -n` 读取 Pod 名，再和 Kubernetes 记录核对。旧的 ZMProject 配置如果在 `[projects.zm.pod_check].command` 中单独执行 `hostname`，请将该行改为 `uname -n`。在 Ubuntu 工作节点实测，`hostname` 重定向到文件时可能成功退出却写入 0 字节，导致回执缺少身份信息。
+运行 smoke、benchmark、priority 或并发检出测试前，将 `KERNEL_LAB_PROJECT` 设为要验证的配置 ID。下列部署工具按服务端预设验证。面板中自定义的挂载由对应项目会话使用。
+
+开发与验收用 `uname -n` 读取 Pod 名，再和 Kubernetes 记录核对。旧的项目配置如果在 `[projects.<ID>.pod_check].command` 中单独执行 `hostname`，请将该行改为 `uname -n`。在 Ubuntu 工作节点实测，`hostname` 重定向到文件时可能成功退出却写入 0 字节，导致回执缺少身份信息。
 
 对比两个提交时，指定完整 Git SHA。以下脚本分别准备旧提交、新提交和新提交复测。每次每节点各创建独立的开发 Pod 和 验收作业，执行配置中的固定检查，并把路径、可执行标志、符号链接和文件内容与控制端核对。摘要包含子模块和已展开的 LFS，排除 Git 元数据和外部资料别名。测试只读已有 ccache。每个目录的 `receipt.json` 和 `downloads.log` 保存分段耗时和实测传输记录。已有缓存保留，首次运行也可能命中。
 
 ```bash
 results=$(mktemp -d "$setup/git-benchmark.XXXXXXXX")
-.venv/bin/python -u deploy/k3s/git_benchmark.py "$conf/config.toml" zm "$OLD_SHA" "$NEW_SHA" "$results" \
+.venv/bin/python -u deploy/k3s/git_benchmark.py "$conf/config.toml" "$KERNEL_LAB_PROJECT" "$OLD_SHA" "$NEW_SHA" "$results" \
     --node lab-server --node lab-worker-2 --node lab-worker-3
 ```
 
@@ -187,9 +199,9 @@ done
 unset KERNEL_LAB_REQUIRED_NODES
 ```
 
-- `KERNEL_LAB_REQUIRED_NODES=lab-server,lab-worker-2,lab-worker-3 bash deploy/k3s/verify.sh --benchmark "$SHA"` 依次在指定节点使用已启用的 Git 缓存或 local-path 对相同提交运行原版 triContact 检查，使用配置里的 triangles 套件和 d1。目标是复现退出码 21。每个节点保留单独的 receipt.json，包含 Pod UID、资源请求与上限、镜像、归档与检查脚本摘要、退出码、完整输出和分段耗时。比较总耗时用 including_cleanup，包含本次源码准备、验收作业和结果回收。固定资料预热和公共基线准备另计。在同一版本上再次运行，核对 local_inputs.cache_hit、bytes、镜像摘要或 source_claim 与 Pod UID。已有命中时不应清空工作卷来制造首次样本。
+- `KERNEL_LAB_REQUIRED_NODES=lab-server,lab-worker-2,lab-worker-3 bash deploy/k3s/verify.sh --benchmark "$SHA"` 依次在指定节点使用已启用的 Git 缓存或 local-path 对相同提交运行配置的基线检查。可用 `KERNEL_LAB_SUITE` 指定附加套件，用 `KERNEL_LAB_EXPECT_EXIT` 指定预期退出码，默认为 0。每个节点保留单独的 receipt.json，包含 Pod UID、资源请求与上限、镜像、归档与检查脚本摘要、退出码、完整输出和分段耗时。比较总耗时用 including_cleanup，包含本次源码准备、验收作业和结果回收。固定资料预热和公共基线准备另计。在同一版本上再次运行，核对 local_inputs.cache_hit、bytes、镜像摘要或 source_claim 与 Pod UID。已有命中时不应清空工作卷来制造首次样本。
 - `KERNEL_LAB_REQUIRED_NODES=lab-server,lab-worker-2,lab-worker-3 KERNEL_LAB_CHECKOUTS=4 KERNEL_LAB_LOCAL_INPUTS="$conf/config.toml" .venv/bin/pytest -q -s tests/test_local_inputs.py::test_concurrent_project_checkouts` 并发准备四个开发 Pod，核对真实落点、cgroup 配额、只读约束、Git 状态、子模块、LFS、模型读取和空补丁。不调用模型。
-- `bash deploy/k3s/verify.sh --smoke` 对当前可用节点检查执行器、示例程序、ZMProject 只读输入和原版 Pod 构建。不会启动模型。
+- `bash deploy/k3s/verify.sh --smoke` 对当前可用节点检查执行器、示例程序、所选项目的只读输入和原版 Pod 构建。不会启动模型。
 - `bash deploy/k3s/verify.sh` 要求 lab-worker-2 和 lab-worker-3 均已就绪。实测两个不同节点上的独立工作区、断连隔离、并发编译和 Pod 示例反例。可用 `KERNEL_LAB_REQUIRED_NODES` 指定其他两台需要核实的节点。此变量只检查实际调度结果。
 - `bash deploy/k3s/verify.sh <已结束的双开发实验ID>` 继续从原提交和目标启动一次全新的真实实验。沿用原实验的整轮总时限或不限时设置，旧版的两项时限合并计算。核对两个节点、两条开发线程、并行时段、提交哈希、基线和候选的独立 验收作业及最终评审。
 

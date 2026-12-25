@@ -85,7 +85,7 @@ def test_image_snapshot_is_pinned_and_only_shared_inputs_use_pvc(tmp_path, monke
             for hit in (False, True):
                 receipt = {}
                 async with local_inputs.localize(None, projection, baseline, receipt=receipt) as batch:
-                    paths = ["/refs/models"]
+                    paths = ["/refs/models", "/refs/build"]
                     if ref:
                         paths.append("/kl-ccache")
                         cache_mount = batch.shared[-1]
@@ -101,7 +101,7 @@ def test_image_snapshot_is_pinned_and_only_shared_inputs_use_pvc(tmp_path, monke
                     assert [v["mountPath"] for v in batch.shared] == paths
                     assert {v["mountPath"] for v in batch.mounts} == {
                         "/work",
-                        "/refs",
+                        "/refs/tools",
                         "/usr/local/tools",
                     }
                     assert all(m["readOnly"] for m in batch.mounts)

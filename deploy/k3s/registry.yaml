@@ -43,7 +43,7 @@ spec:
             - {name: config, mountPath: /etc/reader, readOnly: true}
       volumes:
         - name: images
-          persistentVolumeClaim: {claimName: kernel-lab-zm-ro, readOnly: true}
+          persistentVolumeClaim: {claimName: "${claim}", readOnly: true}
         - name: auth
           secret: {secretName: kernel-lab-reader}
         - name: config

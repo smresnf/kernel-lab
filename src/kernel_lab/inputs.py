@@ -8,7 +8,7 @@ import shutil
 from collections import Counter
 from pathlib import Path
 
-from . import repo
+from . import repo, sources
 from .config import CacheRelease
 
 
@@ -30,7 +30,11 @@ def _roots(files, selected):
 
 
 class Projection:
-    def __init__(self, project, directory, base, mounts):
+    def __init__(self, project, directory, base, mounts, *, layout_only=False):
+        if not layout_only and any(
+            m.ref and k not in project.revisions for k, m in project.mounts.items()
+        ):
+            project = sources.pin(project, directory)
         self.project = project
         self.inputs = project.inputs
         self.root = self.inputs.staging / directory.name
@@ -42,8 +46,18 @@ class Projection:
         self.cache = None
         if self.inputs.node_cache:
             self.cache = CacheRelease.model_validate_json(self.inputs.node_cache.read_bytes())
-            if not set(self.cache.resources) <= self.project.resources.keys():
+            if not set(self.cache.resources) <= set(project.resources).union(project.excluded):
                 raise ValueError("节点缓存引用了未授权的资料")
+            # Never expose the whole layer. Select only the original, still authorized inputs.
+            self.cache = self.cache.model_copy(
+                update={
+                    "resources": [
+                        k
+                        for k in self.cache.resources
+                        if k in project.resources and k not in project.external
+                    ]
+                }
+            )
             if self.cache.dependencies != self.dependency_key():
                 raise ValueError("子模块或 LFS 已变化，请重新发布节点缓存")
         self.snapshot_roots = {}
@@ -74,6 +88,8 @@ class Projection:
             self.ccache.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.root.mkdir(mode=0o700)
         try:
+            # Publishing admission rules needs the mount layout, not a copy of every data set.
+            self.paths = {} if layout_only else self.resources()
             self.roots = []
             self.snapshot(base, "baseline")
         except BaseException:
@@ -100,13 +116,49 @@ class Projection:
             self.ref_hashes[key] = hashlib.sha256(data).hexdigest()
         self.project = self.project.model_copy(update={"resources": resources})
 
+    def resources(self):
+        paths = {}
+        for key, path in self.project.resources.items():
+            if key in self.project.revisions:
+                paths[key] = "inputs/" + path.relative_to(self.inputs.staging).as_posix()
+                continue
+            if key not in self.project.external and key not in self.ref_hashes:
+                paths[key] = "refs/" + key
+                continue
+            if key in self.project.external:
+                shared = next(
+                    ((k, base) for k, base in self.inputs.exports.items() if path.is_relative_to(base)),
+                    None,
+                )
+                if shared:
+                    name, base = shared
+                    paths[key] = (Path("refs") / name / path.relative_to(base)).as_posix()
+                    continue
+            target = self.root / "mounts" / key
+            if target.is_relative_to(path):
+                raise ValueError("不能挂载包含输入暂存区的目录")
+            target.parent.mkdir(exist_ok=True)
+            if path.is_dir():
+                shutil.copytree(path, target, symlinks=True, ignore=shutil.ignore_patterns(".git"))
+            else:
+                shutil.copy2(path, target)
+            paths[key] = "inputs/" + target.relative_to(self.inputs.staging).as_posix()
+        return paths
+
     def pinned_paths(self):
-        return {
+        files = {
             path: digest
             for key, digest in self.ref_hashes.items()
-            for path in (f"/refs/{key}", self.inputs.aliases.get(key))
+            for path in (self.project.target(key), self.inputs.aliases.get(key))
             if path
         }
+        for name, commit in self.project.revisions.items():
+            # Both Pod roles verify the detached HEAD from the actual mount.
+            digest = hashlib.sha256((commit + "\n").encode()).hexdigest()
+            for path in (self.project.target(name), self.inputs.aliases.get(name)):
+                if path:
+                    files[path + "/.git/HEAD"] = digest
+        return files
 
     def snapshot(self, source, label):
         # source is a fresh private checkout, never the developer's original working tree.
@@ -185,9 +237,13 @@ class Projection:
         return self._volumes([(f"inputs/{self.root.name}/{label}", "/work"), *self._refs()])
 
     def _refs(self):
-        entries = [(f"refs/{k}", f"/refs/{k}") for k in self.project.resources] + [
-            (f"refs/{k}", path) for k, path in self.inputs.aliases.items()
-        ]
+        entries = [(sub, self.project.target(k)) for k, sub in self.paths.items()]
+        for key, path in self.inputs.aliases.items():
+            if self.git_cache and key in self.ref_hashes:
+                # This frozen file is also materialized by the checkout init container.
+                entries.append(("refs/" + key, path))
+            else:
+                entries.append((self.paths[key], path))
         if self.ccache:
             entries.append((f"inputs/ccache/{self.ccache.name}", "/kl-ccache"))
         return entries
@@ -207,7 +263,7 @@ class Projection:
     def manifest(self, volumes):
         return json.dumps(
             dict(
-                **({"refs": self.pinned_paths()} if volumes and self.ref_hashes else {}),
+                **({"refs": files} if volumes and (files := self.pinned_paths()) else {}),
                 paths=[v["mountPath"] for v in volumes],
                 modules={str(p): sha for p, sha in self.modules.items()},
                 lfs={str(p): key for p, key in self.lfs.items()},
@@ -219,6 +275,7 @@ class Projection:
 
     def summary(self, volumes):
         return dict(
+            **({"reference_revisions": self.project.revisions} if self.project.revisions else {}),
             **({"ref_sha256": self.ref_hashes} if self.ref_hashes else {}),
             **({"cache_sha256": self.cache.sha256} if self.cache else {}),
             submodules=len(self.modules),

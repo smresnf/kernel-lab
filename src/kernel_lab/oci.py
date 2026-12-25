@@ -22,10 +22,10 @@ def layout(projection):
     # Image volume subPaths in containerd 2.2 must be directories. The fixed
     # layer includes file aliases beneath source/ and mount points for shared inputs.
     paths = {"/work": "source"}
-    if projection.project.resources:
-        paths["/refs"] = "refs"
     for key in cache.resources:
         alias = projection.inputs.aliases.get(key)
+        if projection.project.resources[key].is_dir():
+            paths[projection.project.target(key)] = f"refs/{key}"
         if alias and projection.project.resources[key].is_dir():
             paths[alias] = f"refs/{key}"
         elif alias and not alias.startswith("/work/"):
@@ -126,15 +126,22 @@ async def crane(channel, *args, missing=False):
 
 
 def shared_volumes(projection, volumes):
-    return [
-        v
-        for v in volumes
-        if v["mountPath"] == "/kl-ccache"
-        or (
-            v["subPath"].startswith("refs/")
-            and v["subPath"].removeprefix("refs/") not in projection.cache.resources
-        )
-    ]
+    shared = []
+    for v in volumes:
+        if (
+            v["mountPath"] != "/kl-ccache"
+            and not v["subPath"].startswith("refs/")
+            and v["subPath"] not in projection.paths.values()
+        ):
+            continue
+        key = v["subPath"].removeprefix("refs/")
+        if key in projection.cache.resources and (
+            projection.project.resources[key].is_dir()
+            or v["mountPath"] in projection.inputs.aliases.values()
+        ):
+            continue
+        shared.append(v)
+    return shared
 
 
 async def snapshot(projection, volumes, label, receipt, archive):

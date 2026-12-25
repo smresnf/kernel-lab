@@ -1,4 +1,4 @@
-"""Test the K3s queue with real ZM checkouts and an independent Pod run. No model calls."""
+"""Test the K3s queue with real project checkouts and an independent Pod run. No model calls."""
 
 import asyncio
 import json
@@ -222,9 +222,10 @@ async def test(settings, projection, pack, sha, folder):
 async def main():
     cfg = Path(os.environ["KERNEL_LAB_PODS"])
     settings = Settings.load(cfg)
-    project = settings.projects["zm"]
+    project = settings.source(os.environ["KERNEL_LAB_PROJECT"])
     settings.executor.image = project.inputs.image
-    project.pod_check.command += "\n" + project.pod_check.suites["triangles"]
+    if suite := os.getenv("KERNEL_LAB_SUITE"):
+        project.pod_check.command += "\n" + project.pod_check.suites[suite]
     sha = repo.revision(project.repo, sys.argv[1])
     root = cfg.parent
     base = root / "base"

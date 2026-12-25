@@ -4,6 +4,10 @@ cpu = 2
 memory_mb = 4096
 max_command_seconds = 900
 
+[access]
+roots = []
+git_hosts = ["github.com"]
+
 [projects.vector]
 name = "向量长度 · 示例"
 repo = "/home/USER/.local/share/kernel-lab/vector"

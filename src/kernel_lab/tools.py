@@ -32,7 +32,7 @@ async def parallel(
 ) -> dict:
     """Run independent checks concurrently. Local default uses read-only /work and separate /out directories.
     If explicitly enabled, pool=true uses disposable OpenSandbox pods in /tmp with ONLY the specified
-    relative regular files from /work (max 64 files, 8 MiB total). No /refs or persisted writes in pods.
+    relative regular files from /work (max 64 files, 8 MiB total). No project mounts or persisted writes in remote commands.
     """
     return await call(kind="parallel", commands=commands, seconds=seconds, pool=pool, files=files or [])
 

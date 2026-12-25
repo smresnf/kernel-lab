@@ -21,7 +21,7 @@ spec:
       automountServiceAccountToken: false
       initContainers:
         - name: load
-          image: localhost/kernel-lab-zm@sha256:fe1dcf8152b3f37f238d5a3666596dbe21d3492d90873bfdf7cf3ee5be54439a
+          image: "${loader_image}"
           imagePullPolicy: Never
           # Use the node's own AppArmor parser, libraries and distribution includes.
           command: [/usr/sbin/apparmor_parser, -Kr, -f, /apparmor, --kernel-features, /apparmor/features, /policy/cri-containerd.apparmor.d]

@@ -24,6 +24,7 @@ from . import (
     pods,
     repo,
     sandbox,
+    sources,
     verification,
 )
 from .config import Launch, Project, Settings
@@ -263,7 +264,9 @@ class Lab:
             else:
                 if tip and spec.coordinated:
                     raise ValueError("项目已有更新交付，请使用最新版本或复测原实验")
-                base = repo.revision(project.repo, spec.revision)
+                base = repo.revision(
+                    project.repo, project.reference if spec.revision == "HEAD" else spec.revision
+                )
             source = self.root / key
             candidates = []
         choices = self.role_models(spec.project)
@@ -463,6 +466,11 @@ class Run:
         self.save()
 
     async def work(self):
+        if self.project.mounts:
+            self.project = await asyncio.to_thread(sources.pin, self.project, self.directory)
+            self.data["settings"]["reference_revisions"] = self.project.revisions
+            write(self.directory / "project.json", self.project.model_dump(mode="json"))
+            self.save()
         if self.data["baseline_run"] != self.data["id"]:
             self.mounts = json.loads((self.base.parent / "mounts.json").read_text())
             if repo.revision(self.base) != self.data["base"]:
@@ -1498,7 +1506,7 @@ test -z "$(git status --porcelain)" """,
                         source,
                         out,
                         self.mounts,
-                        self.project.resources,
+                        {self.project.target(k): v for k, v in self.project.resources.items()},
                         self.base if review and kind != "check" else None,
                         review or row["role"] == "lead" or kind != "bash",
                     )

@@ -1,4 +1,4 @@
-"""Reproduce the original triContact baseline on each selected K3s node, sequentially."""
+"""Measure the configured baseline on each selected K3s node, sequentially."""
 
 import asyncio
 import hashlib
@@ -116,23 +116,19 @@ async def run(settings, projection, check, folder, node=None):
     (folder / "receipt.json").write_text(json.dumps(receipt, indent=2))
     print(json.dumps({k: v for k, v in receipt.items() if k != "output"}))
     print(receipt["output"][:1500])
-    if receipt["output"].splitlines()[:1] != [receipt["pod"]]:
-        raise RuntimeError(f"{node} 的 Pod 输出缺少 Pod 名或与 Kubernetes 不符")
-    if (
-        receipt["exit"] != 21
-        or "collinearSeparated=1" not in receipt["output"]
-        or receipt["output"].count("All tests passed") != 4
-    ):
-        raise RuntimeError("未复现原版的 triContact 反例")
+    expected = int(os.getenv("KERNEL_LAB_EXPECT_EXIT", "0"))
+    if receipt["timeout"] or receipt["exit"] != expected:
+        raise RuntimeError(f"{node} 受控测试退出码与预期 {expected} 不符")
     return receipt
 
 
 async def main():
     config = Path(os.environ["KERNEL_LAB_PODS"])
     settings = Settings.load(config)
-    project = settings.source("zm")
+    project = settings.source(os.environ["KERNEL_LAB_PROJECT"])
     check = project.pod_check
-    check.command += "\n" + check.suites["triangles"]
+    if suite := os.getenv("KERNEL_LAB_SUITE"):
+        check.command += "\n" + check.suites[suite]
     nodes = os.environ["KERNEL_LAB_REQUIRED_NODES"].split(",")
     sha = repo.revision(project.repo, sys.argv[1])
     folder = config.parent

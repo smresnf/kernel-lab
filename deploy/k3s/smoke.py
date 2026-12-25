@@ -1,4 +1,4 @@
-"""Check the ZMProject read-only inputs and fixed Pod baseline without a model turn."""
+"""Check the configured read-only inputs and fixed Pod baseline without a model turn."""
 
 import asyncio
 import os
@@ -15,10 +15,10 @@ from kernel_lab.inputs import Projection
 async def main():
     config = Path(os.environ["KERNEL_LAB_PODS"])
     settings = Settings.load(config)
-    project = settings.source("zm")
+    project = settings.source(os.environ["KERNEL_LAB_PROJECT"])
     settings = settings.development_settings(project)
-    sha = repo.revision(project.repo)
-    print("ZMProject baseline", sha)
+    sha = repo.revision(project.repo, project.reference)
+    print(project.name, "baseline", sha)
     with TemporaryDirectory(dir=config.parent) as temp:
         root = Path(temp)
         base = root / "base"

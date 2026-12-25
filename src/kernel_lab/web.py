@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, TypeAdapter
 
-from . import context, models, repo
+from . import context, local_inputs, models, repo, sources, volume_policy
 from .config import Goal, Harness, Launch, Minutes, Settings, Strict, state_dir, valid_id
 from .nodes import Monitor
 from .projects import NewProject, Projects, Selection
@@ -188,7 +188,7 @@ def create_app(settings, root, **options):
         items = []
         for key, p in settings.projects.items():
             try:
-                rev = repo.revision(p.repo)
+                rev = repo.revision(p.repo, p.reference)
                 error = None
             except (ValueError, RuntimeError) as exc:
                 rev = None
@@ -201,7 +201,8 @@ def create_app(settings, root, **options):
                     "name": p.name,
                     "revision": rev,
                     "delivery": app.state.lab.deliveries[key].head(),
-                    "repo": str(p.repo),
+                    "repo": p.main.location if p.main else str(p.repo),
+                    "ref": p.reference,
                     "brief": p.brief,
                     "check_suites": list(p.pod_check.suites) if p.pod_check else [],
                     "parallel_review": bool(p.pod_check and p.pod_check.parallel_review),
@@ -211,7 +212,11 @@ def create_app(settings, root, **options):
                     "checks": list(p.checks) + (["Pod · 受控测试"] if p.pod_check else []),
                     "error": error,
                     "resources": {
-                        alias: {"path": str(path), "exists": path.exists()}
+                        alias: {
+                            "path": p.mounts[alias].location if alias in p.mounts else str(path),
+                            "exists": path.exists(),
+                            "target": p.target(alias),
+                        }
                         for alias, path in p.resources.items()
                     },
                     "pod_development": p.pod_development,
@@ -243,6 +248,23 @@ def create_app(settings, root, **options):
     async def save_project(key, choice, *, create):
         manager = app.state.projects
         project = await asyncio.to_thread(manager.prepare, choice)
+        if project.inputs and project.inputs.manage_layouts and project.inputs.image_inputs:
+            manager.validate(
+                app.state.lab, app.state.harness.get(key), key, choice, project, create=create
+            )
+            executor = manager.settings.executor
+            manifest = await asyncio.to_thread(
+                volume_policy.layouts, project, project.reference, executor.namespace
+            )
+            await local_inputs.kubectl(
+                executor,
+                "apply",
+                "--server-side",
+                "--field-manager=kernel-lab",
+                "-f",
+                "-",
+                body=manifest,
+            )
         return manager.save(
             app.state.lab, app.state.harness.get(key), key, choice, project, create=create
         )
@@ -280,6 +302,11 @@ def create_app(settings, root, **options):
 
     @app.post("/api/runs")
     async def start(spec: Launch):
+        project = app.state.lab.settings.projects.get(spec.project)
+        if project and project.main and spec.request_id.hex not in app.state.lab.records:
+            await asyncio.to_thread(sources.update, project.repo, project.main.location)
+            if project is not app.state.lab.settings.projects.get(spec.project):
+                raise ValueError("项目刚刚更新，请刷新后重新启动")
         return app.state.lab.start(spec)
 
     @app.get("/api/runs/{run}")

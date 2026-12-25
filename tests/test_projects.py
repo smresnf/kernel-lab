@@ -1,5 +1,6 @@
 """A saved project can only narrow its registered repository's capabilities."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from uuid import uuid4
@@ -7,8 +8,10 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from kernel_lab import repo
-from kernel_lab.config import Settings
+from kernel_lab import agent, repo, sources
+from kernel_lab.config import Access, Launch, PodInputs, Project, Repository, Settings
+from kernel_lab.projects import Projects, Selection
+from kernel_lab.runtime import Lab
 from kernel_lab.web import create_app
 
 LOCAL = "http://127.0.0.1"
@@ -202,34 +205,163 @@ def test_missing_authorized_input_and_stale_harness(config, tmp_path):
         ]
 
 
-def test_server_catalog_refresh_without_restart(config, tmp_path):
+def test_explicit_sources_reload_and_run(config, tmp_path):
     root = tmp_path / "runs"
-    catalog = tmp_path / "repositories"
-    catalog.mkdir()
     upstream = config.projects["old"].repo
-    (catalog / "link").symlink_to(upstream, target_is_directory=True)
-    (catalog / "not-git").mkdir()
-    refs = tmp_path / "resources" / "demo"
-    refs.mkdir(parents=True)
-    (refs / "private").symlink_to(upstream)
-    (refs / "examples").mkdir()
+    directory = tmp_path / "any authorized folder"
+    directory.mkdir()
+    config.access = Access(roots=[directory])
+    primary, other, docs = directory / "app", directory / "lib", directory / "docs"
+    docs.mkdir()
+    (docs / "sample").write_text("note")
+    payload = dict(
+        id="demo",
+        name="Demo",
+        brief="Shared",
+        environment="local",
+        main=dict(location=str(primary), ref="release", purpose="交付这里"),
+        mounts=[
+            dict(
+                name="library", location=str(other), ref="main", target="/vendor/lib", purpose="实现对照"
+            ),
+            dict(name="manual", location=str(docs), target="/example data", purpose="读取案例"),
+        ],
+    )
     with TestClient(create_app(config, root), base_url=LOCAL) as client:
-        path = "/api/project-options"
-        assert set(client.get(path).json()["repositories"]) == {"old", "core"}
-        repo.git(catalog, "clone", "--no-local", upstream, "demo")
-        source = client.get(path).json()["repositories"]["demo"]
-        assert list(source["resources"]) == ["examples"]
-        assert source["environments"] == ["local"]
-        payload = source["defaults"] | dict(id="demo")
-        assert (
-            client.post(URL, json=payload | dict(resources=["private"]), headers=POST).status_code == 400
-        )
+        for target in (primary, other):
+            repo.git(directory, "clone", "--no-local", upstream, target)
+        sha = repo.revision(primary)
+        repo.git(primary, "tag", "release", sha)
+        repo.git(primary, "commit", "--allow-empty", "-qm", "new")
+        (other / "file").write_text("dirty")
+        (other / "extra").write_text("private")
+        options = client.get("/api/project-options").json()
+        assert options["roots"] == [str(directory)] and set(options["repositories"]) == {"old", "core"}
         assert client.post(URL, json=payload, headers=POST).status_code == 201
-        assert client.app.state.lab.settings.projects["demo"].resources == {
-            "examples": refs / "examples"
-        }
+    manager = Projects(config, root)
+    project = manager.settings.projects["demo"]
+    assert project.resources == {"library": other, "manual": docs}
+    assert project.target("manual") == "/example data"
+    assert repo.revision(primary) != sha
+    results = []
+
+    async def local(settings, directory, prompt, review, handle, event, **kw):
+        event("thread", uuid4().hex)
+        results.append(
+            (
+                prompt,
+                await handle(
+                    dict(
+                        kind="bash",
+                        command="""
+set -e
+test "$(cat file)" = committed
+test "$(cat '/example data/sample')" = note
+test ! -w '/example data/sample'
+test ! -w /vendor/lib/file
+test ! -e /vendor/lib/extra
+test ! -e /refs/library
+git -C /vendor/lib rev-parse HEAD
+cat /vendor/lib/file""",
+                    )
+                ),
+            )
+        )
+        return "No change"
+
+    async def run():
+        lab = Lab(manager.settings, root, execute=local)
+        rec = lab.start(
+            Launch(request_id=uuid4(), project="demo", goal="read", developers=1, reviewers=0)
+        )
+        assert rec["base"] == sha
+        await lab.active[rec["id"]].task
+        return json.loads((root / rec["id"] / "project.json").read_text())
+
+    snapshot = asyncio.run(run())
+    assert len(results) == 1
+    prompt, result = results[0]
+    assert result["exit"] == 0 and sha in result["output"] and "committed" in result["output"]
+    assert snapshot["revisions"] == {"library": sha}
+    pinned = Project.model_validate(snapshot)
+    row = dict(name="dev", base=sha, sha=sha, checks=[])
+    spec = SimpleNamespace(goal="test", reviewers=1)
+    for message in [
+        prompt,
+        agent.pod_prompt(pinned, spec, row),
+        agent.pod_review_prompt(pinned, spec, row, {"output": ""}),
+    ]:
+        assert all(
+            text in message
+            for text in (
+                "交付这里",
+                "实现对照",
+                "读取案例",
+                "/vendor/lib",
+                "/example data",
+                "release",
+                sha,
+            )
+        )
+        assert str(directory) not in message
+    repo.git(other, "commit", "-qam", "move")
+    next_version = sources.pin(project, root / "next")
+    assert next_version.revisions == {"library": repo.revision(other)}
+    assert next_version.revisions != pinned.revisions
+    assert (pinned.resources["library"] / "file").read_text() == "committed"
+    assert (next_version.resources["library"] / "file").read_text() == "dirty"
     with TestClient(create_app(config, root), base_url=LOCAL) as client:
         assert client.get(URL).json()["projects"][-1]["id"] == "demo"
+
+
+def test_mount_boundaries_and_removed_presets(config, tmp_path):
+    directory = tmp_path / "inputs"
+    directory.mkdir()
+    (directory / "link").symlink_to(tmp_path / "repo")
+    config.access = Access(roots=[directory], git_hosts=["github.com"])
+    allowed = dict(name="assets", location=str(directory), target="/assets")
+    with TestClient(create_app(config, tmp_path / "runs"), base_url=LOCAL) as client:
+        for bad in (
+            dict(location=str(directory / "link")),
+            dict(location=str(tmp_path)),
+            dict(location=str(directory / ".ssh")),
+            dict(location=str(directory / "../repo")),
+            dict(target="/work/sub"),
+            dict(target="/"),
+            dict(target="/usr"),
+            dict(target="/dev/test"),
+            dict(target="/var/run"),
+            dict(target="/a/../b"),
+            dict(target="relative"),
+            dict(target="/a//b"),
+            dict(ref="main~1"),
+            dict(ref="main", location="https://user@github.com/org/project"),
+            dict(ref="HEAD", location="https://other.invalid/org/project"),
+        ):
+            assert create(client, resources=[], mounts=[allowed | bad]).status_code == 400, bad
+        for extra in [dict(target="/another"), dict(name="more", target="/assets/sub")]:
+            assert create(client, resources=[], mounts=[allowed, allowed | extra]).status_code == 400
+        assert create(client, resources=[], mounts=[allowed]).status_code == 201
+        p = client.app.state.lab.settings.projects["test"]
+        assert p.inputs.aliases == {} and p.excluded == ["models", "sdk"]
+        assert p.resources == {"assets": directory} and p.external == ["assets"]
+        assert "/usr/local/sdk" not in p.instructions()
+
+
+def test_https_source_uses_private_mirror(config, tmp_path):
+    access = Access(git_hosts=["github.com"])
+    url = "https://github.com/example/repo.git"
+    path = sources.source_path(access, Repository(location=url), tmp_path)
+    assert path.parent == tmp_path / "git" and len(path.name) == 64
+    for invalid in (
+        "http://github.com/example/repo",
+        "https://github.com:444/org/repo",
+        url + "?auth=secret",
+        url + "#test",
+        "https://github.com/a/../b",
+    ):
+        with pytest.raises(ValueError):
+            sources.remote_id(invalid, access)
 
 
 def test_catalog_only_and_volume_bundle(config, tmp_path):
@@ -244,3 +376,49 @@ def test_catalog_only_and_volume_bundle(config, tmp_path):
         assert create(client, resources=["sdk"]).status_code == 400
         assert create(client).is_success
         assert client.get(URL).json()["projects"][0]["id"] == "test"
+
+
+def test_pod_mounts_use_subpaths_and_validate_the_pinned_commit(config, tmp_path):
+    import hashlib
+    from contextlib import closing
+
+    from kernel_lab.inputs import Projection
+
+    data = tmp_path / "datasets"
+    data.mkdir()
+    subset = data / "subset"
+    subset.mkdir()
+    local = tmp_path / "manual"
+    local.write_text("notes")
+    root = tmp_path / "runs"
+    root.mkdir()
+    config.default_inputs = PodInputs(claim="pvc", staging=tmp_path, exports={"samples": data})
+    config.access = Access(roots=[tmp_path])
+    ref = tmp_path / "comparison"
+    source = config.projects["old"].repo
+    repo.git(tmp_path, "clone", "--no-local", source, ref)
+    request = Selection(
+        name="test",
+        brief="read",
+        environment="pod",
+        main={"location": str(source)},
+        mounts=[
+            dict(name="lib", location=str(ref), ref="main", target="/vendor/lib"),
+            dict(name="manual", location=str(local), target="/guides/help"),
+            dict(name="cases", location=str(subset), target="/datasets/selected"),
+        ],
+    )
+    project = Projects(config, root).prepare(request)
+    with closing(Projection(project, root / "case", source, {})) as proj:
+        local.write_text("updated")
+        assert (proj.root / "mounts" / "manual").read_text() == "notes"
+        mounts = proj.verification(source, "baseline")
+        by_path = {v["mountPath"]: v["subPath"] for v in mounts}
+        assert by_path["/vendor/lib"].startswith("inputs/references/")
+        assert by_path["/guides/help"] == "inputs/case/mounts/manual"
+        assert by_path["/datasets/selected"] == "refs/samples/subset"
+        assert all(v["readOnly"] for v in mounts)
+        digest = hashlib.sha256((repo.revision(ref) + "\n").encode()).hexdigest()
+        assert proj.pinned_paths() == {"/vendor/lib/.git/HEAD": digest}
+        assert json.loads(proj.manifest(mounts))["refs"] == proj.pinned_paths()
+    assert not (tmp_path / "case").exists() and local.read_text() == "updated"

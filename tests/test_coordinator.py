@@ -5,7 +5,7 @@ from uuid import uuid4
 import pytest
 
 from kernel_lab import repo
-from kernel_lab.config import Launch, Settings
+from kernel_lab.config import Launch, Mount, Settings
 from kernel_lab.runtime import Lab
 
 
@@ -29,6 +29,13 @@ def launch(**kw):
 
 def test_lead_assigned_repair_and_independent_integration(tmp_path):
     config = project(tmp_path)
+    document = tmp_path / "manual"
+    document.write_text("readable")
+    sample = config.projects["sample"]
+    sample.resources["manual"] = document
+    sample.mounts["manual"] = Mount(
+        name="manual", location=str(document), target="/reference/book", purpose="核对接口"
+    )
     initial = repo.revision(config.projects["sample"].repo)
     developers = {}
     decisions = []
@@ -43,6 +50,8 @@ def test_lead_assigned_repair_and_independent_integration(tmp_path):
 
         if lead:
             if key == "l1":
+                assert "只读 /reference/book" in prompt and "核对接口" in prompt
+                await sh("grep -q readable /reference/book && test ! -w /reference/book")
                 await sh("test ! -w /work && test ! -w .git")
                 assert "error" in await handle(dict(kind="parallel"))
                 for task in ["test A", "test B"]:

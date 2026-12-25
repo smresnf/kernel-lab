@@ -340,7 +340,7 @@ $("#composer").onsubmit = async (e) => {
     role_models: choices(),
     goal: goal.value.trim(),
     project,
-    revision: p.delivery || entry.revision || p.revision,
+    revision: p.delivery || entry.revision || "HEAD",
   };
   const signature = JSON.stringify(params);
   if (entry.signature !== signature) {

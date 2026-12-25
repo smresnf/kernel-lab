@@ -84,8 +84,6 @@ def local_command(settings, work, command, seconds):
         "/tmp",
         "--dir",
         "/tmp/home",
-        "--dir",
-        "/refs",
         "--setenv",
         "PATH",
         "/tools:/usr/local/bin:/usr/bin:/bin",
@@ -123,7 +121,7 @@ def local_command(settings, work, command, seconds):
     if rg := shutil.which("rg"):
         args.extend(["--ro-bind", rg, "/tools/rg"])
     for name, path in work.refs.items():
-        args.extend(["--ro-bind", str(path), "/refs/" + name])
+        args.extend(["--ro-bind", str(path), name if name.startswith("/") else "/refs/" + name])
     for root, target in [(work.source, "/work"), (work.base, "/base")]:
         if root is None:
             continue

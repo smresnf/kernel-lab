@@ -29,11 +29,7 @@ def test_only_new_ccache_entries_are_exported(tmp_path):
     (root / "stats").touch()
     (root / (KEY + "M")).write_bytes(b"\xcc\xacmanifest")
     (root / ("a/b/" + "b" * 31 + "R")).symlink_to(root / (KEY + "R"))
-    code = (
-        ccache.EXPORT.replace("/out/ccache", str(root))
-        .replace("/refs/cache", str(seed))
-        .replace("/kl-ccache", str(shared))
-    )
+    code = ccache.export(str(seed)).replace("/out/ccache", str(root)).replace("/kl-ccache", str(shared))
 
     def send():
         data = subprocess.check_output([sys.executable, "-I", "-c", code])

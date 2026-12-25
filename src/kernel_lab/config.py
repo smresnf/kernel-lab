@@ -1,4 +1,4 @@
-"""Local operator configuration. The HTTP API never accepts a filesystem path or a command."""
+"""Operator trust boundaries and user-selected project inputs."""
 
 import os
 import re
@@ -94,6 +94,9 @@ class ImageCache(ImageRepository):
 
 
 class PodInputs(Strict):
+    exports: dict[Slug, Path] = {}
+    manage_layouts: bool = False
+    ccache_seed: Slug | None = None
     frozen_refs: list[Slug] = []
     node_cache: Path | None = None
     ccache_ref: str | None = Field(default=None, pattern=r"^refs/heads/[a-zA-Z0-9_./-]+$")
@@ -108,9 +111,47 @@ class PodInputs(Strict):
     hooks: str | None = Field(default=None, pattern=r"^[.a-zA-Z0-9_-]+$")
 
 
+Purpose = Annotated[str, StringConstraints(strip_whitespace=True, max_length=1000)]
+Location = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2048)]
+Ref = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+
+
+class Access(Strict):
+    roots: list[Path] = []
+    git_hosts: list[str] = []
+
+    @model_validator(mode="after")
+    def dedicated(self):
+        for path in self.roots:
+            if not path.is_absolute() or path.resolve() != path or path in (Path("/"), Path.home()):
+                raise ValueError("请授权独立的项目目录")
+        return self
+
+
+class Repository(Strict):
+    location: Location
+    ref: Ref = "HEAD"
+    purpose: Purpose = ""
+
+
+class Mount(Strict):
+    name: Slug
+    location: Location
+    target: Location
+    purpose: Purpose = ""
+    use_alias: bool = True
+    # A ref identifies a repository. Directories and individual files have no Git revision.
+    ref: Ref | None = None
+
+
 class Project(Strict):
     name: str
     repo: Path
+    main: Repository | None = None
+    mounts: dict[Slug, Mount] = {}
+    external: list[Slug] = []
+    excluded: list[Slug] = []
+    revisions: dict[Slug, str] = {}
     brief: Goal
     resources: dict[Slug, Path] = {}
     checks: dict[str, Goal] = {}
@@ -120,6 +161,30 @@ class Project(Strict):
     pod_memory_mb: int | None = Field(default=None, ge=256)
     inputs: PodInputs | None = None
     pod_check: PodCheck | None = None
+
+    def target(self, name):
+        return self.mounts[name].target if name in self.mounts else f"/refs/{name}"
+
+    @property
+    def reference(self):
+        return self.main.ref if self.main else "HEAD"
+
+    def instructions(self):
+        lines = [self.brief, "", "本轮工作区（路径均位于沙盒内）"]
+        main = self.main.purpose if self.main else ""
+        lines.append(f"主仓库 /work · {self.reference} · " + (main or "开发与交付对象"))
+        for name in self.resources:
+            mount = self.mounts.get(name)
+            desc = "其他仓库" if mount and mount.ref else "其他目录或文件"
+            line = f"{desc} {name} · 只读 {self.target(name)}"
+            if self.inputs and (alias := self.inputs.aliases.get(name)):
+                line += f" · Pod 内另挂到 {alias}"
+            if name in self.revisions:
+                line += " · Git " + self.revisions[name]
+            if mount and mount.purpose:
+                line += " · " + mount.purpose
+            lines.append(line)
+        return "\n".join(lines)
 
     @model_validator(mode="after")
     def validate_paths(self):
@@ -132,6 +197,7 @@ class Project(Strict):
             if not self.pod_development or self.inputs.hooks in (".", "..", ".git"):
                 raise ValueError("无效的 Pod 或 Git hooks 配置")
             paths.append(self.inputs.staging)
+            paths.extend(self.inputs.exports.values())
             if self.inputs.frozen_refs and not (
                 self.inputs.image_inputs
                 and self.inputs.image_inputs.git_cache
@@ -179,6 +245,8 @@ class Executor(Strict):
 
 
 class Settings(Strict):
+    access: Access = Access()
+    default_inputs: PodInputs | None = None
     projects: dict[Slug, Project] = {}
     repositories: dict[Slug, Project] = {}
     max_agents: int = Field(default=8, ge=1, le=64)
@@ -203,7 +271,17 @@ class Settings(Strict):
     @model_validator(mode="after")
     def check_pool(self):
         sources = [*self.projects.values(), *self.repositories.values()]
-        if not sources:
+        if self.default_inputs and (
+            not self.pool
+            or not self.executor
+            or self.default_inputs.node_cache
+            or self.default_inputs.aliases
+            or self.default_inputs.ccache_ref
+            or self.default_inputs.frozen_refs
+            or self.default_inputs.image_inputs
+        ):
+            raise ValueError("通用 Pod 只读卷不能引用某个项目的缓存或别名")
+        if not sources and not (self.access.roots or self.access.git_hosts):
             raise ValueError("请至少登记一个项目或仓库")
         if self.projects.keys() & self.repositories.keys():
             raise ValueError("项目和仓库不能重复登记同一 ID")

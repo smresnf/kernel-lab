@@ -18,11 +18,11 @@ def layout(projection, developer):
     mounts = [m for m in mounts if m["mountPath"] != "/work"]
     options = dict(developer=developer, files={}, directories=[])
     for key, dest in projection.inputs.aliases.items():
-        if key not in projection.cache.resources:
-            raise ValueError("Git 镜像的资料别名须来自已发布的依赖")
         if dest.startswith("/work/"):
             path = dest.removeprefix("/work/")
             if projection.project.resources[key].is_file():
+                if key not in projection.cache.resources:
+                    raise ValueError("工作区内的文件别名需要已发布的依赖")
                 options["files"][key] = path
             else:
                 options["directories"].append(path)

@@ -23,11 +23,12 @@ def project_docs(directory, project, hashes, work, revision, *, pod, historical=
     docs = []
     for key, location in project.get("resources", {}).items():
         alias = (project.get("inputs") or {}).get("aliases", {}).get(key)
-        if Path(location).name not in DOCUMENTS[:2] and Path(alias or "").name not in DOCUMENTS[:2]:
+        target = project.get("mounts", {}).get(key, {}).get("target", f"/refs/{key}")
+        if not any(Path(p).name in DOCUMENTS[:2] for p in (location, target, alias) if p):
             continue
         path = directory / "frozen-refs" / key if key in hashes else Path(location)
         entry = dict(
-            path=f"/refs/{key}",
+            path=target,
             alias=alias if pod else None,
             origin="固定资料" if key in hashes else "项目资料",
         )

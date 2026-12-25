@@ -347,7 +347,7 @@ def test_stage_always_releases_temporary_claim(tmp_path, monkeypatch, failure):
 @pytest.mark.skipif(not os.getenv("KERNEL_LAB_LOCAL_INPUTS"), reason="Needs provisioned K3s workers")
 def test_concurrent_project_checkouts():
     settings = Settings.load(Path(os.environ["KERNEL_LAB_LOCAL_INPUTS"]))
-    project = settings.projects["zm"]
+    project = settings.source(os.environ["KERNEL_LAB_PROJECT"])
     settings.executor.image = project.inputs.image
     sha = repo.revision(project.repo)
     required = set(os.environ["KERNEL_LAB_REQUIRED_NODES"].split(","))
