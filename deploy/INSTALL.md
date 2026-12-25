@@ -3,7 +3,7 @@
 ## 一条命令安装
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/smresnf/kernel-lab/main/install.sh | bash
+curl -fsSL https://github.com/smresnf/kernel-lab/releases/latest/download/install.sh | bash
 ```
 
 同一个入口可以在每台机器上反复运行。选择 `1` 安装 server，已有 server 会直接进入签发步骤。输入客户端可达的域名，脚本将单行密钥保存到家目录的私有 `.join` 文件。选择 `2` 安装 client，按提示粘贴密钥或填写文件路径。若已放在 `~/kernel-lab.join`，确认使用即可。密钥输入不回显。留空只在 `~/.local/share/kernel-lab/client/` 安装经过校验的 K3s 程序和安装文件，不创建网卡或启动服务。重新运行即可加入。
@@ -11,7 +11,7 @@ curl -fsSL https://raw.githubusercontent.com/smresnf/kernel-lab/main/install.sh 
 若要锁定版本或先审阅脚本，在空目录执行以下命令。
 
 ```bash
-release=https://github.com/smresnf/kernel-lab/releases/download/v0.1.1
+release=https://github.com/smresnf/kernel-lab/releases/download/v0.1.2
 curl -fsSLO "$release/install.sh"
 curl -fsSLO "$release/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS && bash install.sh
@@ -37,7 +37,7 @@ bash install.sh client --join "$HOME/kernel-lab.join"
 
 ### 首次安装和镜像缓存
 
-安装器从 GitHub Releases 下载镜像并核对 SHA-256，启动前交给 [K3s 原生镜像导入](https://docs.k3s.io/add-ons/import-images)。新集群和向量示例不需要访问 Docker Hub。以下是 v0.1.1 的 amd64 镜像下载量，不含主程序和系统依赖。
+安装器从 GitHub Releases 下载镜像并核对 SHA-256，启动前交给 [K3s 原生镜像导入](https://docs.k3s.io/add-ons/import-images)。新集群和向量示例不需要访问 Docker Hub。v0.1.2 复用 v0.1.1 的镜像。以下是 amd64 镜像下载量，不含主程序和系统依赖。
 
 | 镜像包 | server | client |
 |---|---:|---:|

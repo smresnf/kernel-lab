@@ -8,7 +8,7 @@ from pathlib import Path
 from kernel_lab.config import Settings
 
 
-def initialize(mode: str) -> None:
+def initialize(mode: str, image_version: str) -> None:
     examples = Path(__file__).resolve().parents[1] / "examples"
     config = Path.home() / ".config/kernel-lab/config.toml"
     raw = (examples / "config.toml").read_text()
@@ -16,9 +16,7 @@ def initialize(mode: str) -> None:
         raw = raw.replace("[projects.vector]\n", "[projects.vector]\nuse_pool = true\n")
         image = "docker.io/library/gcc:14-bookworm"
         if mode == "new":
-            with (examples.parent / "pyproject.toml").open("rb") as metadata:
-                version = tomllib.load(metadata)["project"]["version"]
-            image = f"localhost/kernel-lab-cxx:{version}"
+            image = f"localhost/kernel-lab-cxx:{image_version}"
         raw += "\n" + (examples / "opensandbox.toml").read_text().replace(
             "localhost/kernel-lab-cxx:1", image
         )
@@ -29,4 +27,4 @@ def initialize(mode: str) -> None:
 
 
 if __name__ == "__main__":
-    initialize(sys.argv[1])
+    initialize(sys.argv[1], sys.argv[2])

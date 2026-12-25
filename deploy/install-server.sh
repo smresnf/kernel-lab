@@ -111,7 +111,7 @@ install_app() {
     "$py" -m pip install --disable-pip-version-check -q "$project"
     if [[ ! -e $conf/config.toml ]]; then
         XDG_DATA_HOME="$HOME/.local/share" "$py" "$src/examples/setup_demo.py"
-        "$py" "$src/deploy/init-server.py" "$mode"
+        "$py" "$src/deploy/init-server.py" "$mode" "$image_version"
     fi
     "$py" -c 'from kernel_lab.config import Settings;from pathlib import Path
 Settings.load(Path.home()/".config/kernel-lab/config.toml")'

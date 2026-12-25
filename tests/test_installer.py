@@ -5,7 +5,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -15,7 +14,7 @@ from kernel_lab.config import Settings
 ROOT = Path(__file__).resolve().parents[1]
 ENDPOINT = "https://lab.example.test:6443"
 VERSION = "v1.35.12+k3s1"
-RELEASE = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+IMAGE_VERSION = "0.1.1"
 # An inert format fixture, not a cluster credential.
 INVITATION = "K10" + "b" * 64 + "::" + "x" * 6 + "." + "z" * 16
 
@@ -134,7 +133,7 @@ def test_first_install_config(mode, tmp_path):
     home = tmp_path / 'Operator "lab"'
     config = home / ".config/kernel-lab/config.toml"
     config.parent.mkdir(parents=True)
-    command = [sys.executable, ROOT / "deploy/init-server.py", mode]
+    command = [sys.executable, ROOT / "deploy/init-server.py", mode, IMAGE_VERSION]
     env = dict(os.environ, HOME=str(home))
     subprocess.run(command, env=env, check=True)
     settings = Settings.load(config)
@@ -143,7 +142,7 @@ def test_first_install_config(mode, tmp_path):
     if mode != "local":
         assert settings.pool.key_file == config.parent / "pool.key"
         if mode == "new":
-            assert settings.pool.image == f"localhost/kernel-lab-cxx:{RELEASE}"
+            assert settings.pool.image == f"localhost/kernel-lab-cxx:{IMAGE_VERSION}"
         else:
             assert settings.pool.image == "docker.io/library/gcc:14-bookworm"
     else:
@@ -175,7 +174,7 @@ def test_wireguard_standalone_client(installer, tmp_path, kernel):
     assert "agent --server " + WIRE_URL in output
     assert "--flannel-iface klwg --node-ip 10.85.35.2 --bind-address 10.85.35.2" in output
     assert "--node-name lab-worker-2" in output
-    assert f"kernel-lab-runtime-{RELEASE}-amd64.tar.zst" in output
+    assert f"kernel-lab-runtime-{IMAGE_VERSION}-amd64.tar.zst" in output
     assert "kernel-lab-control" not in output
     assert not (tmp_path / ".config").exists()
 
@@ -184,7 +183,7 @@ def test_image_plan_matches_architecture_and_is_read_only(installer, tmp_path):
     args = ("client", "--prepare", "--check")
     output = installer(*args)
     assert "k3s-airgap-images-amd64.tar.zst" in output
-    assert f"kernel-lab-runtime-{RELEASE}-amd64.tar.zst" in output
+    assert f"kernel-lab-runtime-{IMAGE_VERSION}-amd64.tar.zst" in output
     assert "kernel-lab-control" not in output
     arm = installer(*args, arch="aarch64")
     assert "k3s-airgap-images-arm64.tar.zst" in arm
@@ -213,6 +212,25 @@ def test_worker_archives_supplement_but_cannot_replace_pinned_images(installer, 
     assert "invalid offline image list" in installer(*args, ok=False)
     manifest.write_text("")
     assert "invalid offline image list" in installer(*args, ok=False)
+
+
+def test_k3s_api_download_rejects_wrong_content_before_sudo(installer, tmp_path):
+    executable(tmp_path / "bin/getent", "exit 0")
+    executable(
+        tmp_path / "bin/curl",
+        """printf '%s\\n' "$@" > "$HOME/request"
+        printf '{"type":"file"}' > "${!#}" """,
+    )
+    join = wire_file(tmp_path / "client.join")
+    output = installer("client", "--server", "localhost.localdomain", "--join", join, ok=False)
+    assert "checksum mismatch: k3s-install.sh" in output
+    args = (tmp_path / "request").read_text().splitlines()
+    assert "Accept: application/vnd.github.raw+json" in args
+    assert (
+        f"https://api.github.com/repos/k3s-io/k3s/contents/install.sh?ref={VERSION.replace('+', '%2B')}"
+        in args
+    )
+    assert not list((tmp_path / ".cache/kernel-lab/downloads").iterdir())
 
 
 def test_forward_rules_are_limited_to_the_private_interface_and_removed_on_stop(tmp_path):

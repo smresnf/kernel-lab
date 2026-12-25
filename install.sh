@@ -12,8 +12,9 @@ conf="$HOME/.config/kernel-lab"
 data="$HOME/.local/share/kernel-lab"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/kernel-lab/downloads"
 version=v1.35.12+k3s1
-lab_version=0.1.1
-release_url="https://github.com/smresnf/kernel-lab/releases/download/v$lab_version"
+lab_version=0.1.2
+image_version=0.1.1
+releases=https://github.com/smresnf/kernel-lab/releases/download
 k3s=/usr/local/bin/k3s
 kubeconfig="$conf/k3s"
 role=${1:-menu}
@@ -137,7 +138,7 @@ ask_client() {
 server_source() {
     # Never source a script from the current directory when invoked via stdin.
     if [[ -n $src && -f $src/deploy/install-server.sh && -f $src/pyproject.toml ]]; then return; fi
-    local archive="kernel_lab-${lab_version}.tar.gz" digest
+    local archive="kernel_lab-${lab_version}.tar.gz" digest release_url="$releases/v$lab_version"
     command -v curl >/dev/null || die "install curl and ca-certificates"
     staging=$(mktemp -d)
     trap 'rm -rf -- "$staging"' EXIT
@@ -355,15 +356,16 @@ read_invite() {
 }
 download() {
     local file=$cache/$1 hash=$2 source=$3
+    shift 3
     mkdir -p "$cache"
     if [[ ! -e $file ]]; then
         command -v curl >/dev/null || die "install curl and ca-certificates"
         local temp
         temp=$(mktemp "$cache/download.XXXXXXXX")
-        echo "Downloading $1"
+        echo "Downloading ${file##*/}"
         curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --connect-timeout 20 \
-            --max-time 900 "$source" -o "$temp" || { unlink "$temp"; die "download failed: $1"; }
-        echo "$hash  $temp" | sha256sum -c --status || { unlink "$temp"; die "checksum mismatch: $1"; }
+            --max-time 900 "$@" "$source" -o "$temp" || { unlink "$temp"; die "download failed: ${file##*/}"; }
+        echo "$hash  $temp" | sha256sum -c --status || { unlink "$temp"; die "checksum mismatch: ${file##*/}"; }
         mv -T "$temp" "$file"
         return
     fi
@@ -377,8 +379,11 @@ get_k3s() {
         binary='k3s-arm64'
         digest=9897d9a2f17870384a4360368b9b73d1ab15b719d870c2c6d750ccba6267e333
     fi
+    # GitHub's /raw/ route redirects to raw.githubusercontent.com, which can
+    # be unreachable even when the API and release downloads work.
     download k3s-install.sh 8598e002e61d658fed7b7542fc6d2c66d8da6eae69e088830105d2ee1ffb6d91 \
-        "https://github.com/k3s-io/k3s/raw/refs/tags/$release/install.sh"
+        "https://api.github.com/repos/k3s-io/k3s/contents/install.sh?ref=$release" \
+        -H 'Accept: application/vnd.github.raw+json'
     download "$binary" "$digest" "https://github.com/k3s-io/k3s/releases/download/$release/$binary"
     k3s_binary="$cache/$binary"
 }
@@ -580,12 +585,12 @@ get_images() {
     image_archive "k3s-airgap-images-$arch.tar.zst" "$digest" \
         "https://github.com/k3s-io/k3s/releases/download/$release"
     if [[ $arch == amd64 ]]; then
-        image_archive "kernel-lab-runtime-$lab_version-amd64.tar.zst" \
-            fa0ad4ae8f1c711c66b74ba707a846a8f9970e19789dfa647904cff632dc49c4 "$release_url"
+        image_archive "kernel-lab-runtime-$image_version-amd64.tar.zst" \
+            fa0ad4ae8f1c711c66b74ba707a846a8f9970e19789dfa647904cff632dc49c4 "$releases/v$image_version"
     fi
     if [[ $role == server ]]; then
-        image_archive "kernel-lab-control-$lab_version-amd64.tar.zst" \
-            5a120a8eb77e28360c56b968fd5263a7fd45506d70ee7512b2535677169c670d "$release_url"
+        image_archive "kernel-lab-control-$image_version-amd64.tar.zst" \
+            5a120a8eb77e28360c56b968fd5263a7fd45506d70ee7512b2535677169c670d "$releases/v$image_version"
     fi
 }
 install_images() {

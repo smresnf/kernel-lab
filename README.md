@@ -7,7 +7,7 @@
 在 Linux 或启用了 systemd 的 WSL2 上，用普通用户运行下面这条命令。安装系统组件时按提示输入 sudo 密码。
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/smresnf/kernel-lab/main/install.sh | bash
+curl -fsSL https://github.com/smresnf/kernel-lab/releases/latest/download/install.sh | bash
 ```
 
 | 选择 | 用途 | 下一步 |
