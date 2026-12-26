@@ -31,6 +31,61 @@ def test_missing_pod_name_blocks_delivery(monkeypatch):
         asyncio.run(pods.collect(None, {"pod": "developer"}, "c" * 40))
 
 
+def test_history_only_keeps_git_delta_and_restores_without_live_alternates(tmp_path):
+    repo.git(tmp_path, "init", "-qb", "main")
+    (tmp_path / "payload").write_bytes(os.urandom(2**20))
+    repo.git(tmp_path, "add", "payload")
+    repo.git(tmp_path, "commit", "-qm", "base")
+    sha = repo.revision(tmp_path)
+    base, work = tmp_path / "base", tmp_path / "candidate"
+    repo.prepare(tmp_path, base, sha)
+    repo.branch(base, work)
+    (work / "change").write_text("fix")
+    assert not repo.compact(work, sha, base)
+    assert (work / "change").read_text() == "fix"
+    candidate = repo.freeze(work, sha, tmp_path / "change.patch", "fix")
+    head = candidate["sha"]
+    with pytest.raises(ValueError):
+        repo.compact(work, sha, base)
+    assert repo.compact(work, head, base)
+    assert {p.name for p in work.iterdir()} == {".git"}
+    assert sum(p.stat().st_size for p in work.rglob("*") if p.is_file()) < 256 * 1024
+    assert repo.revision(work, "HEAD^") == sha
+    dest = tmp_path / "restored"
+    repo.branch(work, dest)
+    assert not (dest / ".git/objects/info/alternates").exists()
+    assert (dest / "change").read_text() == "fix"
+    assert (dest / "payload").read_bytes() == (tmp_path / "payload").read_bytes()
+    assert repo.revision(dest) == head and not repo.git(dest, "status", "--porcelain")
+
+
+@pytest.mark.parametrize("failure", ["repack", "fsck"])
+def test_compaction_preserves_files_on_failure(tmp_path, monkeypatch, failure):
+    repo.git(tmp_path, "init", "-qb", "main")
+    (tmp_path / "source").write_text("original")
+    repo.git(tmp_path, "add", "source")
+    repo.git(tmp_path, "commit", "-qm", "base")
+    sha = repo.revision(tmp_path)
+    base, work = tmp_path / "base", tmp_path / "candidate"
+    repo.prepare(tmp_path, base, sha)
+    repo.branch(base, work)
+    git = repo.git
+
+    def fail(path, command, *args, **kwargs):
+        if command == failure:
+            raise RuntimeError(failure)
+        return git(path, command, *args, **kwargs)
+
+    monkeypatch.setattr(repo, "git", fail)
+    if failure == "fsck":
+        with pytest.raises(RuntimeError, match="fsck"):
+            repo.compact(work, sha, base)
+    else:
+        assert not repo.compact(work, sha, base)
+    assert (work / "source").read_text() == "original"
+    assert git(work, "show", "HEAD:source") == "original"
+
+
 def test_pack_and_patch_boundary(tmp_path):
     original = tmp_path / "original"
     original.mkdir()
@@ -334,11 +389,15 @@ def test_zm_development_checks_avoid_only_duplicate_verification(tmp_path):
     assert "不重复跑整个模块" in agent.pod_prompt(zm, spec, row)
     spec.reviewers = 0
     assert "不重复跑整个模块" not in agent.pod_prompt(zm, spec, row)
+    build = tmp_path / "mock build.sh"
+    build.write_text('KL_BUILD_SCRIPT="${BASH_SOURCE[0]}"\n')
+    manifest = tmp_path / "inputs.json"
+    manifest.write_text(json.dumps({"mounts": {"build": {"target": str(build)}}}))
+    setup, separator, _ = zm.inputs.before_commit.partition('bash "$KL_BUILD_SCRIPT"')
+    assert separator
     shell = (
-        zm.inputs.before_commit.split("bash /refs/build")[0] + 'printf "target=%s\\n" "${targets[@]}"'
+        setup.replace("/tmp/lab-inputs.json", str(manifest)) + 'printf "target=%s\\n" "${targets[@]}"'
     )
-    (tmp_path / ".codex/env").mkdir(parents=True)
-    (tmp_path / ".codex/env/linux.sh").touch()
 
     def targets(enabled):
         out = subprocess.check_output(

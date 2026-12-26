@@ -301,6 +301,19 @@ def test_local_job_has_no_host_or_credentials():
     assert container["command"][-1] == DIGEST
 
 
+def test_temporary_review_volume_has_only_one_writer_and_no_source_share():
+    claim, job = local_inputs.manifests("unit", "trusted", None, None, DIGEST, (), persistent=False)
+    spec = job["spec"]["template"]["spec"]
+    assert claim["spec"]["storageClassName"] == "local-path"
+    assert spec["priorityClassName"] == "kernel-lab-review"
+    assert "nodeAffinity" not in spec["affinity"] and "nodeName" not in spec
+    assert not spec["automountServiceAccountToken"]
+    assert spec["volumes"] == [dict(name="local", persistentVolumeClaim=dict(claimName="unit"))]
+    (writer,) = spec["containers"]
+    assert writer["stdin"] and writer["stdinOnce"] and writer["command"][-2:] == [DIGEST, "--stdin"]
+    assert writer["volumeMounts"] == [dict(name="local", mountPath="/target")]
+
+
 @pytest.mark.parametrize("failure", ["failed", "mismatch", "cancel", "normal"])
 def test_stage_always_releases_temporary_claim(tmp_path, monkeypatch, failure):
     deleted = []

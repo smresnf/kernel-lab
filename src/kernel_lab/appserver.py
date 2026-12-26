@@ -15,8 +15,7 @@ class RpcError(RuntimeError):
     pass
 
 
-def restore_thread(source, destination, thread):
-    """Resume a private copy. The previous round's rollout must remain immutable."""
+def thread_file(source, thread):
     files = list(source.glob(f"*/*/*/rollout-*-{thread}.jsonl"))
     if len(files) != 1 or not files[0].is_file() or files[0].resolve() != files[0]:
         raise ValueError("原开发线程存档缺失")
@@ -25,6 +24,12 @@ def restore_thread(source, destination, thread):
         header = json.loads(stream.readline())
     if header.get("type") != "session_meta" or header["payload"]["id"] != thread:
         raise ValueError("原开发线程存档与记录不一致")
+    return path
+
+
+def restore_thread(source, destination, thread):
+    """Resume a private copy. The previous round's rollout must remain immutable."""
+    path = thread_file(source, thread)
     target = destination / path.relative_to(source)
     target.parent.mkdir(parents=True, exist_ok=True)
     with path.open("rb") as src, target.open("xb") as dst:

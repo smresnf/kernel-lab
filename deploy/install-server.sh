@@ -76,10 +76,33 @@ install_app() {
         local preload_version=''
         if $offline_images; then preload_version=$image_version; fi
         XDG_DATA_HOME="$HOME/.local/share" "$py" "$src/examples/setup_demo.py"
-        "$py" "$src/deploy/init-server.py" "$mode" "$preload_version"
+        "$py" "$src/deploy/init-server.py" "$mode" "$preload_version" "$executor_image"
     fi
     "$py" -c 'from kernel_lab.config import Settings;from pathlib import Path
 Settings.load(Path.home()/".config/kernel-lab/config.toml")'
+}
+
+check_executor_access() {
+    local action resource
+    local -a api=("$server/bin/kubectl" --kubeconfig "$kubeconfig" --request-timeout=10s)
+    for resource in pods jobs.batch persistentvolumeclaims; do
+        for action in get list watch; do
+            "${api[@]}" auth can-i "$action" "$resource" -n opensandbox --quiet ||
+                die "missing K3s permission: $action $resource"
+        done
+    done
+    for resource in jobs.batch persistentvolumeclaims; do
+        for action in create delete; do
+            "${api[@]}" auth can-i "$action" "$resource" -n opensandbox --quiet ||
+                die "missing K3s permission: $action $resource"
+        done
+    done
+    "${api[@]}" auth can-i patch jobs.batch -n opensandbox --quiet || die "missing K3s permission: patch jobs"
+    for action in exec attach portforward; do
+        "${api[@]}" auth can-i create pods --subresource="$action" -n opensandbox --quiet ||
+            die "missing K3s permission: pods/$action"
+    done
+    "${api[@]}" auth can-i list persistentvolumes --quiet || die "missing K3s permission: list PVs"
 }
 
 install_units() {
@@ -147,6 +170,7 @@ install_server() {
     if $check; then
         server_dependencies
         if [[ $mode == new ]]; then get_images; fi
+        if [[ -n $executor_image ]]; then echo "Independent Pod image: $executor_image"; fi
         echo "Server prerequisites OK. No installation performed."
         return
     fi
@@ -178,6 +202,12 @@ install_server() {
     fi
     install_app
     if [[ $mode == new ]]; then start_pool; fi
+    if [[ -n $executor_image ]]; then
+        check_executor_access
+        echo "Independent Pod image: $executor_image. No project source has been transferred."
+    elif [[ $mode != local ]] && ! grep -q '^\[executor\]' "$conf/config.toml"; then
+        echo "命令池已配置。独立 Pod 和共享目录需要在 $conf/config.toml 配置 [executor]。"
+    fi
     install_units
     if $wire; then
         echo "To add a worker: bash $server/install.sh invite --wireguard --out client.join"

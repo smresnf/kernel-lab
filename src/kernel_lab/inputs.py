@@ -307,6 +307,7 @@ class Projection:
         # Runtime mounts are independent of the cached source and dependency layers.
         return json.dumps(
             dict(
+                **({"mounts": self.project.mount_manifest()} if volumes else {}),
                 **({"shared": shared} if volumes and (shared := self.shared_manifest()) else {}),
                 **({"refs": files} if volumes and (files := self.pinned_paths()) else {}),
                 paths=[v["mountPath"] for v in volumes],

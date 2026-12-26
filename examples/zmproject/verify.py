@@ -339,14 +339,9 @@ def main():
     print("KL_TEST_SCOPE", mode)
     suites, tests = scope(changes, SOURCE)
     print("KL_SCOPE", json.dumps(suites))
-    for path in (
-        "/work",
-        "/refs/occt",
-        "/refs/occtSdk",
-        "/refs/parasolid",
-        "/refs/models",
-        "/kl-ccache",
-    ):
+    mounts = json.loads(Path("/tests/mounts.json").read_bytes())
+    paths = [mounts[key]["target"] for key in ("occt", "occtSdk", "parasolid", "models", "build")]
+    for path in ("/work", *paths, "/kl-ccache"):
         if path == "/kl-ccache" and not Path(path).exists():
             continue
         if not os.statvfs(path).f_flag & os.ST_RDONLY:
@@ -362,7 +357,7 @@ def main():
     # CPython may inject LC_CTYPE=C.UTF-8. Match the direct shell build's ccache key.
     os.environ.pop("LC_CTYPE", None)
     costs = configure_costs(BUILD, suites, HISTORY)
-    run(["bash", "/refs/build", *targets], SOURCE, BUILD.parent / "build-test.log", 100)
+    run(["bash", mounts["build"]["target"], *targets], SOURCE, BUILD.parent / "build-test.log", 100)
     print("KL_BUILT", time.time())
     binaries = owners(BUILD, tests, changes)
     # Use the project's four cores for two concurrent CTest processes. Keep

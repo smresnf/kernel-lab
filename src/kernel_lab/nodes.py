@@ -7,7 +7,7 @@ import subprocess
 import time
 from collections import Counter
 
-from .config import Settings, state_dir
+from .config import Settings
 
 UNITS = {
     "n": 1e-9,
@@ -72,15 +72,8 @@ def snapshot(nodes, metrics, pods):
 class Monitor:
     def __init__(self, settings: Settings):
         self.client = None
-        if settings.executor:
-            e = settings.executor
+        if e := settings.cluster():
             self.client = (e.kubectl, e.kubeconfig, e.namespace)
-        elif settings.pool:
-            # The native installer also provisions kubectl for the pool-only demo.
-            binary = state_dir() / "server/bin/kubectl"
-            config = settings.pool.key_file.parent / "k3s"
-            if binary.is_file() and config.is_file():
-                self.client = (binary, config, "opensandbox")
         self.lock = asyncio.Lock()
         self.expires = 0
         self.data = {}

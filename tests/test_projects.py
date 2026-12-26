@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from kernel_lab import agent, repo, sources
-from kernel_lab.config import Access, Launch, PodInputs, Project, Repository, Settings
+from kernel_lab.config import Access, Launch, Mount, PodInputs, Project, Repository, Settings
 from kernel_lab.projects import Projects, Selection
 from kernel_lab.runtime import Lab
 from kernel_lab.web import create_app
@@ -64,6 +64,124 @@ def config(tmp_path):
 def create(client, **overrides):
     defaults = client.get("/api/project-options").json()["repositories"]["core"]["defaults"]
     return client.post(URL, json=defaults | {"id": "test"} | overrides, headers=POST)
+
+
+def test_rename_preserves_toml_repository_and_mixed_mounts(config, tmp_path):
+    source = config.projects["old"].repo
+    repo.git(source, "branch", "release")
+    other = tmp_path / "other"
+    repo.branch(source, other)
+    repo.git(other, "tag", "v1")
+    sample = tmp_path / "sample"
+    config.projects["old"] = Project(
+        repo=source,
+        name="Original",
+        brief="fixture",
+        main=Repository(location=str(source), ref="release", purpose="交付目标"),
+        resources={"ref": other, "sample": sample},
+        mounts={
+            "ref": Mount(
+                name="ref",
+                location=str(other),
+                ref="v1",
+                purpose="对照库",
+                target="/vendor/engine",
+                use_alias=False,
+            )
+        },
+    )
+    root = tmp_path / "runs"
+    with TestClient(create_app(config, root), base_url=LOCAL) as client:
+        options = client.get("/api/project-options").json()
+        original = options["projects"]["old"]
+        assert original["main"]["ref"] == "release" and original["main"]["purpose"] == "交付目标"
+        assert not original["resources"] and len(original["mounts"]) == 2
+        declared = options["repositories"]["old"]["resources"]["ref"]
+        assert declared["purpose"] == "对照库" and declared["ref"] == "v1" and not declared["use_alias"]
+        client.post(URL + "/old", headers=POST, json=original | {"name": "Edited"}).raise_for_status()
+    manager = Projects(config, root)
+    updated = manager.settings.projects["old"]
+    assert updated.main == config.projects["old"].main and updated.name == "Edited"
+    assert updated.mounts["ref"] == config.projects["old"].mounts["ref"]
+    assert updated.resources["sample"] == sample and updated.target("sample") == "/refs/sample"
+    assert updated.external == ["ref"]
+
+
+def test_picker_requires_a_confirmed_root_and_preserves_replaced_subpath(config, tmp_path, monkeypatch):
+    import shutil
+
+    from kernel_lab import storage
+
+    playwright = pytest.importorskip("playwright.sync_api")
+    if not shutil.which("google-chrome"):
+        pytest.skip("Needs Chrome")
+    uid = str(uuid4())
+    share = dict(
+        claim="models", uid=uid, node="worker", share="samples", directory="Data", address="10.85.35.4"
+    )
+    ref = dict(claim=share["claim"], uid=str(uuid4()), subpath="NIST")
+    project = config.projects["old"]
+    project.pod_development = True
+    project.mounts = {"cases": Mount(name="cases", shared=ref, target="/samples")}
+    reads = []
+
+    async def catalog(_):
+        return {"models": share}
+
+    async def query(self, item, **options):
+        reads.append(item.subpath)
+        return dict(children=["step"] if item.subpath == "NIST" else [], more=False)
+
+    monkeypatch.setattr(storage, "catalog", catalog)
+    monkeypatch.setattr(storage.Browser, "query", query)
+    with (
+        TestClient(create_app(config, tmp_path / "runs"), base_url=LOCAL) as client,
+        playwright.sync_playwright() as driver,
+    ):
+        browser = driver.chromium.launch(channel="chrome")
+        page = browser.new_page()
+        page.set_default_timeout(5000)
+
+        def serve(route):
+            req = route.request
+            response = client.request(
+                req.method, req.url, headers=req.headers, content=req.post_data_buffer
+            )
+            route.fulfill(
+                status=response.status_code, headers=dict(response.headers), body=response.content
+            )
+
+        page.route(LOCAL + "/**", serve)
+        page.goto(LOCAL)
+        page.click("#rail [data-id=projects]")
+        page.click("[data-act=project-edit][data-id=old]")
+        page.click("[data-act=project-tab][data-id=directories]")
+        row = page.locator(".mountRow")
+        path = row.locator("[name=subpath]")
+        row.locator("[name=storageNode]").select_option(share["address"])
+        assert path.input_value() == "NIST"
+        path.fill("")
+        submit = page.locator('[data-form="project"] button[type=submit]')
+        submit.click()
+        assert not reads and not path.evaluate("el => el.validity.valid")
+        whole = row.locator("[name=wholeShare]")
+        whole.check()
+        assert path.evaluate("el => el.validity.valid")
+        path.fill("NIST")
+        row.locator("[data-browse]").click()
+        row.locator(".folderItems button").first.click()
+        row.locator("button.primary").wait_for()
+        submit.click()
+        assert not path.evaluate("el => el.validity.valid") and path.input_value() == "NIST"
+        assert reads == ["NIST", "NIST/step"]
+        row.locator("button.primary").click()
+        assert path.input_value() == "NIST/step"
+        with page.expect_response(LOCAL + URL + "/old") as saved:
+            submit.click()
+        assert saved.value.ok
+        actual = client.app.state.lab.settings.projects["old"].shared["cases"]
+        assert actual.uid == uid and actual.subpath == "NIST/step"
+        browser.close()
 
 
 def test_project_create_edit_reload_and_launch(config, tmp_path):

@@ -96,15 +96,14 @@ def create_app(settings, root, **options):
         with (root / ".lock").open("a") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             app.state.projects = Projects(settings, root)
-            app.state.storage = storage.Browser(settings.executor)
             app.state.harness = (
                 harnesses.validate_json(harness_file.read_bytes()) if harness_file.is_file() else {}
             )
             app.state.lab = Lab(app.state.projects.settings, root, **options)
+            app.state.storage = app.state.lab.storage
             try:
                 yield
             finally:
-                await app.state.storage.close()
                 await app.state.lab.close()
 
     app = FastAPI(lifespan=lifespan, openapi_url=None)
@@ -252,7 +251,7 @@ def create_app(settings, root, **options):
 
     @app.get("/api/storage")
     async def storage_options():
-        return list((await storage.catalog(settings.executor)).values())
+        return list((await storage.catalog(settings.cluster())).values())
 
     @app.post("/api/storage/directories")
     async def directories(values: storage.Browse):

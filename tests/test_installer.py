@@ -158,6 +158,34 @@ def test_first_install_config(mode, images, tmp_path):
     assert config.read_text() == "# user configuration\n"
 
 
+def test_executor_image_requires_cluster_and_preserves_config(installer, tmp_path):
+    option = ("--executor-image", "registry.example.com:5000/tools/dev:3")
+    assert "requires K3s" in installer("server", "--local", *option, ok=False)
+    for image in ["tool", "https://example.org/tools/dev:1", "registry.example.com/a b:3"]:
+        assert "expected a tagged executor" in installer("server", "--executor-image", image, ok=False)
+    config = tmp_path / ".config/kernel-lab/config.toml"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text("# keep this")
+    assert "existing config preserved" in installer("server", "--existing", *option, ok=False)
+    assert config.read_text() == "# keep this"
+
+
+def test_first_install_executor_is_explicit_and_does_not_send_sources(tmp_path):
+    home = tmp_path / 'lab "server"'
+    conf = home / ".config/kernel-lab"
+    conf.mkdir(parents=True)
+    image = "registry.example.com/team/toolbox:3"
+    cmd = [sys.executable, ROOT / "deploy/init-server.py", "new", "", image]
+    subprocess.run(cmd, env=dict(os.environ, HOME=str(home)), check=True)
+    settings = Settings.load(conf / "config.toml")
+    assert settings.cluster() is settings.executor
+    assert settings.executor.image == image
+    assert settings.executor.kubeconfig == conf / "k3s"
+    assert settings.executor.kubectl == home / ".local/share/kernel-lab/server/bin/kubectl"
+    assert not settings.projects["vector"].pod_development
+    assert settings.pool
+
+
 # WireGuard base64 fixtures are format-only. No WireGuard binary or privileges needed.
 WIRE_URL = "https://10.85.35.1:6443"
 SERVER_PUB = "s" * 42 + "A="

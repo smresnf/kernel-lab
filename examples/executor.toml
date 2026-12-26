@@ -4,6 +4,6 @@
 cpu = 4
 memory_mb = 6144
 image = "localhost/kernel-lab-executor:0.177.3"
-kubectl = "/home/USER/.local/share/kernel-lab/kubectl"
-kubeconfig = "/home/USER/.config/kernel-lab/kind"
+kubectl = "/home/USER/.local/share/kernel-lab/server/bin/kubectl"
+kubeconfig = "/home/USER/.config/kernel-lab/k3s"
 namespace = "opensandbox"

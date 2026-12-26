@@ -2,9 +2,9 @@
 name = "ZMProject"
 pod_development = true
 repo = "/home/USER/projects/ZMProject"
-brief = """先读 /work/AGENTS.md 和 /refs/guidelines（本轮固定的 .codex/AGENTS.md），按需查 /refs/decisions、/refs/todo。委派时写清要修的行为和完成条件，勿重复项目规范。
+brief = """先读 /work/AGENTS.md 和 guidelines（本轮固定的 .codex/AGENTS.md），按需查 decisions、todo。委派时写清要修的行为和完成条件，勿重复项目规范。
 开发自测用 ctest --test-dir /out/build -R '<相关用例>' --no-tests=error --output-on-failure 或 Catch2 过滤器。检查实际运行的用例和退出码。
-只读资料在 /refs 下，models 为真实模型库，occt、occtSdk、parasolid 为参考内核。开发 Pod 用 source .codex/env/linux.sh 和 bash /refs/build <目标>，验收 Pod 用 source .codex/env/linux.sh，基线库在 /out/base，候选库在 /out/build/zmkernel，编译探针时选择对应头文件，通过 LD_LIBRARY_PATH 分别加载。"""
+挂载位置看下方工作区清单。models 为真实模型库，occt、occtSdk、parasolid 为参考内核。用 source 加载 env 下的 linux.sh，开发 Pod 用 bash 调用 build 脚本并指定目标。验收 Pod 的基线库在 /out/base，候选库在 /out/build/zmkernel，编译探针时选择对应头文件，通过 LD_LIBRARY_PATH 分别加载。"""
 [projects.zm.resources]
 guidelines = "/home/USER/projects/ZMProject/.codex/AGENTS.md"
 occt = "/home/USER/projects/ZMProject/.codex/tool/OCCT-7.9.3"
@@ -28,18 +28,33 @@ claim = "kernel-lab-zm-ro"
 staging = "/home/USER/.local/share/kernel-lab/inputs"
 image = "localhost/kernel-lab-zm:0.177.3-r2"
 hooks = ".githooks"
-hook_env = "source .codex/env/linux.sh"
+hook_env = """source "$(python3 -I -c 'import json; print(json.load(open("/tmp/lab-inputs.json"))["mounts"]["build"]["target"])')" """
 probe = '''
 set -e
-sha256sum /refs/occt/src/BRepCheck/BRepCheck_Analyzer.hxx /refs/occtSdk/include/opencascade/BRepCheck_Analyzer.hxx /refs/parasolid/parasolid/intel_linux/base/parasolid_kernel.h /refs/models/NIST/step/nist_ctc_01_asme1_ap242-e1.stp
+python3 -I - <<'PY'
+import hashlib, json, os
+from pathlib import Path
+mounts = json.loads(Path('/tmp/lab-inputs.json').read_bytes())['mounts']
+for key, rel in [
+    ('occt', 'src/BRepCheck/BRepCheck_Analyzer.hxx'),
+    ('occtSdk', 'include/opencascade/BRepCheck_Analyzer.hxx'),
+    ('parasolid', 'parasolid/intel_linux/base/parasolid_kernel.h'),
+]:
+    path = Path(mounts[key]['target']) / rel
+    with path.open('rb') as stream:
+        print(hashlib.file_digest(stream, 'sha256').hexdigest(), path)
+with os.scandir(mounts['models']['target']) as models:
+    if next(models, None) is None:
+        raise RuntimeError('Empty model directory')
+PY
 git submodule status --recursive | wc -l
 git lfs version
-source .codex/env/linux.sh
+source "$(python3 -I -c 'import json; print(json.load(open("/tmp/lab-inputs.json"))["mounts"]["build"]["target"])')"
 clang-format --version
 '''
 before_commit = '''
 set -eo pipefail
-source .codex/env/linux.sh
+source "$(python3 -I -c 'import json; print(json.load(open("/tmp/lab-inputs.json"))["mounts"]["build"]["target"])')"
 targets=()
 if [[ ${KL_INDEPENDENT_CHECK:-0} == 1 ]]; then
   echo "Core tests run in the independent verification Pod."
@@ -50,7 +65,7 @@ for name in tri_contact_degenerate_test tri_distance_witness_test; do
   if test -f zmkernel/test/simple/$name.cpp; then targets+=("$name"); fi
 done
 if [[ ${#targets[@]} == 0 ]]; then exit 0; fi
-bash /refs/build "${targets[@]}" > /out/build-test.log 2>&1 || { tail -35 /out/build-test.log; exit 100; }
+bash "$KL_BUILD_SCRIPT" "${targets[@]}" > /out/build-test.log 2>&1 || { tail -35 /out/build-test.log; exit 100; }
 tail -3 /out/build-test.log
 for exe in "${targets[@]}"; do
   echo "Running $exe"
@@ -82,7 +97,7 @@ verifier = "/home/USER/.config/kernel-lab/zm-verify.py"
 command = '''
 set -eo pipefail
 uname -n
-source .codex/env/linux.sh
+source "$(python3 -I -c 'import json; print(json.load(open("/tests/mounts.json"))["build"]["target"])')"
 export CCACHE_STATSLOG=/out/ccache.stats
 python3 -I -u /tests/verify.py
 ccache --show-log-stats || echo "ccache statistics unavailable"

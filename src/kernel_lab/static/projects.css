@@ -317,6 +317,7 @@ dialog.projectEditor:not([open]) {
 }
 .storageFields > :first-child[hidden] + [data-local],
 .storageFields [data-tree],
+.storageFields [data-whole],
 .storageFields [data-remote] small {
   grid-column: 1 / -1;
 }

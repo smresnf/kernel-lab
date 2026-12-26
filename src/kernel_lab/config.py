@@ -42,7 +42,8 @@ class PodCheck(Strict):
     baseline_library: str | None = None
     cpu: int = Field(default=1, ge=1, le=64)
     memory_mb: int = Field(default=1024, ge=256)
-    command: Goal
+    # A Pod may combine several independently bounded operator checks and a suite.
+    command: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=65536)]
     verifier: Path | None = None
     test_timings: bool = False
     parallel_review: bool = False
@@ -233,6 +234,19 @@ class Project(Strict):
     def reference(self):
         return self.main.ref if self.main else "HEAD"
 
+    def mount_manifest(self):
+        """Container paths only. A resource name stays stable when the operator moves it."""
+        entries = {}
+        for name in self.resource_names:
+            item = entries[name] = {"target": self.target(name)}
+            if self.inputs and name in self.inputs.aliases:
+                item["alias"] = self.inputs.aliases[name]
+            if (mount := self.mounts.get(name)) and mount.shared:
+                item["subpath"] = mount.shared.subpath
+            if name in self.revisions:
+                item["revision"] = self.revisions[name]
+        return entries
+
     def instructions(self):
         lines = [self.brief, "", "本轮工作区（路径均位于沙盒内）"]
         main = self.main.purpose if self.main else ""
@@ -268,8 +282,16 @@ class Project(Strict):
             raise ValueError("不能把输入暂存卷作为共享目录")
         if self.pod_development and self.resources and not self.inputs:
             raise ValueError("远程资料挂载需要配置只读 PVC")
-        if self.pod_check and not self.inputs:
-            raise ValueError("Pod 快照需要配置只读 PVC")
+        if self.pod_check:
+            if not self.pod_development:
+                raise ValueError("Pod 验收需要独立 Pod 开发环境")
+            if not self.inputs and (
+                self.pod_check.verifier
+                or self.pod_check.baseline_library
+                or self.pod_check.parallel_review
+                or self.pod_check.test_timings
+            ):
+                raise ValueError("验收脚本、共享产物、并行验收及逐项计时需要配置只读 PVC")
         paths = [self.repo, *self.resources.values()]
         if self.inputs:
             if not self.pod_development or self.inputs.hooks in (".", "..", ".git"):
@@ -313,13 +335,16 @@ class Pool(Service):
     capacity: int = Field(default=2, ge=1, le=64)
 
 
-class Executor(Strict):
-    image: str = Field(min_length=1)
+class Kubernetes(Strict):
     kubectl: Path
     kubeconfig: Path
+    namespace: str = Field(default="opensandbox", pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+
+class Executor(Kubernetes):
+    image: str = Field(min_length=1)
     cpu: int | None = Field(default=None, ge=1, le=64)
     memory_mb: int | None = Field(default=None, ge=256)
-    namespace: str = Field(default="opensandbox", pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 
 class Settings(Strict):
@@ -337,6 +362,16 @@ class Settings(Strict):
     reasoning_effort: Effort | None = Field(default=None, exclude=True)
     pool: Pool | None = None
     executor: Executor | None = None
+
+    def cluster(self):
+        """Discovery also works on a pool-only installation. It grants no execution rights."""
+        if self.executor:
+            return self.executor
+        if self.pool:
+            binary = state_dir() / "server/bin/kubectl"
+            config = self.pool.key_file.parent / "k3s"
+            if binary.is_file() and config.is_file():
+                return Kubernetes(kubectl=binary, kubeconfig=config)
 
     @property
     def pod_cpu(self):

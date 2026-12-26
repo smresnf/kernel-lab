@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime
 from uuid import uuid4
 
-from . import git_cache, oci, pods
+from . import git_cache, oci, pods, sandbox
 from .config import POD_START_SECONDS
 
 SNAPSHOT = "kernel-lab.dev/snapshot"
@@ -27,7 +27,8 @@ EXTRACT = """import hashlib, os, shutil, sys, tarfile
 expected = sys.argv[1]
 os.chdir('/target')
 os.umask(0o022)
-with open('/bundle', 'rb') as src, open('incoming', 'xb') as dst:
+source = sys.stdin.buffer if sys.argv[2:] == ['--stdin'] else open('/bundle', 'rb')
+with source as src, open('incoming', 'xb') as dst:
     shutil.copyfileobj(src, dst, 1024 * 1024)
 with open('incoming', 'rb') as f:
     if hashlib.file_digest(f, 'sha256').hexdigest() != expected:
@@ -90,6 +91,10 @@ def archive(dest, entries, placeholders=(), *, image_uid=None, omit=()):
 
 
 def manifests(name, image, share, bundle, digest, nodes, *, persistent):
+    if not nodes and share is not None:
+        raise ValueError("共享卷解包需要指定允许的节点")
+    if share is None and persistent:
+        raise ValueError("临时传输不能用作节点缓存")
     labels = {"kernel-lab.dev/inputs": "cache" if persistent else "source"}
     claim = dict(
         apiVersion="v1",
@@ -109,26 +114,14 @@ def manifests(name, image, share, bundle, digest, nodes, *, persistent):
             "kubernetes.io/arch": "amd64",
             "kubernetes.io/os": "linux",
         },
-        affinity=dict(
-            nodeAffinity=dict(
-                requiredDuringSchedulingIgnoredDuringExecution=dict(
-                    nodeSelectorTerms=[
-                        dict(matchFields=[dict(key="metadata.name", operator="In", values=[node])])
-                        for node in nodes
-                    ]
-                )
-            )
-        ),
+        affinity={},
         securityContext={
             "runAsNonRoot": True,
             "runAsUser": 1000,
             "runAsGroup": 1000,
             "seccompProfile": {"type": "RuntimeDefault"},
         },
-        volumes=[
-            dict(name="input", persistentVolumeClaim=dict(claimName=share, readOnly=True)),
-            dict(name="local", persistentVolumeClaim=dict(claimName=name)),
-        ],
+        volumes=[dict(name="local", persistentVolumeClaim=dict(claimName=name))],
         containers=[
             dict(
                 name="extract",
@@ -140,16 +133,35 @@ def manifests(name, image, share, bundle, digest, nodes, *, persistent):
                     "capabilities": {"drop": ["ALL"]},
                     "readOnlyRootFilesystem": True,
                 },
-                volumeMounts=[
-                    dict(name="input", mountPath="/bundle", subPath=bundle, readOnly=True),
-                    dict(name="local", mountPath="/target"),
-                ],
+                volumeMounts=[dict(name="local", mountPath="/target")],
                 resources=dict(
                     requests=dict(cpu="500m", memory="256Mi"), limits=dict(cpu="2", memory="1Gi")
                 ),
             )
         ],
     )
+    if nodes:
+        spec["affinity"]["nodeAffinity"] = dict(
+            requiredDuringSchedulingIgnoredDuringExecution=dict(
+                nodeSelectorTerms=[
+                    dict(matchFields=[dict(key="metadata.name", operator="In", values=[node])])
+                    for node in nodes
+                ]
+            )
+        )
+    writer = spec["containers"][0]
+    if share is None:
+        # Plain Git projects need no permanent file share. The Job is the sole writer.
+        writer.update(stdin=True, stdinOnce=True)
+        writer["command"].append("--stdin")
+        spec["priorityClassName"] = "kernel-lab-review"
+    else:
+        spec["volumes"].insert(
+            0, dict(name="input", persistentVolumeClaim=dict(claimName=share, readOnly=True))
+        )
+        writer["volumeMounts"].insert(
+            0, dict(name="input", mountPath="/bundle", subPath=bundle, readOnly=True)
+        )
     if not persistent:
         spec["topologySpreadConstraints"] = [
             dict(
@@ -206,15 +218,36 @@ async def remove(executor, kind, name):
     await kubectl(executor, "delete", kind, name, "--ignore-not-found", "--wait=false")
 
 
+async def upload(executor, name, bundle):
+    """Send a single verified archive over Kubernetes stdin, never via a host mount."""
+    with bundle.open("rb") as stream:
+        process = await asyncio.create_subprocess_exec(
+            *pods.kubectl(
+                executor, "attach", "-i", "--pod-running-timeout=90s", "job/" + name, "-c", "extract"
+            ),
+            stdin=stream,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+            env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]},
+            start_new_session=True,
+        )
+        try:
+            _, err = await process.communicate()
+            if process.returncode:
+                raise RuntimeError("K3s 验收快照传输失败 " + err.decode(errors="replace")[-400:])
+        finally:
+            await sandbox.terminate(process)
+
+
 @asynccontextmanager
 async def stage(executor, inputs, bundle, digest, nodes, *, persistent=False, key=None):
-    """The scheduler places the unpack Job. Both PVCs then constrain OpenSandbox to its node."""
+    """The scheduler places the unpack Job. Its local PVC then constrains OpenSandbox to that node."""
     name = ("kl-cache-" if persistent else "kl-source-") + uuid4().hex
     claim, job = manifests(
         name,
-        inputs.image,
-        inputs.claim,
-        "inputs/" + bundle.relative_to(inputs.staging).as_posix(),
+        inputs.image if inputs else executor.image,
+        inputs.claim if inputs else None,
+        "inputs/" + bundle.relative_to(inputs.staging).as_posix() if inputs else None,
         digest,
         nodes,
         persistent=persistent,
@@ -235,6 +268,16 @@ async def stage(executor, inputs, bundle, digest, nodes, *, persistent=False, ke
         await kubectl(executor, "create", "-f", "-", body=claim)
         await kubectl(executor, "patch", "job", name, "--type=merge", "-p", '{"spec":{"suspend":false}}')
         async with asyncio.timeout(job["spec"]["activeDeadlineSeconds"] + 30):
+            if not inputs:
+                await kubectl(
+                    executor,
+                    "wait",
+                    "job/" + name,
+                    "--for=jsonpath={.status.ready}=1",
+                    "--request-timeout=100s",
+                    "--timeout=90s",
+                )
+                await upload(executor, name, bundle)
             while True:
                 state = (await kubectl(executor, "get", "job", name, "-o", "json")).get("status", {})
                 if state.get("succeeded"):
@@ -246,7 +289,7 @@ async def stage(executor, inputs, bundle, digest, nodes, *, persistent=False, ke
                 await asyncio.sleep(1)
         pvc = await kubectl(executor, "get", "pvc", name, "-o", "json")
         node = pvc["metadata"]["annotations"][PLACED]
-        if node not in nodes or pvc["status"]["phase"] != "Bound":
+        if (nodes and node not in nodes) or pvc["status"]["phase"] != "Bound":
             raise RuntimeError("本地卷未绑定到允许的节点")
         yield name, node
         keep = persistent or bool(key)

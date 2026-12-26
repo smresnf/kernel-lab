@@ -25,6 +25,7 @@ start=true
 interactive=false
 prepare=false
 offline_images=false
+executor_image=''
 images=()
 code=
 url='' out='' join='' iface='' name=''
@@ -47,6 +48,7 @@ Kernel Lab | Linux and WSL2 with systemd
                          [--node-label NAME] [--directory DISPLAY_PATH]
   bash install.sh client --prepare        # cache K3s locally, join later
   bash install.sh server [--wireguard | --interface IFACE | --existing | --local] [--no-start]
+                         [--executor-image REGISTRY/IMAGE:TAG]
   bash install.sh invite --wireguard [--server lab.example.com [--name NAME]] --out /private/client.join
   bash install.sh client --server lab.example.com --join /private/client.join
   bash install.sh invite --url https://HOST:6443 --out /private/client.join
@@ -61,6 +63,7 @@ Kernel Lab | Linux and WSL2 with systemd
                     By default containerd pulls on demand using the node's proxy.
   --server     WireGuard server DNS name. On invite, include it in a one-line key.
   --existing   Use ~/.config/kernel-lab/k3s and the configured pool. Never change the cluster.
+  --executor-image  Enable independent Pods on first install with a trusted worker image.
   --local      Dashboard and local execution only, without K3s.
   --no-start   Stage dashboard files without enabling or restarting user services.
   invite       Issue a K3s agent bootstrap token valid for one hour.
@@ -96,6 +99,7 @@ while (($#)); do
             [[ $mode == new ]] || die "choose only one server mode"
             mode=${1#--} ;;
         server:--wireguard|invite:--wireguard) wire=true ;;
+        server:--executor-image) executor_image=${2:?missing executor image}; shift ;;
         invite:--storage-only) storage_only=true ;;
         client:--prepare) prepare=true ;;
         invite:--server|client:--server) domain=${2:?missing DNS name}; shift ;;
@@ -116,6 +120,7 @@ while (($#)); do
     shift
 done
 [[ $mode == new || -z $iface ]] || die "--interface is for a new cluster only"
+[[ $mode != local || -z $executor_image ]] || die "--executor-image requires K3s"
 if $offline_images && [[ $mode != new ]]; then die "--offline-images requires a new K3s cluster or client"; fi
 
 if $wire; then
@@ -1050,6 +1055,15 @@ main() {
                 echo "检测到现有 server，保留现有部署。"
                 ask_invite
                 return
+            fi
+            if $interactive && [[ ! -e $conf/config.toml ]]; then
+                prompt '独立 Pod 执行器镜像（需含 codex-exec-server，回车仅启用命令池） '
+                executor_image=$answer
+            fi
+            if [[ -n $executor_image ]]; then
+                [[ $executor_image != *//* && $executor_image =~ ^[a-z0-9][a-z0-9./:_-]*(:[A-Za-z0-9_.-]+|@sha256:[a-f0-9]{64})$ ]] ||
+                    die "expected a tagged executor image or sha256 digest"
+                [[ ! -e $conf/config.toml ]] || die "existing config preserved; configure [executor] in $conf/config.toml"
             fi
             server_source
             # shellcheck source=deploy/install-server.sh

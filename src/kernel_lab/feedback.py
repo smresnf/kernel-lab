@@ -44,11 +44,14 @@ def carryover(rounds):
             # An interrupted first turn has a thread and its original baseline but no patch.
             # Later incomplete attempts must not hide the last committed version.
             interrupted = (
-                dev["state"] in {"interrupted", "timeout"} and dev["attempt"] == 1 and dev.get("thread")
+                dev["state"] in {"interrupted", "timeout"}
+                and dev.get("attempt", 1) == 1
+                and dev.get("thread")
+                and not dev.get("redispatchable")
             )
             if not committed and not interrupted:
                 continue
-            latest.setdefault(dev["lane"], (record, dev, reviews.get(dev["id"])))
+            latest.setdefault(dev.get("lane", dev["id"]), (record, dev, reviews.get(dev["id"])))
     # A single pass is evidence for a candidate, never a delivery receipt.
     versions = {entry[1]["id"]: entry for entry in latest.values()}
     pending = {key: entry for key, entry in versions.items() if key not in delivered}
@@ -174,9 +177,10 @@ def peer_reports(review, *, details=False):
 
 def thread_cursor(records, dev):
     """A lost Pod can advance the thread and its usage without advancing Git."""
+    lane = dev.get("lane", dev["id"])
     for record in records:
         for row in reversed(record["agents"]):
-            if row["role"] != "dev" or row["lane"] != dev["lane"]:
+            if row["role"] != "dev" or row.get("lane", row["id"]) != lane:
                 continue
             if (row.get("thread") or row.get("resume")) == dev["thread"]:
                 return record["id"], row.get("total_usage") or row.get("prior_usage", {})
@@ -222,19 +226,23 @@ def joint_rejections(record, sources, *, before):
         yield review
 
 
-def latest_rejections(record):
-    latest = {}
-    for row in record["agents"]:
-        if row["role"] == "dev":
-            latest[row.get("lane", row["id"])] = row
-    reviews = {a["candidate_of"]: a for a in record["agents"] if a["role"] == "review"}
+def last_attempt(records, lane):
+    return max(
+        a.get("attempt", 1)
+        for record in records
+        for a in record["agents"]
+        if a["role"] == "dev" and a.get("lane", a["id"]) == lane
+    )
+
+
+def rejected_tasks(records):
+    """A turn without a commit advances the thread, never the rejected revision."""
     rejected = {}
-    for lane, dev in latest.items():
-        review = reviews.get(dev["id"])
+    for record, dev, review in unfinished(records).values():
         if has_rejection(review):
             if not dev.get("candidate") or dev["candidate"]["sha"] != review["sha"]:
                 raise ValueError("退回记录与候选提交不匹配")
-            rejected[lane] = (dev, review)
+            rejected[dev.get("lane", dev["id"])] = (record, dev, review)
     return rejected
 
 

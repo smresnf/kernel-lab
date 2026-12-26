@@ -121,7 +121,7 @@ def test_native_cluster_read_only_and_metrics_optional(tmp_path, config, monkeyp
     kubectl.parent.mkdir(parents=True)
     kubectl.touch()
     (tmp_path / "k3s").touch()
-    monkeypatch.setattr(nodes, "state_dir", lambda: tmp_path)
+    monkeypatch.setattr("kernel_lab.config.state_dir", lambda: tmp_path)
     config = Settings.model_validate(
         config.model_dump()
         | dict(pool=dict(key_file=tmp_path / "pool.key", image="image", domain="127.0.0.1:17829"))
@@ -179,6 +179,27 @@ def test_native_cluster_read_only_and_metrics_optional(tmp_path, config, monkeyp
 
     monkeypatch.setattr(subprocess, "check_output", fail)
     assert asyncio.run(nodes.Monitor(config).get()) == {"state": "unavailable", "nodes": []}
+
+
+def test_pool_only_discovery_does_not_enable_pod_execution(tmp_path, config, monkeypatch):
+    binary = tmp_path / "server/bin/kubectl"
+    binary.parent.mkdir(parents=True)
+    binary.touch()
+    (tmp_path / "k3s").touch()
+    monkeypatch.setattr("kernel_lab.config.state_dir", lambda: tmp_path)
+    config = Settings.model_validate(
+        config.model_dump()
+        | dict(pool=dict(key_file=tmp_path / "pool.key", image="image", domain="127.0.0.1:17829"))
+    )
+
+    async def catalog(cluster):
+        assert cluster.kubectl == binary and cluster.kubeconfig == tmp_path / "k3s"
+        return {"share": {"node": "office", "directory": "Data"}}
+
+    monkeypatch.setattr("kernel_lab.storage.catalog", catalog)
+    with TestClient(create_app(config, tmp_path / "runs"), base_url=LOCAL) as client:
+        assert client.get("/api/storage").json() == [{"node": "office", "directory": "Data"}]
+        assert "pod" not in client.get("/api/project-options").json()["environments"]
 
 
 def test_chat_and_sandbox_in_chrome(tmp_path, config):

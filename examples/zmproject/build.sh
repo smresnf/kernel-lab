@@ -1,8 +1,26 @@
 #!/usr/bin/env bash
 set -eo pipefail
 cd /work
-source .codex/env/linux.sh
+mount_path() {
+  python3 -I - "$1" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path('/tests/mounts.json')
+mounts = json.loads(path.read_bytes()) if path.is_file() else json.loads(Path('/tmp/lab-inputs.json').read_bytes())['mounts']
+item = mounts.get(sys.argv[1], {})
+print(item.get('alias') if sys.argv[1] == 'env' and item.get('alias') else item.get('target', ''))
+PY
+}
+KL_BUILD_SCRIPT=${BASH_SOURCE[0]}
+export CUDA_HOME="$(mount_path cuda)"
+environment=$(mount_path env)
+source "${environment:?Missing env mount}/linux.sh"
+export ZM_PROJECT_ROOT=/work
+export OCCT_SOURCE_ROOT="$(mount_path occt)"
+export PKHOME="$(mount_path parasolid)"
+export P_SCHEMA="$PKHOME/schemas"
 export ZM_BUILD_DIR=/out/build
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 for tool in gcc g++ nvcc cmake ninja python3 clang-format; do
   command -v "$tool"
   "$tool" --version | sed -n '1p'
@@ -13,8 +31,9 @@ mkdir -p /out/tmp
 # original release. The optional shared archive contains only later entries.
 if [[ ! -d "$CCACHE_DIR" ]]; then
   seed=$(mktemp -d /out/tmp/ccache.XXXXXXXX)
-  if [[ -f /refs/cache/ready ]]; then
-    cp -R /refs/cache/. "$seed/"
+  cache=$(mount_path cache)
+  if [[ -n $cache && -f $cache/ready ]]; then
+    cp -R "$cache/." "$seed/"
     chmod -R u+w "$seed"
   fi
   if [[ -f /kl-ccache/entries.zip ]]; then

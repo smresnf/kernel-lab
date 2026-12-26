@@ -157,9 +157,19 @@ bash install.sh volume --node 10.85.35.4 --share Models --claim project-models \
 
 该命令在缺少 [SMB CSI](https://github.com/kubernetes-csi/csi-driver-smb/blob/master/docs/driver-parameters.md) 时通过 Helm 安装驱动，然后创建 Secret、保留数据的静态 PV 和 opensandbox 命名空间的只读 PVC。`--check` 使用 API server 的 dry-run，不能替代实际挂载测试。每个共享单独使用一个卷，更换来源时使用新卷名。确认加入和挂载后删除两端临时邀请与凭据文件，将所需备份留在受限存储中。
 
+### 启用独立 Pod
+
+按[执行器镜像说明](../README.md#独立的开发和验收-pod)准备带有 `codex-exec-server`、Python 3 和项目工具链的非 root 镜像，确保各计算节点都能拉取。首次安装可以直接传入镜像地址。
+
+```bash
+bash install.sh server --wireguard --executor-image registry.example.com/team/kernel-lab-executor:0.177.3
+```
+
+安装器会写入 `[executor]` 并核对 K3s 权限。镜像可用性需在实际运行时验证。示例项目仍使用命令池，在面板为新项目选择「独立 Pod」后才使用执行器。现有安装请按[配置示例](../examples/executor.toml)补充该表，排空会话后重启服务。普通 Git 项目的验收使用 K3s 临时卷，子模块、LFS 和本机资料另需只读输入卷。
+
 ### 在面板选择共享目录
 
-打开「项目管理 → 编辑项目 → 其他目录 → 添加目录」。在「存储节点」里选择一台机器，再选择共享目录。点击「浏览」可以逐级进入子目录，点击路径上的目录名返回，点击「使用当前目录」确认。也可以直接输入 `cases/step` 这样的相对路径。留空表示共享根目录。填写名称、沙盒挂载路径和用途说明后保存。挂载路径使用容器内的绝对路径，例如 `/samples/step`。
+打开「项目管理 → 编辑项目 → 其他目录 → 添加目录」。在「存储节点」里选择一台机器，再选择共享目录。点击「浏览」可以逐级进入子目录，点击路径上的目录名返回，点击「使用当前目录」确认。也可以直接输入 `cases/step` 这样的相对路径。选择根目录需要点击「挂载整个共享目录」或勾选确认。浏览中的新路径需要明确选用，点击「取消浏览」保留原选择。填写名称、沙盒挂载路径和用途说明后保存。挂载路径使用容器内的绝对路径，例如 `/samples/step`。
 
 - 新注册的共享会在下次打开项目编辑器时出现。`--node-label` 和 `--directory` 给节点和目录设置显示名称，不改变实际绑定的 SMB 地址。已有卷也可以单独补充这两项显示信息。
 
@@ -193,7 +203,7 @@ bash install.sh server
 
 server 启用 `kernel-lab.service` 和本机的 OpenSandbox 隧道，并为当前账号开启 systemd linger，使退出 SSH 后服务继续运行。面板绑定 [127.0.0.1:7820](http://127.0.0.1:7820/)。开放 HTTPS 请按 [网关配置](../README.md#可选的-https-入口) 单独设置身份验证。
 
-首次生成独立的向量示例仓库。新集群默认使用 `docker.io/library/gcc:14-bookworm`。server 安装时指定 `--offline-images` 会让示例使用 `localhost/kernel-lab-cxx:0.1.1`，所有运行示例的节点都要预载该镜像。重装保留已有项目配置。完整的每会话独立 Pod 还需项目执行器镜像、授权的只读资料和项目配置，见 [Pod 配置](../README.md#独立的开发和验收-pod)。安装不会接入任意本地仓库、上传资料或启动模型任务。安装 Codex CLI 后在 server 上运行 `codex login status` 核对登录。
+首次生成独立的向量示例仓库。新集群默认使用 `docker.io/library/gcc:14-bookworm`。server 安装时指定 `--offline-images` 会让示例使用 `localhost/kernel-lab-cxx:0.1.1`，所有运行示例的节点都要预载该镜像。重装保留已有项目配置。首次安装时，交互菜单会询问独立 Pod 执行器镜像。留空只启用命令池。面板可以列出已登记的共享，浏览子目录和挂载需要独立 Pod 执行器。安装不会接入任意本地仓库、上传资料或启动模型任务。安装 Codex CLI 后在 server 上运行 `codex login status` 核对登录。
 
 ## 已有私网签发邀请并加入
 

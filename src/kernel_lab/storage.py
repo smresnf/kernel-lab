@@ -193,21 +193,24 @@ class Browser:
     def __init__(self, executor):
         self.executor = executor
         self.readers = {}
-        self.lock = asyncio.Lock()
+        self.locks = {}
 
     async def close(self):
         for name, _ in self.readers.values():
             with suppress(OSError, RuntimeError):
                 await local_inputs.remove(self.executor, "job", name)
         self.readers.clear()
+        self.locks.clear()
 
     async def query(self, ref, *, children=False, after=""):
-        async with self.lock:
-            name, expiry = self.readers.get(ref.uid, ("", 0))
-            try:
+        # Serialize only startup of the same PVC. Reads and unrelated shares are independent.
+        lock = self.locks.setdefault(ref.uid, asyncio.Lock())
+        name = None
+        try:
+            async with lock:
+                name, expiry = self.readers.get(ref.uid, (None, 0))
                 if expiry <= time.monotonic():
                     name = "kl-directories-" + uuid4().hex
-                    expiry = time.monotonic() + 90
                     job = reader_job(name, self.executor.image, ref.claim)
                     await local_inputs.kubectl(self.executor, "create", "-f", "-", body=job)
                     await local_inputs.kubectl(
@@ -217,20 +220,20 @@ class Browser:
                         "--for=jsonpath={.status.ready}=1",
                         "--timeout=18s",
                     )
-                    self.readers[ref.uid] = (name, expiry)
-                result = await read(
-                    self.executor, name, dict(path=ref.subpath, list=children, after=after)
-                )
-            except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
-                self.readers.pop(ref.uid, None)
-                with suppress(OSError, RuntimeError):
-                    await local_inputs.remove(self.executor, "job", name)
-                raise RuntimeError("共享目录暂时不可用，请检查存储节点和只读卷后重试") from exc
-            if result.get("error"):
-                raise ValueError("目录不存在、无权读取或路径包含链接，请重新选择")
-            return result
+                    self.readers[ref.uid] = (name, time.monotonic() + 90)
+            result = await read(self.executor, name, dict(path=ref.subpath, list=children, after=after))
+        except (OSError, RuntimeError, ValueError, TimeoutError) as exc:
+            if name and self.readers.get(ref.uid, (None,))[0] == name:
+                self.readers.pop(ref.uid)
+            # The Job has an active deadline and a TTL. Don't kill an in-flight sibling read.
+            raise RuntimeError("共享目录暂时不可用，请检查存储节点和只读卷后重试") from exc
+        if result.get("error"):
+            raise ValueError("目录不存在、无权读取或路径包含链接，请重新选择")
+        return result
 
     async def browse(self, request):
+        if not self.executor:
+            raise ValueError("浏览共享目录需要服务端配置独立 Pod 执行器")
         await authorize(self.executor, [request])
         return await self.query(request, children=True, after=request.after)
 
@@ -238,5 +241,4 @@ class Browser:
         refs = project.shared.values()
         if refs:
             await authorize(self.executor, refs)
-            for ref in refs:
-                await self.query(ref)
+            await asyncio.gather(*(self.query(ref) for ref in refs))

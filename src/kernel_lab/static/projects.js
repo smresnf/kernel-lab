@@ -62,7 +62,7 @@ function environmentFields(source, values) {
     .join("");
   return `<label class="field">开发工作区<select name="environment">${options}</select></label>
     <div class="podConfig">
-    <p class="note">每个开发会话使用一个独立的 OpenSandbox Pod。${source.mounted ? "" : "含子模块或 LFS 的仓库需先在服务端配置只读卷。"}</p>
+    <p class="note">开发和验收各自使用独立的 OpenSandbox Pod。验收只读挂载候选版本、基线和项目资料。${source.mounted ? "" : "普通 Git 项目会创建临时验收卷。子模块、LFS 和本机资料需要服务端配置只读卷。"}</p>
     ${kv("镜像", mono(source.image))}
     <div class="fields">
     ${field("cpu", "CPU 核数", values.cpu || cfg.pod_cpu, 1, cfg.pod_cpu)}
@@ -128,6 +128,7 @@ function directorySource(row, item, shares, form, source) {
   const path = row.querySelector("[name=subpath]");
   const tree = row.querySelector("[data-tree]");
   const toggle = row.querySelector("[data-browse]");
+  const whole = row.querySelector("[name=wholeShare]");
   const saved = item.shared;
   const current = saved && shares.find((s) => s.uid === saved.uid && s.claim === saved.claim);
   const nodes = new Map(shares.map((s) => [s.address, s.node]));
@@ -136,10 +137,27 @@ function directorySource(row, item, shares, form, source) {
   node.value = current?.address || (saved ? "missing" : "");
   node.closest("label").hidden = !saved && !shares.length;
   let request = 0;
+  let browsing = null;
+  path.value = saved?.subpath || "";
+  whole.checked = !!current && !path.value;
+  function validate() {
+    path.disabled = !node.value;
+    whole.closest("label").hidden = !!path.value || !folders.value;
+    whole.disabled = whole.closest("label").hidden || !node.value;
+    const pending = browsing !== null && browsing !== path.value;
+    path.setCustomValidity(
+      !node.value || !folders.value ? "" :
+        pending ? "请先使用当前目录，或取消浏览以保留原选择" :
+        !path.value && !whole.checked ? "选择子目录，或明确确认挂载整个共享目录" : "",
+    );
+  }
   function hide() {
     request++;
+    browsing = null;
     tree.hidden = true;
     toggle.setAttribute("aria-expanded", "false");
+    toggle.innerHTML = icon("folder") + "浏览";
+    validate();
   }
   function changeNode(initial) {
     const useShare = !!node.value;
@@ -159,8 +177,9 @@ function directorySource(row, item, shares, form, source) {
     folders.disabled = !useShare;
     if (initial && current) folders.value = current.uid;
     else if (options.length === 1) folders.selectedIndex = 1;
-    path.value = initial ? saved?.subpath || "" : "";
+    if (!initial) whole.checked = false;
     toggle.disabled = !folders.value;
+    validate();
     if (!initial && useShare && form.elements.environment.value !== "pod") {
       form.elements.environment.value = "pod";
       adaptEnvironment(form, source);
@@ -168,11 +187,15 @@ function directorySource(row, item, shares, form, source) {
   }
   node.onchange = () => changeNode(false);
   folders.onchange = () => {
-    hide();
-    path.value = "";
+    whole.checked = false;
     toggle.disabled = !folders.value;
+    hide();
   };
-  path.oninput = hide;
+  path.oninput = () => {
+    whole.checked = false;
+    hide();
+  };
+  whole.onchange = validate;
   const button = (text, click) => {
     const el = document.createElement("button");
     el.type = "button";
@@ -183,8 +206,11 @@ function directorySource(row, item, shares, form, source) {
   };
   async function open(subpath, after = "") {
     const id = ++request;
+    browsing = subpath;
     tree.hidden = false;
+    toggle.textContent = "取消浏览";
     toggle.setAttribute("aria-expanded", "true");
+    validate();
     if (!after) {
       tree.innerHTML = `<div class="folderNav"></div><div class="folderItems"></div><div role="status"></div>`;
       const nav = tree.querySelector(".folderNav");
@@ -213,8 +239,9 @@ function directorySource(row, item, shares, form, source) {
           open(subpath, data.children.at(-1));
         }));
       status.textContent = list.childElementCount ? "" : "没有子目录";
-      const choose = button("使用当前目录", () => {
+      const choose = button(subpath ? "使用当前目录" : "挂载整个共享目录", () => {
         path.value = subpath;
+        whole.checked = !subpath;
         hide();
       });
       choose.className = "primary";
@@ -244,9 +271,10 @@ function directoryFields(item) {
     <div data-local>${inputField("location", "服务端目录或文件", item.location, "填写绝对路径", pathHint)}</div>
     <div data-remote hidden>
       <label class="field">共享目录<select name="share" required></select></label>
-      <label class="field">子目录（可选）<input name="subpath" maxlength="2048" placeholder="留空挂载整个共享目录"></label>
+      <label class="field">子目录<input name="subpath" maxlength="2048" placeholder="浏览选择或填写相对路径"></label>
       <button type="button" data-browse aria-expanded="false">${icon("folder")}浏览</button>
       <div data-tree hidden></div>
+      <label class="alsoMount" data-whole><input type="checkbox" name="wholeShare">确认挂载整个共享目录</label>
       <small>选择共享目录会切换到独立 Pod。开发和验收按下方路径只读挂载。</small>
     </div>
   </div>`;
@@ -256,7 +284,7 @@ function mountRow(item, source) {
   const git = item.ref != null,
     known = Object.hasOwn(source.resources, item.name) && source.resources[item.name],
     alias = known?.alias;
-  return `<fieldset class="mountRow" data-kind="${git ? "git" : "directory"}">
+  return `<fieldset class="mountRow" data-kind="${git ? "git" : "directory"}" data-alias="${item.use_alias !== false}">
     <div class="line">
       <strong>${icon(git ? "branch" : "folder")}<span>${esc(item.name || (git ? "新仓库" : "新目录"))}</span></strong>
       <div class="row">
@@ -283,7 +311,7 @@ function mountValue(row) {
     ref: get("resourceRef")?.value.trim() ?? null,
     target: get("target").value.trim(),
     purpose: get("purpose").value.trim(),
-    use_alias: !shared && (get("useAlias")?.checked || false),
+    use_alias: get("useAlias")?.checked ?? row.dataset.alias === "true",
   };
 }
 function drawMounts(form, source, values, shares, error) {
@@ -291,7 +319,7 @@ function drawMounts(form, source, values, shares, error) {
     values.mounts ??
     values.resources.map((name) => {
       const resource = source.resources[name];
-      return { name, location: resource.path, shared: resource.shared, target: resource.target, purpose: resource.purpose };
+      return { name, location: resource.path, shared: resource.shared, target: resource.target, purpose: resource.purpose, ref: resource.ref, use_alias: resource.use_alias };
     });
   for (const [key, kind, label, desc] of [
     ["repositories", "git", "仓库", "使用指定提交的只读副本，同轮开发和验收共用。"],
@@ -446,7 +474,10 @@ async function editProject(id) {
     inputs.mainRef.value = values.main?.ref || "HEAD";
     inputs.mainPurpose.value = values.main?.purpose || "";
     const shares = source.environments.includes("pod") && !storage.error ? storage : [];
-    drawMounts(form, source, values, shares, storage.error);
+    const registered = storage.length ? "已登记 " + storage.map(s => s.node + " · " + s.directory).join("、") + "。" : "";
+    const issue = storage.error || (!source.environments.includes("pod") &&
+      registered + (catalog.image ? "该项目预设未开放独立 Pod，无法使用共享目录。" : "请在服务端配置 [executor]，或首次安装时指定 --executor-image。"));
+    drawMounts(form, source, values, shares, issue);
     $('[data-section="environment"]').innerHTML = environmentFields(source, values);
     $('[data-section="rules"]').innerHTML = ruleFields(source, values);
     inputs.environment.onchange = () => adaptEnvironment(form, source);

@@ -22,6 +22,10 @@ LEASE = timedelta(minutes=30)
 RENEW_SECONDS = LEASE.total_seconds() / 3
 
 
+class ForwardLost(RuntimeError):
+    """An unavailable port forward is distinct from an agent or provider failure."""
+
+
 async def run(box, command, *, background=False, seconds=60):
     from opensandbox.models.execd import RunCommandOpts
 
@@ -144,11 +148,14 @@ async def tunnel(executor, pod, port=PORT):
         start_new_session=True,
     )
     try:
-        async with asyncio.timeout(15):
-            line = await proc.stdout.readline()
+        try:
+            async with asyncio.timeout(15):
+                line = await proc.stdout.readline()
+        except TimeoutError as exc:
+            raise ForwardLost("建立 Pod 本机转发超时") from exc
         match = re.match(rb"Forwarding from 127\.0\.0\.1:(\d+) -> (\d+)", line)
         if not match:
-            raise RuntimeError("无法建立 Pod 本机转发")
+            raise ForwardLost("无法建立 Pod 本机转发")
         if int(match[2]) != port:
             raise RuntimeError("工作区转发端口不匹配")
         yield "ws://127.0.0.1:" + match[1].decode(), proc
@@ -278,7 +285,17 @@ async def allocate(settings, seconds, volumes=(), *, role="developer"):
 
 
 async def prepare(
-    box, identity, sha, pack, token, projection=None, volumes=(), *, baseline=None, delta=None
+    box,
+    identity,
+    sha,
+    pack,
+    token,
+    projection=None,
+    volumes=(),
+    *,
+    baseline=None,
+    delta=None,
+    project=None,
 ):
     baseline = baseline or sha
     if isinstance(volumes, ImageInputs):
@@ -291,6 +308,9 @@ async def prepare(
         await box.files.write_file("/tmp/lab-delta.pack", delta, mode=600)
     if not projection:
         await box.files.write_file("/tmp/lab.pack", pack.read_bytes(), mode=600)
+        if project:
+            manifest = json.dumps({"mounts": project.mount_manifest()}).encode()
+            await box.files.write_file("/tmp/lab-inputs.json", manifest, mode=600)
     else:
         await box.files.write_file("/tmp/lab-inputs.json", projection.manifest(volumes), mode=600)
         if projection.lfs:
@@ -447,7 +467,7 @@ async def watch_forward(forward, session):
     try:
         done, _ = await asyncio.wait([task, watcher], return_when=asyncio.FIRST_COMPLETED)
         if watcher in done:
-            raise RuntimeError("Pod 转发中断，停止该会话")
+            raise ForwardLost("Pod 转发中断，停止该会话")
         return await task
     finally:
         for job in (task, watcher):

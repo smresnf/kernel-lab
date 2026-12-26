@@ -172,11 +172,121 @@ def fake_pods(configuration, tmp_path, monkeypatch):
     monkeypatch.setattr(verification, "reviewer", reviewer)
 
 
+@pytest.mark.parametrize("staged", [True, False])
+@pytest.mark.parametrize("available", [True, False])
+def test_autonomous_pod_review_without_fixed_tests(
+    configuration, tmp_path, monkeypatch, staged, available
+):
+    import tarfile
+
+    from kernel_lab import local_inputs, pods, storage
+    from kernel_lab.config import Mount
+
+    fake_pods(configuration, tmp_path, monkeypatch)
+    p = configuration.projects["x"]
+    p.resources, p.checks = {}, {}
+    if not staged:
+        p.inputs = None
+    share = dict(claim="models", uid=str(uuid4()), subpath="NIST/step")
+    p.mounts = {"cases": Mount(name="cases", shared=share, target="/samples/step")}
+    uids = []
+
+    async def validate(self, project):
+        assert project.shared["cases"].subpath == "NIST/step"
+
+    @asynccontextmanager
+    async def stage(executor, inputs, bundle, digest, nodes):
+        assert not staged and inputs is None
+        with tarfile.open(bundle) as tar:
+            assert tar.extractfile("work/version").read() == b"fixed"
+            assert tar.extractfile("base/version").read() == b"original\n"
+            assert not any("/.git/" in name or name.endswith("/.git") for name in tar.getnames())
+            assert json.load(tar.extractfile("tests/mounts.json"))["cases"]["target"] == "/samples/step"
+        yield "tmp-claim", "node"
+
+    @asynccontextmanager
+    async def allocate(settings, ttl, volumes, *, role):
+        assert role == "review"
+        paths = {v["mountPath"]: v for v in volumes}
+        assert set(paths) == {"/work", "/base", "/tests", "/samples/step"}
+        assert all(v["readOnly"] for v in volumes)
+        assert paths["/samples/step"]["subPath"] == "NIST/step"
+        assert paths["/work"]["pvc"]["claimName"] == ("test" if staged else "tmp-claim")
+        if not available:
+            raise RuntimeError("No review Pod")
+        uid = uuid4().hex
+        uids.append(uid)
+        yield SimpleNamespace(info=dict(uid=uid, sandbox=uid, pod=uid, node="node"))
+
+    async def execute(executor, pod, command, seconds):
+        assert "os.ST_RDONLY" in command and pod == uids[-1]
+        return dict(exit=0, output="")
+
+    monkeypatch.setattr(storage.Browser, "validate", validate)
+    monkeypatch.setattr(local_inputs, "stage", stage)
+    monkeypatch.setattr(pods, "allocate", allocate)
+    monkeypatch.setattr(verification, "execute", execute)
+
+    async def run():
+        lab = Lab(configuration, tmp_path / "runs", execute=lambda *a: pytest.fail("local fallback"))
+        replay = None
+        for i in range(2):
+            rec = lab.start(request(developers=1, reviewers=1), replay)
+            await lab.active[rec["id"]].task
+            review = rec["agents"][-1]
+            assert review["role"] == "review" and review["checks"] == []
+            if not available:
+                assert review["state"] == "failed" and "No review Pod" in review["error"]
+                return
+            assert rec["state"] == "completed" and review["verdict"] == "pass", review
+            assert review["executor"]["readonly"] and review["executor"]["uid"] == uids[i]
+            assert [c["kind"] for c in review["commands"]] == ["pod"]
+            folder = lab.root / rec["id"] / review["id"]
+            assert "没有固定测试" in (folder / "instruction.txt").read_text()
+            assert not (folder / "work").exists()
+            replay = {"run": rec["id"], "agent": "d1"}
+        assert len(set(uids)) == 2
+
+    asyncio.run(run())
+
+
 def started(callback):
     uid = uuid4().hex
     info = dict(sandbox=uid, uid=uid, pod=uid)
     callback(info)
     return info
+
+
+def test_plain_pod_runs_selected_fixed_commands_before_review(configuration, tmp_path, monkeypatch):
+    fake_pods(configuration, tmp_path, monkeypatch)
+    project = configuration.projects["x"]
+    project.inputs, project.resources = None, {}
+    project.checks["extra"] = "test -f version"
+    tested = []
+
+    async def verify(settings, check, projection, volumes, lane, *, snapshot, on_start, live, **kwargs):
+        _, source, base = snapshot
+        assert projection is None and volumes == []
+        assert (source == base) == (live is None)
+        assert check.image == settings.executor.image
+        assert "grep fixed version" in check.command and "test -f version" in check.command
+        tested.append((source / "version").read_text().strip())
+        return dict(exit=int(source == base), output="checked", executor=started(on_start))
+
+    monkeypatch.setattr(verification, "run", verify)
+
+    async def run():
+        lab = Lab(configuration, tmp_path / "runs", execute=lambda *a: pytest.fail("local fallback"))
+        rec = lab.start(request(developers=1, reviewers=1))
+        await lab.active[rec["id"]].task
+        review = rec["agents"][-1]
+        assert rec["state"] == "completed" and review["verdict"] == "pass", review
+        assert tested == ["original", "fixed"]
+        assert [c["kind"] for c in review["commands"]] == ["verify", "verify", "pod"]
+        assert review["checks"][0]["base"] == 1 and review["checks"][0]["candidate"] == 0
+        assert project.pod_check is None
+
+    asyncio.run(run())
 
 
 def test_round_timeout_during_input_staging_removes_projection(configuration, tmp_path, monkeypatch):
@@ -727,6 +837,48 @@ def test_legacy_limits():
     for key in ("minutes", "review_minutes"):
         with pytest.raises(ValueError):
             request(**{key: 0})
+
+
+def test_unchanged_repair_stops_and_keeps_last_rejection_across_rounds(configuration, tmp_path):
+    seen = []
+
+    async def execute(settings, directory, prompt, review, handle, event, *, resume=None):
+        key = directory.name
+        seen.append(key)
+        event("thread", resume or key)
+        if review:
+            await handle(dict(kind="bash", command="echo probe >/out/repro.txt"))
+            verdict = "reject" if key == "r1" else "pass"
+            return json.dumps(dict(verdict=verdict, summary="boundary", reproduction="sample"))
+        if key == "d1":
+            cmd = "echo broken >version"
+        else:
+            assert resume == "d1" and "boundary" in prompt
+            cmd = "grep broken version && grep probe /out/review1-repro.txt"
+            if key == "d1v4":
+                cmd += " && echo fixed >version"
+        assert (await handle(dict(kind="bash", command=cmd)))["exit"] == 0
+        return "done"
+
+    async def run():
+        lab = Lab(configuration, tmp_path / "runs", execute)
+        rec = lab.start(request(developers=1))
+        async with asyncio.timeout(10):
+            await lab.active[rec["id"]].task
+            assert seen == ["d1", "r1", "d1v2"]
+            sha = rec["agents"][0]["candidate"]["sha"]
+            for i in (3, 4):
+                lab = Lab(configuration, lab.root, execute)
+                rec = lab.continue_rejected(rec["id"], uuid4())
+                await lab.active[rec["id"]].task
+                dev = rec["agents"][0]
+                assert dev["id"] == f"d1v{i}" and dev["base"] == sha
+                assert dev["resumed_thread"] == "d1" and len(dev["feedback"]) == 1
+        assert seen[-3:] == ["d1v3", "d1v4", "r1v4"]
+        assert rec["agents"][-1]["verdict"] == "pass"
+        assert lab.continuation_error(rec)
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("minutes", [None, 1])

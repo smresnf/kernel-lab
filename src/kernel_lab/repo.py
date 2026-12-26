@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -129,10 +130,42 @@ def verify_inputs(base, mounts):
 
 
 def branch(base: Path, dest: Path):
-    # Objects are shared only with the immutable, private baseline of this run.
-    git(base, "clone", "-q", "--local", "--no-checkout", "--no-recurse-submodules", base, dest)
+    # A live checkout must be self-contained even inside a sandbox without the archive.
+    git(base, "clone", "-q", "--no-local", "--no-checkout", "--no-recurse-submodules", base, dest)
     git(dest, "remote", "remove", "origin")
     git(dest, "checkout", "-q", "--detach", revision(base))
+
+
+def compact(work: Path, sha: str, base: Path):
+    """Retain the tip and delta against the run's immutable, private baseline."""
+    if revision(work) != sha:
+        raise ValueError("候选提交已改变，保留工作区")
+    if git(work, "status", "--porcelain", "--ignored", "--untracked-files=all"):
+        return False
+    # Git ignores --shared/--local when cloning a shallow repository. Use its
+    # relative alternate object database and repack only the local objects.
+    # Always point straight at the run baseline, never chain through earlier attempts.
+    baseline = revision(base)
+    git(work, "merge-base", "--is-ancestor", baseline, sha)
+    objects = work / ".git/objects"
+    alternate = os.path.relpath(base / ".git/objects", objects)
+    try:
+        (objects / "info/alternates").write_text(alternate + "\n")
+        git(work, "repack", "-a", "-d", "--local")
+        repacked = True
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        repacked = False
+    # Verify the history before removing any tracked files, even after a failed repack.
+    git(work, "fsck", "--connectivity-only", "--no-reflogs", sha)
+    if not repacked:
+        return False
+    try:
+        # Empty non-cone patterns exclude even top-level files. A fresh clone
+        # materializes this commit without inheriting the sparse checkout settings.
+        git(work, "sparse-checkout", "set", "--no-cone", "--stdin", data=b"")
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return False
+    return True
 
 
 def export_pack(base, sha, dest):

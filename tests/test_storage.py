@@ -1,5 +1,6 @@
 """A storage peer owns its data. Neither staging nor a local cache can impersonate it."""
 
+import asyncio
 import json
 import runpy
 import subprocess
@@ -197,6 +198,44 @@ def test_only_registered_pairs_can_be_browsed():
     assert not spec["automountServiceAccountToken"]
     assert c["volumeMounts"][0]["readOnly"] and c["securityContext"]["readOnlyRootFilesystem"]
     assert c["securityContext"]["runAsNonRoot"] and not c["securityContext"]["allowPrivilegeEscalation"]
+
+
+def test_directory_reads_only_share_startup_for_same_volume(monkeypatch):
+    from kernel_lab import storage
+
+    async def run():
+        browser = storage.Browser(SimpleNamespace(image="reader"))
+        entered, release = asyncio.Event(), asyncio.Event()
+        jobs = []
+
+        async def kubectl(_, verb, *args, body=None):
+            if verb == "create":
+                jobs.append(body["metadata"]["name"])
+                await asyncio.sleep(0)
+
+        async def read(_, name, request):
+            if request["path"] == "slow":
+                entered.set()
+                await release.wait()
+            return {"children": [name]}
+
+        monkeypatch.setattr(local_inputs, "kubectl", kubectl)
+        monkeypatch.setattr(storage, "read", read)
+        first = SimpleNamespace(uid="a", claim="one", subpath="slow")
+        other = SimpleNamespace(uid="b", claim="two", subpath="")
+        sibling = SimpleNamespace(uid="a", claim="one", subpath="fast")
+        async with asyncio.timeout(2):
+            slow = asyncio.create_task(browser.query(first))
+            await entered.wait()
+            result, shared, again = await asyncio.gather(
+                browser.query(other), browser.query(sibling), browser.query(other)
+            )
+            assert not slow.done() and len(jobs) == 2
+            release.set()
+            assert await slow == shared and result == again and shared != result
+        await browser.close()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(

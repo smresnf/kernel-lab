@@ -687,7 +687,10 @@ def test_two_passes_deliver_one_then_recheck_other_without_development(tmp_path)
         assert checked["candidate"]["sha"] != passed["candidate"]["sha"]
         assert checked["candidate"]["files"] == ["d2"]
         assert checked["base"] == second["spec"]["revision"] == second["base"]
-        final = root / second["id"] / "d4" / "work"
+        stored = root / second["id"] / "d4" / "work"
+        assert {p.name for p in stored.iterdir()} == {".git"}
+        final = tmp_path / "restored"
+        repo.branch(stored, final)
         assert (final / "d1").read_text() == "d1\n"
         assert (final / "d2").read_text() == "d2\n"
         assert sorted(developed) == ["d1", "d2"]

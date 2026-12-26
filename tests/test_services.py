@@ -80,6 +80,7 @@ def test_release_and_cache_ownership(inputs, tmp_path, monkeypatch, code):
     async def run():
         result = await verification.run(settings, check, pr, volumes, cache_dir=tmp_path)
         assert result["executor"]["input_sha256"].keys() == {
+            "/tests/mounts.json",
             "/tests/changes.json",
             "/tests/change.patch",
         }
@@ -112,6 +113,7 @@ def test_operator_verifier_receives_only_the_intended_diff_and_pins(inputs, tmp_
         assert (tests / "change.patch").read_bytes() == b"patch"
         assert {
             "/refs/guide",
+            "/tests/mounts.json",
             "/tests/verify.py",
             "/tests/changes.json",
             "/tests/change.patch",

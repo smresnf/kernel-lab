@@ -298,7 +298,7 @@ def test_joint_rejection_survives_subset_delivery(tmp_path, defer_all):
         assert row["port"]["original"] == old["d2"]["candidate"]["sha"]
         work = lab.root / last["id"] / row["id"] / "work"
         assert repo.revision(work, "HEAD^^") == last["base"] == row["port"]["baseline"]
-        assert (work / "d1").read_text() == "alpha\n"
+        assert repo.git(work, "show", "HEAD:d1", binary=True) == b"alpha\n"
         assert row["feedback"][0]["sha"] == old["d3"]["candidate"]["sha"]
         assert old["r2"]["verdict"] == "pass" and old["r3"]["verdict"] == "reject"
         assert seen["first", "d1"][1] == "xhigh" and seen["first", "r1"][1] == "high"

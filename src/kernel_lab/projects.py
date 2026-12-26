@@ -29,12 +29,17 @@ class Selection(Strict):
     @classmethod
     def defaults(cls, key, source):
         check = source.pod_check
+        mounts = (
+            [declared_mount(source, name) for name in source.resource_names] if source.mounts else None
+        )
         return cls(
             repository=key,
+            main=source.main,
+            mounts=mounts,
             name=source.name,
             brief=source.brief,
             environment="pod" if source.pod_development else "pool" if source.use_pool else "local",
-            resources=source.resource_names,
+            resources=[] if mounts is not None else source.resource_names,
             checks=list(source.checks),
             cpu=source.pod_cpu,
             memory_mb=source.pod_memory_mb,
@@ -62,6 +67,28 @@ def environments(source):
     return modes
 
 
+def declared_mount(source, name):
+    if name in source.mounts:
+        return source.mounts[name]
+    return Mount(name=name, location=str(source.resources[name]), target=source.target(name))
+
+
+def resource_option(source, name, path):
+    item = declared_mount(source, name)
+    aliases = source.inputs.aliases if source.inputs else {}
+    return dict(
+        path=item.location,
+        ref=item.ref,
+        purpose=item.purpose,
+        use_alias=item.use_alias,
+        git=(path / ".git").exists(),
+        exists=path.exists(),
+        target=item.target,
+        alias=aliases.get(name),
+        required=name in aliases,
+    )
+
+
 def required(source):
     inputs = source.inputs
     if not inputs:
@@ -83,7 +110,7 @@ def resolve(settings, source, choice, data):
     if choice.environment not in environments(source):
         raise ValueError("仓库不支持该开发环境")
     pod = choice.environment == "pod"
-    main = choice.main or Repository(location=str(source.repo))
+    main = choice.main or source.main or Repository(location=str(source.repo))
     primary = sources.source_path(
         settings.access, main, data, [source.repo] if choice.repository else ()
     )
@@ -94,12 +121,8 @@ def resolve(settings, source, choice, data):
         if pod and not required(source) <= selected.keys():
             raise ValueError("旧配置缺少依赖，请在项目管理中设置挂载")
         resources = {key: path for key, path in source.resources.items() if key in selected}
-        mounts = {
-            key: Mount(name=key, location=str(path), target=source.target(key))
-            for key, path in resources.items()
-        }
-        mounts.update({k: source.mounts[k] for k in source.shared if k in selected})
-        external = []
+        mounts = {key: declared_mount(source, key) for key in selected}
+        external = [key for key in resources if mounts[key].ref]
     else:
         if choice.resources:
             raise ValueError("不能同时提交旧版和新版挂载配置")
@@ -250,7 +273,7 @@ class Projects:
         sources = {}
         for key, source in self.registered.items():
             try:
-                revision = repo.revision(source.repo)
+                revision = repo.revision(source.repo, source.reference)
             except (RuntimeError, ValueError):
                 revision = None
             inputs, check = source.inputs, source.pod_check
@@ -259,15 +282,7 @@ class Projects:
                 path=str(source.repo),
                 revision=revision,
                 resources={
-                    name: dict(
-                        path=str(path),
-                        git=(path / ".git").exists(),
-                        exists=path.exists(),
-                        target=source.target(name),
-                        alias=inputs.aliases.get(name) if inputs else None,
-                        required=bool(inputs and name in inputs.aliases),
-                    )
-                    for name, path in source.resources.items()
+                    name: resource_option(source, name, path) for name, path in source.resources.items()
                 }
                 | {
                     name: dict(

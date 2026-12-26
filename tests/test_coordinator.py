@@ -376,7 +376,9 @@ def test_conflict_must_go_back_through_review(tmp_path):
         assert rec.get("integration") == "d5", [
             (a["id"], a.get("error"), a.get("decisions")) for a in rec["agents"]
         ]
-        assert (lab.root / rec["id"] / "d5" / "work" / "name").read_text() == "base-d1-d2\n"
+        stored = lab.root / rec["id"] / "d5" / "work"
+        assert not (stored / "name").exists()
+        assert repo.git(stored, "show", "HEAD:name", binary=True) == b"base-d1-d2\n"
         replay = lab.start(launch(), {"run": rec["id"], "agent": "d4"})
         await lab.active[replay["id"]].task
         assert replay["agents"][0]["verdict"] == "pass"
@@ -442,6 +444,84 @@ def test_unverified_combination_cannot_be_delivered(tmp_path, failure):
             )
         saved = Lab(config, lab.root, execute)
         assert saved.start(spec)["id"] == rec["id"] and not saved.active
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["uncertain", "failed", "reject"])
+def test_explicit_integrated_recheck_preserves_original_decision(tmp_path, outcome):
+    async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
+        key = directory.name
+        event("thread", resume or key)
+        if lead:
+            if key == "l1":
+                return str(await handle(dict(kind="dispatch", goal="one")))
+            assert (await handle(dict(kind="integrate", tasks=["d1"])))["id"] == "d2"
+            return str(await handle(dict(kind="verify", task="d2")))
+        if review:
+            await handle(dict(kind="bash", command="grep changed name"))
+            if key == "r2" and outcome == "failed":
+                raise RuntimeError("connection lost")
+            verdict = outcome if key == "r2" else "pass"
+            return json.dumps(dict(verdict=verdict, summary="tested", reproduction="example"))
+        await handle(dict(kind="bash", command="echo changed >>name"))
+        return "done"
+
+    async def run():
+        lab = Lab(project(tmp_path), tmp_path / "runs", execute)
+        rec = lab.start(launch())
+        await lab.active[rec["id"]].task
+        reviews = [a for a in rec["agents"] if a.get("integrated")]
+        if outcome == "reject":
+            assert len(reviews) == 1 and "integration" not in rec
+        else:
+            first, second = reviews
+            assert first["sha"] == second["sha"] and second["id"] == "r2x2"
+            assert second["recheck"] and rec["integration"] == "d2"
+            assert lab.deliveries["sample"].head() == second["sha"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("archived", [True, False])
+def test_lost_forward_before_first_commit(tmp_path, archived):
+    from kernel_lab import pods
+
+    async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
+        key = directory.name
+        event("thread", resume or key)
+        if lead:
+            assign = dict(kind="dispatch", goal="one")
+            if key == "l1":
+                return str(await handle(assign))
+            if key == "l2":
+                state = await handle(dict(kind="list"))
+                assert bool(state["unfinished"]) == archived
+                if archived:
+                    assert "error" in await handle(assign)
+                    return str(await handle(dict(kind="retry", task="d1")))
+                return str(await handle(assign))
+            return "done"
+        if key == "d1":
+            if archived:
+                path = directory.parent / "threads/2026/12/25/rollout-test-d1.jsonl"
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps(dict(type="session_meta", payload=dict(id=key))))
+            forward = asyncio.Event()
+            forward.set()
+            await pods.watch_forward(forward, asyncio.sleep(5))
+        await handle(dict(kind="bash", command="cat name"))
+        return "done"
+
+    async def run():
+        lab = Lab(project(tmp_path), tmp_path / "runs", execute)
+        rec = lab.start(launch())
+        await lab.active[rec["id"]].task
+        first, second = [a for a in rec["agents"] if a["role"] == "dev"]
+        assert first["state"] == "interrupted"
+        assert second["state"] == "completed" and second["base"] == rec["base"]
+        assert second["id"] == ("d1v2" if archived else "d2")
+        assert second.get("resumed_thread") == ("d1" if archived else None)
 
     asyncio.run(run())
 

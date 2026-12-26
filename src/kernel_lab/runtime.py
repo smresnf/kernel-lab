@@ -28,7 +28,7 @@ from . import (
     storage,
     verification,
 )
-from .config import Launch, Project, Settings
+from .config import Launch, PodCheck, Project, Settings
 from .coordinator import Coordinator, account_lead_usage
 from .inputs import Projection, shared_volumes
 
@@ -122,6 +122,7 @@ def payload_files(root, names):
 class Lab:
     def __init__(self, settings: Settings, root: Path, execute=agent.execute):
         self.settings = settings
+        self.storage = storage.Browser(settings.executor)
         self.root = root.resolve()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.execute = execute
@@ -171,7 +172,7 @@ class Lab:
         if record["spec"].get("coordinated"):
             if not feedback.unfinished(feedback.rounds(record, self.records)):
                 return "没有可接续的未完成任务"
-        elif not feedback.latest_rejections(record):
+        elif not feedback.rejected_tasks(feedback.rounds(record, self.records)):
             return "没有可继续开发的退回候选"
         return None
 
@@ -212,14 +213,25 @@ class Lab:
             ):
                 raise ValueError("同一个请求 ID 不能更改参数")
             return old
-        if project.pod_check:
+        if project.pod_development and (project.pod_check or project.checks):
             project = project.model_copy(deep=True)
             check = project.pod_check
             if spec.check_suite:
                 check.command += "\n" + check.suites[spec.check_suite]
-            for name, command in project.checks.items():
-                check.command += (
-                    f"\necho {shlex.quote(name)}\nbash -eo pipefail -c {shlex.quote(command)}"
+            commands = [
+                f"printf '%s\\n' {shlex.quote(name)}\nbash -eo pipefail -c {shlex.quote(command)}"
+                for name, command in project.checks.items()
+            ]
+            if check:
+                check.command = "\n".join([check.command, *commands])
+            else:
+                env = self.settings.development_settings(project)
+                project.pod_check = PodCheck(
+                    image=env.executor.image,
+                    cpu=env.pod_cpu,
+                    memory_mb=env.pod_memory_mb,
+                    seconds=min(self.settings.max_command_seconds, 1800),
+                    command="\n".join(commands),
                 )
         store = self.deliveries[spec.project]
         tip = store.head()
@@ -300,6 +312,7 @@ class Lab:
                 role_models={k: v.model_dump() for k, v in choices.items()},
                 checks=list(project.checks),
                 pod_check=bool(project.pod_check),
+                pod_review=bool(spec.reviewers and project.pod_development),
                 parallel_review=bool(project.pod_check and project.pod_check.parallel_review),
                 resources=project.resource_names,
                 pool=project.use_pool,
@@ -325,6 +338,7 @@ class Lab:
         for key in list(self.active):
             self.drain(key)
         await asyncio.gather(*(r.task for r in self.active.values()))
+        await self.storage.close()
 
 
 class Run:
@@ -436,7 +450,7 @@ class Run:
         try:
             async with self.timeout:
                 await self.work()
-            failed = any(a["state"] in {"failed", "timeout"} for a in self.data["agents"])
+            failed = any(a["state"] in {"failed", "timeout", "interrupted"} for a in self.data["agents"])
             if self.coordinator and not self.draining:
                 failed = not self.data.get("integration")
                 if failed:
@@ -468,7 +482,7 @@ class Run:
 
     async def work(self):
         if self.project.shared:
-            await storage.authorize(self.lab.settings.executor, self.project.shared.values())
+            await self.lab.storage.validate(self.project)
         if self.project.mounts:
             self.project = await asyncio.to_thread(sources.pin, self.project, self.directory)
             self.data["settings"]["reference_revisions"] = self.project.revisions
@@ -512,7 +526,9 @@ class Run:
             check = self.project.pod_check.model_copy(update={"verifier": verifier})
             self.project = self.project.model_copy(update={"pod_check": check})
         async with AsyncExitStack() as stack:
-            if self.project.pod_check or (self.project.pod_development and not self.data["replay"]):
+            if self.project.pod_development:
+                if self.mounts and not self.projection:
+                    raise RuntimeError("子模块及 LFS 需要只读 PVC")
                 self.server = await stack.enter_async_context(
                     appserver.connect(self.directory / "threads")
                 )
@@ -526,8 +542,6 @@ class Run:
                         group.create_task(self.run_one(row))
             elif not self.draining:
                 if self.project.pod_development:
-                    if self.mounts and not self.projection:
-                        raise RuntimeError("子模块及 LFS 需要只读 PVC")
                     pack = self.directory / "base.pack"
                     if not self.projection or not self.projection.git_cache:
                         stack.callback(pack.unlink, missing_ok=True)
@@ -542,16 +556,15 @@ class Run:
                     await self.independent()
 
     async def independent(self):
-        lanes = (
-            feedback.latest_rejections(self.prior)
-            if self.prior
-            else {f"d{i + 1}": (None, None) for i in range(self.spec.developers)}
-        )
+        if self.prior:
+            lanes = feedback.rejected_tasks(feedback.rounds(self.prior, self.lab.records))
+            jobs = (
+                self.solve(lane, dev, review, previous=old) for lane, (old, dev, review) in lanes.items()
+            )
+        else:
+            jobs = (self.solve(f"d{i + 1}", None, None) for i in range(self.spec.developers))
         # A damaged checkout or missing thread in one task must not abort its peers.
-        results = await asyncio.gather(
-            *(self.solve(lane, dev, review) for lane, (dev, review) in lanes.items()),
-            return_exceptions=True,
-        )
+        results = await asyncio.gather(*jobs, return_exceptions=True)
         errors = [e for e in results if isinstance(e, BaseException)]
         if errors:
             raise BaseExceptionGroup("任务异常", errors)
@@ -676,8 +689,9 @@ class Run:
         parent = self.base
         if dev.get("candidate"):
             target = self.directory / row["id"] / "carry"
-            if self.carry(row, previous, dev, target):
+            if candidate := self.carry(row, previous, dev, target):
                 parent = target / "work"
+                repo.compact(parent, candidate["sha"], self.base)
         self.parents[row["id"]] = parent
         row["base"] = repo.revision(parent)
 
@@ -710,6 +724,7 @@ class Run:
         row = dict(id=dev["id"], lane=lane)
         try:
             candidate = await asyncio.to_thread(checkout)
+            await asyncio.to_thread(repo.compact, target / "work", candidate["sha"], self.base)
             self.prepare_development(row, dev, review, previous)
         except Exception:
             await asyncio.to_thread(shutil.rmtree, target, ignore_errors=True)
@@ -733,15 +748,10 @@ class Run:
         self.data["agents"].append(row)
         return row
 
-    async def solve(
-        self, lane, dev, review, *, goal=None, sources=(), previous=None, direction="", attempt=0
-    ):
+    async def solve(self, lane, dev, review, *, goal=None, sources=(), previous=None, direction=""):
         index = int(lane[1:])
         self.history[lane] = []
-        if dev and not self.coordinator:
-            previous = self.prior
-        if dev:
-            attempt = max(attempt, dev.get("attempt", 1))
+        attempt = feedback.last_attempt(feedback.rounds(self.data, self.lab.records), lane) if dev else 0
         while not self.draining:
             attempt += 1
             row = self.new("dev", index, attempt=attempt)
@@ -767,7 +777,8 @@ class Run:
                     return
                 if self.coordinator and attempt >= 2:
                     return  # The lead can request one more version using this exact rejection.
-            elif self.coordinator or not self.history[lane]:
+            else:
+                # Without a new Git candidate there is nothing to resubmit automatically.
                 return
 
     def update_activity(self):
@@ -804,6 +815,12 @@ class Run:
                                 row["candidate"]["sha"],
                                 path / "change.patch",
                             )
+                        work = self.directory / row["id"] / "work"
+                        if work.is_dir() and not self.draining:
+                            sha = (row.get("candidate") or {}).get("sha", row["base"])
+                            row["compacted"] = await asyncio.to_thread(
+                                repo.compact, work, sha, self.base
+                            )
                     else:
                         await self.review(row)
                     finished = row.get("thread") or row.get("verdict")
@@ -814,6 +831,13 @@ class Run:
             raise
         except TimeoutError:
             row.update(state="timeout", error="操作超时")
+        except pods.ForwardLost as exc:
+            row.update(state="interrupted", error=self.error(exc))
+            if row["role"] == "dev" and row["attempt"] == 1:
+                try:
+                    appserver.thread_file(self.directory / "threads", row["thread"])
+                except (KeyError, OSError, ValueError):
+                    row["redispatchable"] = True
         except Exception as exc:
             row.update(state="failed", error=self.error(exc))
         finally:
@@ -975,6 +999,7 @@ class Run:
                 volumes,
                 baseline=self.data["base"],
                 delta=delta,
+                project=self.project,
             )
             if self.draining:
                 return
@@ -1049,7 +1074,7 @@ test -z "$(git status --porcelain)" """,
         )
 
     async def review(self, row):
-        if self.projection and not self.data["replay"]:
+        if self.project.pod_development and not self.data["replay"]:
             async with self.verification:
                 await asyncio.to_thread(repo.verify_inputs, self.base, self.mounts)
         candidate = next(a["candidate"] for a in self.candidates if a["id"] == row["candidate_of"])
@@ -1070,12 +1095,12 @@ test -z "$(git status --porcelain)" """,
                 for command in row["commands"]:
                     if command["state"] in PENDING:
                         command.update(state="interrupted", ended=now())
-            # Only the clean verification checkout is disposable. Logs, probes and commits remain.
+            # Reviewers only ever see this disposable checkout read-only. Evidence lives in /out.
             if self.projection:
                 staged = self.projection.root / row["id"]
                 if staged.exists():
                     await asyncio.to_thread(shutil.rmtree, staged)
-                await asyncio.to_thread(shutil.rmtree, work)
+            await asyncio.to_thread(shutil.rmtree, work)
 
     async def baseline(self, row, name, cmd, kind):
         # An optional suite can choose different probes using LAB_CANDIDATE.
@@ -1230,6 +1255,77 @@ test -z "$(git status --porcelain)" """,
                 group.create_task(review(member))
         return feedback.combine(peers)
 
+    async def review_environment(
+        self, row, source, owner, meta, *, report_dir=None, library=None, team=None
+    ):
+        """Identical read-only inputs for operator checks and autonomous review."""
+        check = self.project.pod_check
+        is_base = source == self.base
+
+        def on_start(info):
+            self.check_pod(info)
+            if meta is not row:
+                meta["executor"] = info
+                meta["sandbox"] = info["sandbox"]
+            if not is_base:
+                row["executor"] = info
+            if "local_inputs" in meta:
+                meta["local_inputs"]["node"] = info["node"]
+            self.save()
+
+        inputs = {}
+        if self.projection:
+            volumes = await asyncio.to_thread(self.projection.verification, source, row["id"])
+        else:
+            volumes = shared_volumes(self.project)
+            inputs["snapshot"] = self.project, source, self.base
+        volumes = await owner.enter_async_context(
+            local_inputs.localize(self.lab.settings.executor, self.projection, volumes, receipt=meta)
+        )
+        if is_base:
+            if (
+                self.projection
+                and self.projection.ccache
+                and repo.revision(self.project.repo, self.project.inputs.ccache_ref) == self.data["base"]
+            ):
+                inputs["cache_dir"] = self.projection.ccache
+        else:
+            inputs["changes"] = await asyncio.to_thread(
+                repo.changed_lines, source, self.data["base"], row["sha"]
+            )
+            inputs["patch"] = await asyncio.to_thread(
+                repo.git,
+                source,
+                "diff",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--binary",
+                self.data["base"],
+                row["sha"],
+                "--",
+                binary=True,
+            )
+            inputs["attachments"] = self.attachments(row, self.history[row["lane"]])
+        return await verification.run(
+            self.lab.settings.development_settings(self.project),
+            check,
+            self.projection,
+            volumes,
+            row["lane"]
+            if not is_base or (check and self.spec.check_suite in check.lane_suites)
+            else "base",
+            revision=self.data["base"] if is_base else row["sha"],
+            live=None if is_base else owner,
+            team=team,
+            integrated=bool(row.get("integrated")),
+            ttl=self.remaining_seconds,
+            baseline=library,
+            report_dir=report_dir,
+            on_start=on_start,
+            **inputs,
+        )
+
     async def verify_candidate(self, row, work, stack):
         row["checks"] = []
         team = None
@@ -1286,6 +1382,15 @@ test -z "$(git status --porcelain)" """,
         if team:
             answer = await self.review_team(row, result, team)
         elif self.project.pod_check:
+            answer = await self.pod_review(row, result)
+        elif self.project.pod_development:
+            await stack.enter_async_context(self.slots)
+            await stack.enter_async_context(self.lab.slots)
+            if self.draining:
+                return
+            result = await self.review_environment(row, work, stack, row)
+            if self.draining:
+                return
             answer = await self.pod_review(row, result)
         else:
             answer = json.loads(await self.session(row, work, row["sha"]))
@@ -1419,69 +1524,14 @@ test -z "$(git status --porcelain)" """,
                 meta.update(started=now(), state="running")
                 self.save()
                 if kind == "verify":
-                    check = self.project.pod_check
-                    is_base = source == self.base
-
-                    def on_start(info):
-                        self.check_pod(info)
-                        meta["executor"] = info
-                        meta["sandbox"] = info["sandbox"]
-                        if not is_base:
-                            row["executor"] = info
-                        if "local_inputs" in meta:
-                            meta["local_inputs"]["node"] = info["node"]
-                        self.save()
-
-                    volumes = await asyncio.to_thread(self.projection.verification, source, row["id"])
-                    owner = keep if team else stack
-                    volumes = await owner.enter_async_context(
-                        local_inputs.localize(
-                            self.lab.settings.executor, self.projection, volumes, receipt=meta
-                        )
-                    )
-                    inputs = {}
-                    if is_base:
-                        if (
-                            self.projection.ccache
-                            and repo.revision(self.project.repo, self.project.inputs.ccache_ref)
-                            == self.data["base"]
-                        ):
-                            inputs["cache_dir"] = self.projection.ccache
-                    else:
-                        inputs["changes"] = await asyncio.to_thread(
-                            repo.changed_lines, source, self.data["base"], row["sha"]
-                        )
-                        inputs["patch"] = await asyncio.to_thread(
-                            repo.git,
-                            source,
-                            "diff",
-                            "--no-renames",
-                            "--no-ext-diff",
-                            "--no-textconv",
-                            "--binary",
-                            self.data["base"],
-                            row["sha"],
-                            "--",
-                            binary=True,
-                        )
-                        inputs["attachments"] = self.attachments(row, self.history[row["lane"]])
-                    result = await verification.run(
-                        self.lab.settings,
-                        check,
-                        self.projection,
-                        volumes,
-                        row["lane"]
-                        if not is_base or self.spec.check_suite in check.lane_suites
-                        else "base",
-                        revision=self.data["base"] if is_base else row["sha"],
-                        live=None if is_base else owner,
-                        team=team,
-                        integrated=bool(row.get("integrated")),
-                        ttl=self.remaining_seconds,
-                        baseline=library,
+                    result = await self.review_environment(
+                        row,
+                        source,
+                        keep if team else stack,
+                        meta,
                         report_dir=directory / f"cmd-{index}-tests",
-                        on_start=on_start,
-                        **inputs,
+                        library=library,
+                        team=team,
                     )
                     if team:
                         row["executor"]["released"] = now()

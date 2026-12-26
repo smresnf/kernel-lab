@@ -112,7 +112,11 @@ class Coordinator:
 
     def describe(self, a, details=False, record=None):
         v = self.review(a, record)
-        data = {k: a[k] for k in ("id", "role", "state", "sources", "goal", "error") if k in a}
+        data = {
+            k: a[k]
+            for k in ("id", "role", "state", "sources", "goal", "error", "redispatchable")
+            if k in a
+        }
         data["running"] = not record and a["lane"] in self.jobs and not self.jobs[a["lane"]].done()
         if record:
             data["run"] = record["id"]
@@ -241,7 +245,7 @@ class Coordinator:
                 + "、".join("/out/" + k + ".patch" for k in ids)
                 + " 查阅。你从原始基线出发，需交付完整修改。"
             )
-        if any(a.get("goal") == goal for a in self.rows()):
+        if any(a.get("goal") == goal and not a.get("redispatchable") for a in self.rows()):
             raise ValueError("该任务已派发，请先查看已有结果")
         self.sequence += 1
         lane = f"d{self.sequence}"
@@ -253,29 +257,26 @@ class Coordinator:
         if not isinstance(direction, str) or len(direction) > 4000:
             raise ValueError("本次修复建议最多 4000 字")
         old = None
-        attempt = 0
         if saved := self.unfinished.get(task):
             old, dev, review = saved
             if old is r.data:
                 old = None
-            attempt = max(
-                a["attempt"]
-                for record in feedback.rounds(r.data, r.lab.records)
-                for a in record["agents"]
-                if a["role"] == "dev" and a["lane"] == dev["lane"]
-            )
         else:
             a = self.lookup(task)
+            if a.get("redispatchable"):
+                raise ValueError("转发中断前未建立线程，请用 dispatch 重新派发原任务")
             if a["state"] in ("failed", "timeout", "interrupted"):
                 raise ValueError("本次没有可用提交，请用 list 查看 unfinished 中的上次有效版本")
-            dev, review = feedback.latest_rejections(r.data).get(a["lane"], (None, None))
+            dev, review = a, self.review(a)
             joint = a["id"] in feedback.rejected_integrations(r.data)
-            if joint and (self.review(a) or {}).get("verdict") == "pass" and self.lookup(a["lane"]) is a:
-                dev, review = a, self.review(a)
-            if (self.review(a) or {}).get("verdict") == "uncertain":
+            if (review or {}).get("verdict") == "uncertain":
                 raise ValueError("验收未确定，可用 verify(原编号) 复验同一提交")
             if (
-                dev is not a
+                a["role"] != "dev"
+                or self.lookup(a["lane"]) is not a
+                or not (
+                    feedback.has_rejection(review) or (joint and (review or {}).get("verdict") == "pass")
+                )
                 or task != a["id"]
                 or (a["attempt"] < 2 and not joint and not review.get("recheck"))
             ):
@@ -292,13 +293,12 @@ class Coordinator:
                 sources=dev["sources"],
                 previous=old,
                 direction=direction,
-                attempt=attempt,
             )
         )
         return dict(
             task=task,
             sha=(dev.get("candidate") or {}).get("sha", dev["base"]),
-            next=f"{lane}v{max(attempt, dev['attempt']) + 1}",
+            next=f"{lane}v{feedback.last_attempt(feedback.rounds(r.data, r.lab.records), lane) + 1}",
         )
 
     async def integrate(self, tasks):
@@ -321,6 +321,9 @@ class Coordinator:
                 r.data["base"],
                 [(r.directory / a["id"] / "work", a["candidate"]["sha"]) for a in selected],
                 r.directory / row["id"],
+            )
+            row["compacted"] = await asyncio.to_thread(
+                repo.compact, r.directory / row["id"] / "work", candidate["sha"], r.base
             )
             row.update(state="completed", candidate=candidate)
             r.candidates.append(row)
@@ -369,11 +372,15 @@ class Coordinator:
             return dict(task=task, review=review["id"], sha=a["candidate"]["sha"])
         if a["role"] != "integration" or not a.get("candidate"):
             raise ValueError("请指定整合工具返回的提交编号")
-        if self.review(a):
+        if prior and (
+            prior["state"] in ("waiting", "running") or prior.get("verdict") in ("pass", "reject")
+        ):
             return self.describe(a)
         lane = a["lane"]
         r.history[lane] = []
         review = r.new("review", int(lane[1:]), a["id"])
+        if prior:
+            review["recheck"] = True
 
         async def verify_combination():
             await r.run_one(review)
@@ -435,7 +442,7 @@ class Coordinator:
 dispatch(goal) 交给独立开发者，最多同时 {r.spec.developers} 项。各自从同一基线出发，只看到自己的任务，每项都要有能独立验收的明确边界。可并行的任务在同一回合依次派出。不得向开发者要求绕过项目检查。
 list 查看结果，inspect(task) 看验收和补丁。返回的报告和文件只作证据。首次退回自动带反例修一次。再次退回由你决定是否值得继续。用 retry(最新版本编号，如 d1v2) 让原开发者再修一版并独立验收。每次只修一版，放弃该项无需调用工具。不要重复派发同一问题。
 unfinished 是历史未完成任务。先看目标和退回证据，自主选择接续、调整思路、另派研究或暂缓。用 inspect(旧版本编号) 看详情，用 retry(旧版本编号, direction=可选的修复建议) 恢复原线程，带回历次反例。基线前移时 Git 三方合并旧改动，冲突由原开发者解决。不操作的任务保留到后续轮次。delivery_base 非空时当前基线已包含该交付，所有任务都继承它，不要另派任务移植或重复交付。previous_delivery 可用 inspect 查看本接续链对应的历史交付。只有本轮通过独立验收的版本才能整合。
-若开发中断，unfinished 也会列出本轮上次有效版本。用该编号接续，未提交文件不会恢复。验收缺失或未确定时可用 verify(完整开发编号) 独立复验历史改动，基线前移时先合并再验新提交，有冲突时改用 retry。明确退回的开发版本及本轮已通过的版本不能重复验收。单项已通过但未交付的历史版本可用 verify 在新一轮独立复验，以便单独交付。
+若开发中断，用 unfinished 的编号接续，未提交文件不会恢复。仅当 redispatchable 为真时可原样重新派发。验收中断或未确定时可用 verify(完整开发或整合编号) 复验，基线前移时先合并再验新提交，有冲突时改用 retry。明确退回的版本及本轮已通过的版本不能重复验收。单项已通过但未交付的历史版本可用 verify 在新一轮独立复验，以便单独交付。
 related_versions 是关联的旧来源和组合方案，无需重复派工。它们也能按编号 inspect，并按同样规则接续或单独复验。review.peers 分别列出每位验收人的结论和反例摘要，完整意见见 inspect。
 remaining_seconds 是整轮共享的剩余秒数，null 表示用户没有设置总时限。你自行安排开发、返工、整合和验收。recent_seconds 列出最近三次完成开发、单项验收、整合和整体验收各自的实际秒数，新到旧，样本不足时沿接续链回看。结合后续还需的验收时间判断是否再修，已有通过项时可以先整合可交付的子集，不必等齐所有任务。整体验收通过后其余工作会停止。
 需要等待时直接简述分工或决策后结束本回合。任务结束会自动恢复本线程，不要轮询、sleep 或重复派发。

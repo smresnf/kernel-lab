@@ -7,6 +7,7 @@ import os
 import secrets
 import shlex
 import shutil
+import tempfile
 import time
 import zipfile
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -14,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from . import ccache, feedback, pods, sandbox, timings
+from . import ccache, feedback, local_inputs, pods, repo, sandbox, timings
 from .oci import ImageInputs
 
 
@@ -22,17 +23,19 @@ class EnvironmentStartError(RuntimeError):
     """No controlled process ran. A baseline may retry allocation once."""
 
 
-def stage(projection, volumes, check, changes, patch, baseline, attachments):
-    root = projection.root / ("tests-" + uuid4().hex)
-    root.mkdir()
-    files = {"changes.json": json.dumps(changes or {}).encode(), "change.patch": patch}
-    if shared := projection.shared_manifest():
+def materials(root, project, projection, check, changes, patch, baseline, attachments):
+    files = {
+        "changes.json": json.dumps(changes or {}).encode(),
+        "change.patch": patch,
+        "mounts.json": json.dumps(project.mount_manifest()).encode(),
+    }
+    if projection and (shared := projection.shared_manifest()):
         files["shared.json"] = json.dumps(shared).encode()
-    if check.verifier:
+    if check and check.verifier:
         files["verify.py"] = check.verifier.read_bytes()
-    if check.test_timings:
+    if check and check.test_timings:
         files["costs.json"] = json.dumps(timings.history(timings.scope(projection, check))).encode()
-    hashes = projection.pinned_paths()
+    hashes = projection.pinned_paths() if projection else {}
     for name, data in files.items():
         (root / name).write_bytes(data)
         (root / name).chmod(0o444)
@@ -55,6 +58,15 @@ def stage(projection, volumes, check, changes, patch, baseline, attachments):
         src = projection.root / baseline["path"]
         os.link(src, root / "base" / src.name)
         hashes["/tests/base/" + src.name] = baseline["sha256"]
+    return hashes
+
+
+def stage(projection, volumes, check, changes, patch, baseline, attachments):
+    root = projection.root / ("tests-" + uuid4().hex)
+    root.mkdir()
+    hashes = materials(
+        root, projection.project, projection, check, changes, patch, baseline, attachments
+    )
     entries = [(f"inputs/{projection.root.name}/{root.name}", "/tests")]
     if not projection.git_cache:
         entries.append((f"inputs/{projection.root.name}/baseline", "/base"))
@@ -64,6 +76,37 @@ def stage(projection, volumes, check, changes, patch, baseline, attachments):
     else:
         volumes = [*volumes, *extra]
     return root, volumes, hashes
+
+
+@asynccontextmanager
+async def temporary_inputs(executor, project, source, base, volumes, changes, patch, attachments):
+    """Plain Git without a staging share. Mount only the snapshot made by the finished Job."""
+    with tempfile.TemporaryDirectory(dir=source.parent) as temp:
+        folder = Path(temp)
+        root = folder / "tests"
+        root.mkdir()
+        hashes = materials(root, project, None, None, changes, patch, None, attachments)
+        bundle = folder / "snapshot.tar.gz"
+        entries = [("work", source), ("tests", root)]
+        if source != base:
+            entries.append(("base", base))
+        digest = await asyncio.to_thread(
+            local_inputs.archive, bundle, entries, omit={"work/.git", "base/.git"}
+        )
+        async with local_inputs.stage(executor, None, bundle, digest, ()) as (claim, _):
+            inputs = [
+                dict(
+                    name="review-" + key,
+                    pvc=dict(claimName=claim, createIfNotExists=False),
+                    subPath=f"{digest}/{key}",
+                    mountPath="/" + key,
+                    readOnly=True,
+                )
+                for key, _ in entries
+            ]
+            if source == base:
+                inputs.append(dict(inputs[0], name="review-base", mountPath="/base"))
+            yield root, [*inputs, *volumes], hashes
 
 
 def exec_args(executor, pod, command):
@@ -213,7 +256,7 @@ def validate(info, volumes, check, hashes):
     return f"""python3 -I - <<'PY'
 import hashlib, io, json, os, shutil, socket, sys, zipfile
 from pathlib import Path
-if socket.gethostname() != {info["pod"]!r} or os.getuid() != {check.run_uid}:
+if socket.gethostname() != {info["pod"]!r} or os.getuid() != {check.run_uid if check else 1000}:
     sys.exit('Unexpected Pod or user')
 for path in ('/var/run/secrets/kubernetes.io/serviceaccount/token', str(Path.home()/'.codex/auth.json')):
     if os.path.lexists(path):
@@ -273,18 +316,35 @@ async def run(
     revision=None,
     team=None,
     integrated=False,
+    snapshot=None,
 ):
     """A team retains the staged inputs only. A solo reviewer keeps the checked Pod."""
     if team is not None and live is None:
         raise ValueError("并行验收需要保留只读输入")
     settings = settings.model_copy(deep=True)
     executor = settings.executor
-    executor.image, executor.cpu, executor.memory_mb = check.image, check.cpu, check.memory_mb
+    if check:
+        executor.image, executor.cpu, executor.memory_mb = check.image, check.cpu, check.memory_mb
+    elif live is None or team or not revision:
+        raise ValueError("自主验收需要独立的候选 Pod")
     async with AsyncExitStack() as stack:
-        root, volumes, hashes = stage(projection, volumes, check, changes, patch, baseline, attachments)
         owner = live if team is not None else stack
-        owner.callback(shutil.rmtree, root, ignore_errors=True)
-        revision = revision or projection.revisions["baseline"]
+        if projection:
+            root, volumes, hashes = stage(
+                projection, volumes, check, changes, patch, baseline, attachments
+            )
+            owner.callback(shutil.rmtree, root, ignore_errors=True)
+            base_sha = projection.revisions["baseline"]
+        else:
+            project, source, base = snapshot
+            base_sha = repo.revision(base)
+            if repo.revision(source) != revision:
+                raise ValueError("验收源码版本不符")
+            await asyncio.to_thread(repo.verify_inputs, source, {})
+            root, volumes, hashes = await owner.enter_async_context(
+                temporary_inputs(executor, project, source, base, volumes, changes, patch, attachments)
+            )
+        revision = revision or base_sha
         if getattr(volumes, "revision", "") and volumes.revision != revision:
             raise RuntimeError("验收源码版本不符")
         try:
@@ -295,11 +355,14 @@ async def run(
             if on_start:
                 on_start(info)
             await prepare_inputs(executor, info, volumes, check, hashes)
-            info.update(baseline=projection.revisions["baseline"])
+            info.update(baseline=base_sha)
         except Exception as exc:
             raise EnvironmentStartError(str(exc)) from exc
+        if not check:
+            await live.enter_async_context(stack.pop_all())
+            return {"executor": info}
         info["test_started"] = round(time.time(), 3)
-        scope = "full" if integrated or revision == projection.revisions["baseline"] else "targeted"
+        scope = "full" if integrated or revision == base_sha else "targeted"
         cmd = f"export WORK_OUTPUT=/out LAB_CANDIDATE={shlex.quote(candidate)} KL_TEST_SCOPE={scope}\nset -o pipefail\n{check.command}\n"
         result = {}
         try:
@@ -318,24 +381,14 @@ async def run(
                 )
         result["executor"] = info
         result["scope"] = scope
-        if (
-            result["exit"] == 0
-            and revision == projection.revisions["baseline"]
-            and live is None
-            and check.baseline_library
-        ):
+        if result["exit"] == 0 and revision == base_sha and live is None and check.baseline_library:
             path = check.baseline_library
             target = projection.root / ("lib-" + uuid4().hex) / Path(path).name
             result["library"] = dict(
                 path=str(target.relative_to(projection.root)),
                 **await export_library(box, executor, path, target),
             )
-        if (
-            result["exit"] == 0
-            and revision == projection.revisions["baseline"]
-            and live is None
-            and cache_dir
-        ):
+        if result["exit"] == 0 and revision == base_sha and live is None and cache_dir:
             try:
                 command = (
                     "set -o pipefail\npython3 -I -c "
