@@ -259,6 +259,13 @@ def recover(project, spec, row):
 
 def pod_prompt(project, spec, row):
     title = "在 /out/commit-message 写一行简短的英文 Git 提交标题。" if project.inputs else ""
+    if workspace := row.get("executor", {}).get("workspace"):
+        title += (
+            "本任务的 /work 和 /out 已从上个 Pod 恢复。先核对构建目录和脚本，再增量构建。"
+            if workspace["resumed"]
+            else "本轮返工会保留 /work 和 /out，临时脚本和构建产物放在 /out。"
+        )
+        title += "/tmp 和后台进程不会保留。"
     if project.pod_check and spec.reviewers:
         title += (
             "独立验收会运行项目配置的测试。开发和返工只构建相关目标，验证修前反例、修后回归和相邻正常行为。"

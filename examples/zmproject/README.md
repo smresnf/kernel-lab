@@ -41,6 +41,7 @@ docker build -f examples/zmproject/developer.Dockerfile -t localhost/kernel-lab-
 - 构建脚本、验收脚本和 `test_timings = true` 配套使用。受控测试把直接运行的 Catch2 用例和各模块的 CTest 用例耗时记在原生 XML。可在控制面打开受控作业查看逐项耗时，查看输出中的 `CTest order` 核对最先启动的四项。
 - 每个项目、镜像、核数及验收命令使用各自的历史。每个模块最近一次成功全量测试中通过的 CTest 用例按模块和完整用例名匹配，只传入键的摘要和秒数。验收脚本在私有构建目录为发现的用例设置 [CTest COST](https://cmake.org/cmake/help/latest/prop_test/COST.html)，在 CMake 3.28 及以上也支持直接注册的子目录测试。保留项目显式指定的成本和依赖。无历史的用例按默认规则运行。单项及返工也保留逐项耗时，局部结果不覆盖全模块的调序历史。
 - 对新增或修改的 C++ 测试，核对 CMake 编译清单、CTest 命令和 JUnit 结果。Catch2 还会列出用例的文件、行号和名称。声明位于 Git 新增行的用例必须实际运行通过，其他用例跳过时会单列。未编入测试程序、未注册或整个文件都没运行会使验收失败。`Covered` 记录文件及实测用例数，不能证明每条代码路径都被覆盖。
+- `build_snapshot = true` 需要配套更新 `verify.py`。受控构建在第一次执行测试前保存 `/out/build`。本轮整合提交与单项提交完全相同时，新 Pod 校验摘要、恢复构建，重新执行整体验收。输出中的 `KL_SNAPSHOT` 标记保存时间，`KL_BUILD_RESTORED` 表示本次恢复成功。
 - 启用 `parallel_review = true`。一次受控测试通过后释放构建 Pod，单项和返工各启两个独立验收 Pod，整体验收启三个。每人使用独立的 Codex 线程，读取同一份只读 `/tests/change.patch` 和 `/tests/results.json`。候选库、基线库和逐项结果按 SHA-256 核对，每个 Pod 有独立的可写目录。可以分别链接 `/out/base` 和 `/out/build/zmkernel` 中的 `libzmkernel.so`，用相同输入比较两版，复测相关反例。任务没完成或改动导致回归才能据此退回，范围外的存量问题单列。没有足够证据时保留待核实结论。全部通过才接纳。任一人退回，等其他人完成后一起交回。第 1 次退回的附件使用 `review1-p1-`、`review1-p2-` 等前缀区分。
 
 附加的 `triangles` 在 `lane_suites` 中声明为按开发编号选择反例，两个编号分别保留其基线结果。

@@ -13,7 +13,7 @@ from datetime import timedelta
 
 from .config import POD_START_SECONDS
 from .inputs import VERIFY
-from .oci import ImageInputs
+from .oci import CHECKOUT, ImageInputs
 from .sandbox import terminate
 
 PORT = 4600
@@ -68,29 +68,44 @@ def kubectl(executor, *args):
     ]
 
 
-def verify_volumes(spec, expected):
+def verify_volumes(spec, expected, private=(), *, initialize=False):
     # OpenSandbox folds identical PVCs into one Kubernetes volume name.
     claims = {}
     for v in spec.get("volumes", []):
         if "hostPath" in v:
             raise RuntimeError("禁止向Pod 直接挂载宿主目录")
         if pvc := v.get("persistentVolumeClaim"):
-            if pvc.get("readOnly") is not True:
+            writable = any(
+                v["pvc"]["claimName"] == pvc["claimName"] and not v["readOnly"] for v in private
+            )
+            if not writable and pvc.get("readOnly") is not True:
                 raise RuntimeError("PVC 必须是只读的")
-            claims[v["name"]] = pvc["claimName"]
-    wanted = sorted((v["pvc"]["claimName"], v["subPath"], v["mountPath"]) for v in expected)
+            claims[v["name"]] = (pvc["claimName"], bool(pvc.get("readOnly")))
+    wanted = [
+        ("sandbox", v["pvc"]["claimName"], v.get("subPath", ""), v["mountPath"], v["readOnly"])
+        for v in (*expected, *private)
+    ]
+    if initialize:
+        wanted.extend(
+            (CHECKOUT, v["pvc"]["claimName"], "", "/kl-private", False)
+            for v in private
+            if v["mountPath"] == "/work"
+        )
     actual = []
     for container in spec["containers"] + spec.get("initContainers", []):
         for mount in container.get("volumeMounts", []):
             if mount["name"] in claims:
-                if container["name"] != "sandbox" or mount.get("readOnly") is not True:
+                claim, readonly = claims[mount["name"]]
+                if readonly != bool(mount.get("readOnly")) or "subPathExpr" in mount:
                     raise RuntimeError("PVC 挂载范围异常")
-                actual.append((claims[mount["name"]], mount.get("subPath", ""), mount["mountPath"]))
-    if sorted(actual) != wanted or set(claims.values()) != {v[0] for v in wanted}:
+                actual.append(
+                    (container["name"], claim, mount.get("subPath", ""), mount["mountPath"], readonly)
+                )
+    if sorted(actual) != sorted(wanted) or {v[0] for v in claims.values()} != {v[1] for v in wanted}:
         raise RuntimeError("Pod 的实际挂载与只读清单不一致")
 
 
-async def identify(executor, sid, volumes=()):
+async def identify(executor, sid, volumes=(), private=()):
     # The cluster identity comes from the control plane, never from user code.
     if not re.fullmatch("[a-z0-9-]{1,63}", sid):
         raise RuntimeError("无效 OpenSandbox ID")
@@ -119,9 +134,9 @@ async def identify(executor, sid, volumes=()):
     meta = pod["metadata"]
     spec = pod["spec"]
     if isinstance(volumes, ImageInputs):
-        volumes.verify(spec)
+        volumes.verify(spec, private)
     else:
-        verify_volumes(spec, volumes)
+        verify_volumes(spec, volumes, private)
     worker = next(c for c in spec["containers"] if c["name"] == "sandbox")
     if (
         spec.get("hostNetwork")
@@ -238,7 +253,7 @@ async def maintain_lease(box):
 
 
 @asynccontextmanager
-async def allocate(settings, seconds, volumes=(), *, role="developer"):
+async def allocate(settings, seconds, volumes=(), *, role="developer", workspace=None):
     from opensandbox import Sandbox
     from opensandbox.config import ConnectionConfig
     from opensandbox.models.sandboxes import NetworkPolicy, Volume
@@ -249,10 +264,11 @@ async def allocate(settings, seconds, volumes=(), *, role="developer"):
     if isinstance(volumes, ImageInputs):
         metadata.update(volumes.labels())
         volumes = volumes.shared
+    private = workspace.volumes(role) if workspace else []
     renew = seconds is None or seconds + 120 > LEASE.total_seconds()
     box = await Sandbox.create(
         settings.executor.image,
-        volumes=[Volume(**v) for v in volumes],
+        volumes=[Volume(**v) for v in (*private, *volumes)],
         resource={"cpu": str(settings.pod_cpu), "memory": f"{settings.pod_memory_mb}Mi"},
         network_policy=NetworkPolicy(defaultAction="deny", egress=[]),
         timeout=LEASE if renew else timedelta(seconds=seconds + 120),
@@ -271,9 +287,15 @@ async def allocate(settings, seconds, volumes=(), *, role="developer"):
     )
     renewal = asyncio.create_task(maintain_lease(box)) if renew else None
     try:
-        info = await identify(settings.executor, str(box.id), expected)
-        async with services(settings.executor, box, info) as workspace:
-            yield workspace
+        info = await identify(settings.executor, str(box.id), expected, private)
+        if workspace:
+            info["workspace"] = dict(
+                kind=workspace.kind, claim=workspace.claim, resumed=bool(workspace.prior)
+            )
+            if workspace.prior:
+                info["workspace"]["previous"] = workspace.prior
+        async with services(settings.executor, box, info) as session:
+            yield session
     finally:
         if renewal:
             renewal.cancel()
@@ -317,13 +339,32 @@ async def prepare(
             await box.files.write_file(
                 "/tmp/lab-lfs", b"".join(os.fsencode(p) + b"\0" for p in projection.lfs), mode=600
             )
-    # Use the same two marker paths on every pod; verify both again before export.
+    # Rebuild Git metadata from the controller's pinned objects. Keep source
+    # mtimes, ignored files and /out intact so incremental builds stay valid.
+    workspace = identity.get("workspace", {})
+    previous = workspace.get("previous")
+    reset = ""
+    if workspace:
+        # Kubelet creates PVC subPath directories as root. Only this Pod's
+        # verified private checkout is trusted, never the shared inputs.
+        reset = (
+            'if test "$(stat -c %u /work)" = 0; then git config --global --add safe.directory /work; fi'
+        )
+    if previous:
+        owner = shlex.quote(previous["pod"])
+        reset += f"""
+test -d .git && test ! -L .git || exit 1
+test "$(cat .git/lab-id)" = {owner}
+test "$(cat /out/.lab-id)" = {owner}
+python3 -I -c 'import shutil; shutil.rmtree(".git")'
+rm -f -- /out/.lab-id /out/commit-message"""
     actual = await run(
         box,
         f"""set -eu
 test "$(id -u)" != 0
 test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
 test ! -e "$HOME/.codex/auth.json"
+{reset}
 test ! -e /out/.lab-id
 test ! -e /work/.git
 git init -q --template=
@@ -335,7 +376,7 @@ git update-ref --no-deref HEAD {sha}
 git read-tree {sha}
 git config submodule.active .
 {"git update-index --skip-worktree -z --stdin </tmp/lab-lfs" if projection and projection.lfs else ""}
-git checkout-index -a
+{"" if previous else "git checkout-index -a"}
 status=$(git status --porcelain)
 if test -n "$status"; then
     printf 'Unexpected changes in Pod checkout: %.300s\\n' "$status" >&2
@@ -351,6 +392,8 @@ uname -n | tee .git/lab-id /out/.lab-id
         raise RuntimeError("沙箱主机名与 K8s Pod 不符")
     identity["revision"] = sha
     identity["tree"] = await run(box, "git rev-parse HEAD^{tree}")
+    if previous and identity["tree"] != previous["tree"]:
+        raise RuntimeError("恢复的工作区与开发任务的 Git 树不一致")
     if volumes and not projection:
         paths = [v["mountPath"] for v in volumes]
         await run(

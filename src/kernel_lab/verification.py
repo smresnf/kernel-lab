@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import secrets
 import shlex
 import shutil
@@ -21,6 +22,33 @@ from .oci import ImageInputs
 
 class EnvironmentStartError(RuntimeError):
     """No controlled process ran. A baseline may retry allocation once."""
+
+
+def build_key(check, volumes, hashes, base_sha, revision):
+    # A verifier opting in must build the same targets in both scopes. Test
+    # ordering and reviewer attachments are not compiler inputs.
+    inputs = {
+        k: v
+        for k, v in hashes.items()
+        if k not in ("/tests/costs.json", "/tests/prior.zip") and not k.startswith("/tests/prior/")
+    }
+    spec = [
+        base_sha,
+        revision,
+        volumes.reference,
+        volumes.layout_id,
+        check.model_dump(mode="json"),
+        inputs,
+    ]
+    return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+
+
+def snapshot_receipt(workspace, key, output):
+    marker = "RESTORED" if workspace.prior else "SAVED"
+    matches = re.findall(rf"^KL_BUILD_{marker} ([0-9a-f]{{64}})$", output, re.MULTILINE)
+    if len(matches) != 1 or (workspace.prior and matches[0] != workspace.prior["sha256"]):
+        raise RuntimeError("受控构建快照回执缺失或摘要不一致")
+    return dict(key=key, mode=marker.lower(), sha256=matches[0])
 
 
 def materials(root, project, projection, check, changes, patch, baseline, attachments):
@@ -213,6 +241,9 @@ class ReviewTeam:
         if path := check.baseline_library:
             library = await export_library(box, settings.executor, path, root / "artifacts" / path)
             result["artifact"] = dict(path=path, **library)
+            prior = info.get("workspace", {}).get("previous")
+            if prior and prior["artifact"] != library["sha256"]:
+                raise RuntimeError("整体验收的候选库与原始受控构建不一致")
             self.hashes["/tests/artifacts/" + path] = library["sha256"]
         data = json.dumps(result, ensure_ascii=False).encode()
         (root / "results.json").write_bytes(data)
@@ -317,6 +348,7 @@ async def run(
     team=None,
     integrated=False,
     snapshot=None,
+    workspaces=None,
 ):
     """A team retains the staged inputs only. A solo reviewer keeps the checked Pod."""
     if team is not None and live is None:
@@ -347,8 +379,25 @@ async def run(
         revision = revision or base_sha
         if getattr(volumes, "revision", "") and volumes.revision != revision:
             raise RuntimeError("验收源码版本不符")
+        workspace = None
+        options = {}
+        if (
+            team is not None
+            and check.build_snapshot
+            and workspaces
+            and isinstance(volumes, ImageInputs)
+            and revision != base_sha
+        ):
+            key = build_key(check, volumes, hashes, base_sha, revision)
+            workspace = await stack.enter_async_context(
+                workspaces.lease("build", key, restore=integrated, create=not integrated)
+            )
+            if workspace:
+                options["workspace"] = workspace
         try:
-            box = await stack.enter_async_context(pods.allocate(settings, ttl, volumes, role="review"))
+            box = await stack.enter_async_context(
+                pods.allocate(settings, ttl, volumes, role="review", **options)
+            )
             info = box.info
             pod = info["pod"]
             info.update(created=round(time.time(), 3), revision=revision)
@@ -364,6 +413,9 @@ async def run(
         info["test_started"] = round(time.time(), 3)
         scope = "full" if integrated or revision == base_sha else "targeted"
         cmd = f"export WORK_OUTPUT=/out LAB_CANDIDATE={shlex.quote(candidate)} KL_TEST_SCOPE={scope}\nset -o pipefail\n{check.command}\n"
+        if workspace:
+            digest = workspace.prior["sha256"] if workspace.prior else ""
+            cmd = f"export KL_BUILD_CACHE=/kl-build KL_BUILD_RESTORE={shlex.quote(digest)}\n" + cmd
         result = {}
         try:
             result = await execute(executor, pod, cmd, check.seconds)
@@ -408,7 +460,15 @@ async def run(
                 result["ccache_error"] = str(exc)[:300]
         if live is not None and result["exit"] == 0:
             if team is not None:
+                if workspace:
+                    result["build_snapshot"] = snapshot_receipt(workspace, key, result["output"])
                 await team.publish(settings, check, box, volumes, root, result)
+                if workspace:
+                    workspace.result = dict(
+                        pod=pod,
+                        sha256=result["build_snapshot"]["sha256"],
+                        artifact=result.get("artifact", {}).get("sha256"),
+                    )
             else:
                 await live.enter_async_context(stack.pop_all())
         return result

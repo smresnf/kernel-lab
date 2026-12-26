@@ -27,6 +27,7 @@ from . import (
     sources,
     storage,
     verification,
+    workspaces,
 )
 from .config import Launch, PodCheck, Project, Settings
 from .coordinator import Coordinator, account_lead_usage
@@ -348,6 +349,7 @@ class Run:
         self.project = project
         self.data = data
         self.directory = directory
+        self.workspaces = workspaces.Round(lab.settings.executor, directory)
         self.source = source if data["replay"] else directory
         self.base = lab.root / data["baseline_run"] / "base"
         self.prior = lab.records.get(data["continued_from"])
@@ -466,6 +468,7 @@ class Run:
             finish_record(self.data, "interrupted")
             raise
         finally:
+            await self.workspaces.close()
             self.save()
             self.lab.active.pop(self.data["id"], None)
             if self.projection:
@@ -981,7 +984,8 @@ class Run:
             local_inputs.localize(
                 settings.executor, self.projection, self.volumes, receipt=row
             ) as volumes,
-            pods.allocate(settings, self.remaining_seconds, volumes) as box,
+            self.workspaces.development(row, volumes) as workspace,
+            pods.allocate(settings, self.remaining_seconds, volumes, workspace=workspace) as box,
         ):
             self.check_pod(box.info)
             info = row["executor"] = box.info
@@ -1060,6 +1064,8 @@ test -z "$(git status --porcelain)" """,
                 inputs,
                 independent_check=bool(self.spec.reviewers and self.project.pod_check),
             )
+            if workspace:
+                workspace.result = dict(pod=info["pod"], tree=tree)
         info["released"] = now()
         row["candidate"] = await asyncio.to_thread(
             repo.import_patch,
@@ -1093,6 +1099,10 @@ test -z "$(git status --porcelain)" """,
             if row.get("executor"):
                 row["executor"].setdefault("released", now())
                 for command in row["commands"]:
+                    if row.get("verdict") != "pass" and (snapshot := command.get("build_snapshot")):
+                        await self.workspaces.discard_build(
+                            snapshot["key"], command["executor"]["workspace"]["claim"]
+                        )
                     if command["state"] in PENDING:
                         command.update(state="interrupted", ended=now())
             # Reviewers only ever see this disposable checkout read-only. Evidence lives in /out.
@@ -1318,6 +1328,7 @@ test -z "$(git status --porcelain)" """,
             revision=self.data["base"] if is_base else row["sha"],
             live=None if is_base else owner,
             team=team,
+            workspaces=self.workspaces,
             integrated=bool(row.get("integrated")),
             ttl=self.remaining_seconds,
             baseline=library,
@@ -1542,6 +1553,7 @@ test -z "$(git status --porcelain)" """,
                         "ccache_error",
                         "library",
                         "artifact",
+                        "build_snapshot",
                         "results_sha256",
                         "scope",
                     ):

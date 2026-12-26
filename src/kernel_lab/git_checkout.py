@@ -9,6 +9,21 @@ import time
 from pathlib import Path
 
 
+def initialize(root, parents):
+    # Create the parents before containerd mounts read-only submodules under
+    # them. Only ever initialize a new PVC, never traverse a prior checkout.
+    work = root / "work"
+    if work.exists():
+        return
+    work.mkdir(mode=0o700)
+    (root / "out").mkdir(mode=0o700)
+    for path in parents:
+        dest = work / path
+        if dest.resolve() != dest or not dest.is_relative_to(work):
+            raise RuntimeError("Invalid private mount point")
+        dest.mkdir(exist_ok=True, parents=True)
+
+
 def checkout(image, stage, options, revision, baseline=None):
     started = time.monotonic()
     if not os.statvfs(image).f_flag & os.ST_RDONLY:
@@ -30,6 +45,9 @@ def checkout(image, stage, options, revision, baseline=None):
     if head != revision or (image / "repo.git/shallow").read_text().strip() != revision:
         raise RuntimeError("Git revision mismatch")
     if options["developer"]:
+        private = Path("/kl-private")
+        if "parents" in options and private.is_mount():
+            initialize(private, options["parents"])
         # Only objects reachable from this shallow commit may enter the private .git.
         with (stage / "base.pack").open("xb") as out:
             subprocess.run(

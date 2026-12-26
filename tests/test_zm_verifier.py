@@ -9,6 +9,47 @@ import pytest
 verifier = runpy.run_path(str(Path(__file__).parents[1] / "examples/zmproject/verify.py"))
 
 
+def test_build_snapshot_does_not_carry_test_writes(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / "binary").write_text("original")
+    archive = tmp_path / "cache"
+    archive.mkdir()
+    digest = verifier["snapshot"](build, archive).split()[-1]
+    (build / "binary").write_text("changed during testing")
+    (build / "result.xml").write_text("old output")
+    restored = tmp_path / "fresh"
+    with pytest.raises(SystemExit) as error:
+        verifier["snapshot"](restored, archive, digest)
+    assert error.value.code == 125
+
+    command = [
+        "bwrap",
+        "--ro-bind",
+        "/",
+        "/",
+        "--bind",
+        str(tmp_path),
+        str(tmp_path),
+        "--ro-bind",
+        str(archive),
+        str(archive),
+        "python3",
+        "-I",
+        "-c",
+        "import runpy, sys; from pathlib import Path; "
+        "runpy.run_path(sys.argv[1])['snapshot'](Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4])",
+        verifier["__file__"],
+        str(restored),
+        str(archive),
+    ]
+    assert subprocess.run([*command, "0" * 64], capture_output=True).returncode == 125
+    assert not restored.exists()
+    subprocess.run([*command, digest], check=True)
+    assert (restored / "binary").read_text() == "original"
+    assert not (restored / "result.xml").exists()
+
+
 def test_select_changed_modules_and_new_tests(tmp_path):
     new = "zmkernel/test/mass_property/new test.cpp"
     (tmp_path / new).parent.mkdir(parents=True)

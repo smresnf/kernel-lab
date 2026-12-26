@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, TypeAdapter
 
-from . import context, local_inputs, models, repo, sources, storage, volume_policy
+from . import context, local_inputs, models, repo, sources, storage, volume_policy, workspaces
 from .config import Goal, Harness, Launch, Minutes, Settings, Strict, state_dir, valid_id
 from .nodes import Monitor
 from .projects import NewProject, Projects, Selection
@@ -100,6 +100,9 @@ def create_app(settings, root, **options):
                 harnesses.validate_json(harness_file.read_bytes()) if harness_file.is_file() else {}
             )
             app.state.lab = Lab(app.state.projects.settings, root, **options)
+            if settings.executor:
+                for marker in root.glob("*/" + workspaces.MARKER):
+                    await workspaces.release(settings.executor, marker)
             app.state.storage = app.state.lab.storage
             try:
                 yield

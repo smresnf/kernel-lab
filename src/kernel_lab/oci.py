@@ -64,10 +64,10 @@ class ImageInputs:
             labels["kl-node"] = self.node
         return labels
 
-    def verify(self, spec):
+    def verify(self, spec, private=()):
         from .pods import verify_volumes
 
-        verify_volumes(spec, self.shared)
+        verify_volumes(spec, self.shared, private, initialize=bool(self.revision and not self.baseline))
         expected = {"name": VOLUME, "image": {"reference": self.reference, "pullPolicy": "IfNotPresent"}}
         if [v for v in spec["volumes"] if v.get("image")] != [expected]:
             raise RuntimeError("验收镜像卷与输入摘要不符")

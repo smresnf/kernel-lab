@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import tarfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -331,6 +332,32 @@ def run(cmd, cwd, log, failure):
         raise SystemExit(failure)
 
 
+def snapshot(build, directory, expected=""):
+    try:
+        return transfer(build, directory, expected)
+    except (OSError, tarfile.TarError, ValueError, subprocess.CalledProcessError) as exc:
+        print("Build snapshot unavailable", exc, file=sys.stderr)
+        raise SystemExit(125) from exc
+
+
+def transfer(build, directory, expected):
+    """Freeze before any test. Restore into a fresh private build tree."""
+    archive = directory / "build.tar"
+    if expected:
+        if not os.statvfs(directory).f_flag & os.ST_RDONLY:
+            raise ValueError("Build snapshot must be read-only")
+    else:
+        subprocess.run(["tar", "-C", build, "-cf", archive, "."], check=True)
+    with archive.open("rb") as stream:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    if expected:
+        if digest != expected:
+            raise ValueError("Build snapshot checksum mismatch")
+        with tarfile.open(archive, "r:") as bundle:
+            bundle.extractall(build, filter="data")
+    return f"KL_BUILD_{'RESTORED' if expected else 'SAVED'} {digest}"
+
+
 def main():
     changes = json.loads(Path("/tests/changes.json").read_bytes())
     mode = os.environ.get("KL_TEST_SCOPE", "full")
@@ -347,18 +374,29 @@ def main():
         if not os.statvfs(path).f_flag & os.ST_RDONLY:
             raise SystemExit(125)
     print("Read-only checkout and references verified")
-    query = BUILD / ".cmake/api/v1/query"
-    query.mkdir(parents=True, exist_ok=True)
-    (query / "codemodel-v2").touch()
     targets = list(CORE)
     for suite in suites:
         targets.append("zmkernel_header_compile_test" if suite.endswith("/compile") else suite + "/all")
     print("KL_START", time.time())
     # CPython may inject LC_CTYPE=C.UTF-8. Match the direct shell build's ccache key.
     os.environ.pop("LC_CTYPE", None)
+    cache = os.environ.get("KL_BUILD_CACHE")
+    expected = os.environ.get("KL_BUILD_RESTORE")
+    receipt = None
+    if expected:
+        receipt = snapshot(BUILD, Path(cache), expected)
+        print("KL_BUILT", time.time())
+    else:
+        query = BUILD / ".cmake/api/v1/query"
+        query.mkdir(parents=True, exist_ok=True)
+        (query / "codemodel-v2").touch()
     costs = configure_costs(BUILD, suites, HISTORY)
-    run(["bash", mounts["build"]["target"], *targets], SOURCE, BUILD.parent / "build-test.log", 100)
-    print("KL_BUILT", time.time())
+    if not expected:
+        run(["bash", mounts["build"]["target"], *targets], SOURCE, BUILD.parent / "build-test.log", 100)
+        print("KL_BUILT", time.time())
+        if cache:
+            receipt = snapshot(BUILD, Path(cache))
+            print("KL_SNAPSHOT", time.time())
     binaries = owners(BUILD, tests, changes)
     # Use the project's four cores for two concurrent CTest processes. Keep
     # explicit thread counts in tests intact and avoid spinning between regions.
@@ -397,6 +435,8 @@ def main():
     if missing:
         raise ValueError(f"Changed tests not executed by CTest: {missing}")
     print("KL_TESTED", time.time())
+    if receipt:
+        print(receipt)
 
 
 if __name__ == "__main__":

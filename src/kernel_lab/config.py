@@ -4,7 +4,7 @@ import os
 import re
 import tomllib
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import (
@@ -47,6 +47,8 @@ class PodCheck(Strict):
     verifier: Path | None = None
     test_timings: bool = False
     parallel_review: bool = False
+    # Operator verifier can export a pre-test build for an identical integration.
+    build_snapshot: bool = False
     suites: dict[
         Slug, Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16384)]
     ] = {}
@@ -55,6 +57,8 @@ class PodCheck(Strict):
 
     @model_validator(mode="after")
     def source_mode(self):
+        if self.build_snapshot and not self.verifier:
+            raise ValueError("复用受控构建需要支持快照的验收脚本")
         if self.verifier and not self.verifier.is_absolute():
             raise ValueError("验收脚本需要绝对路径")
         if self.baseline_library is not None:
@@ -343,6 +347,7 @@ class Kubernetes(Strict):
 
 class Executor(Kubernetes):
     image: str = Field(min_length=1)
+    workspace_class: Claim | Literal[""] = "local-path"
     cpu: int | None = Field(default=None, ge=1, le=64)
     memory_mb: int | None = Field(default=None, ge=256)
 

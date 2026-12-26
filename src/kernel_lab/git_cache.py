@@ -5,7 +5,7 @@ import hashlib
 import json
 import tempfile
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import oci, repo
 
@@ -35,6 +35,13 @@ def layout(projection, developer):
         mounts.append(private("base.pack", "/tmp/base.pack"))
         for path in options["files"].values():
             mounts.append(private("work/" + path, "/work/" + path))
+        options["parents"] = sorted(
+            {
+                str(PurePosixPath(m["mountPath"]).relative_to("/work").parent)
+                for m in mounts
+                if m["mountPath"].startswith("/work/")
+            }
+        )
     else:
         mounts.insert(0, private("work", "/work"))
         mounts.append(private("base", "/base"))

@@ -86,6 +86,7 @@ cuda = "/usr/local/cuda"
 [projects.zm.pod_check]
 test_timings = true
 parallel_review = true
+build_snapshot = true
 lane_suites = ["triangles"]
 baseline_library = "build/zmkernel/libzmkernel.so"
 cpu = 4

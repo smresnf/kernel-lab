@@ -30,7 +30,6 @@ def git_patches(projection, path, options):
         image=projection.inputs.image,
         imagePullPolicy="IfNotPresent",
         command=["python3", "-I", "-c", Path(git_checkout.__file__).read_text()],
-        volumeMounts=oci.init_mounts(),
         resources=dict(requests=dict(cpu="500m", memory="256Mi"), limits=dict(cpu="2", memory="1Gi")),
         securityContext=dict(
             runAsNonRoot=True,
@@ -46,7 +45,15 @@ def git_patches(projection, path, options):
     revision = f"{labels}['kl-rev-a'] + {labels}['kl-rev-b']"
     args = cel(json.dumps(options, ensure_ascii=False))
     base = "" if options["developer"] else f",string({labels}['kl-base-a'] + {labels}['kl-base-b'])"
-    container = cel_map(helper, args=f"[{args}, string({revision}){base}]")
+    mounts = cel(oci.init_mounts())
+    if options["developer"]:
+        # Match the private /work PVC by its actual OpenSandbox volume name.
+        mounts += (
+            " + variables.pod.containers[variables.index].volumeMounts"
+            ".filter(m, m.mountPath == '/work' && has(m.subPath) && m.subPath == 'work')"
+            ".map(m, {'name':dyn(m.name),'mountPath':dyn('/kl-private')})"
+        )
+    container = cel_map(helper, args=f"[{args}, string({revision}){base}]", volumeMounts=mounts)
     staging = cel(dict(name=oci.CHECKOUT, emptyDir={}))
     # Explicit node selection only for the operator's per-node benchmarks.
     allowed = cel(sorted(projection.cache.claims))
