@@ -144,3 +144,124 @@ def test_direct_exports_survive_both_cache_modes_and_roles(tmp_path):
                 }
                 assert all(v["readOnly"] and not v["pvc"]["createIfNotExists"] for v in mounts)
         assert not (projection.root / "mounts").exists()
+
+
+def registered_pair():
+    pv, pvc = manifests("10.85.35.4", "Models", "lab-models", node_label="machine", directory="D:\\data")
+    pvc["metadata"]["uid"] = UID
+    pv["spec"]["claimRef"]["uid"] = UID
+    pv["status"] = pvc["status"] = {"phase": "Bound"}
+    pv["metadata"]["annotations"]["other"] = "not-for-browser"
+    return pv, pvc
+
+
+UID = "9d207cd5-a6bc-4e2b-bbde-3d7308333d58"
+
+
+def test_only_registered_pairs_can_be_browsed():
+    from kernel_lab import storage
+
+    pv, pvc = registered_pair()
+    assert storage.registered([pv, pvc], "opensandbox") == {
+        "lab-models": dict(
+            claim="lab-models",
+            uid=UID,
+            node="machine",
+            directory="D:\\data",
+            address="10.85.35.4",
+            share="Models",
+        )
+    }
+    assert not storage.registered([pv, pvc], "other")
+    for change in (
+        lambda pv, pvc: pv["spec"]["csi"].update(readOnly=False),
+        lambda pv, pvc: pv["spec"]["csi"].update(driver="other"),
+        lambda pv, pvc: pv["spec"]["claimRef"].update(uid="wrong"),
+        lambda pv, pvc: pv["metadata"].pop("labels"),
+        lambda pv, pvc: pvc["metadata"].pop("labels"),
+        lambda pv, pvc: pv["spec"]["mountOptions"].remove("ro"),
+        lambda pv, pvc: pvc["status"].update(phase="Pending"),
+        lambda pv, pvc: pv["spec"]["csi"]["volumeAttributes"].update(source="//example.com/Models"),
+        lambda pv, pvc: pvc["metadata"].update(deletionTimestamp="now"),
+    ):
+        pv, pvc = registered_pair()
+        change(pv, pvc)
+        assert not storage.registered([pv, pvc], "opensandbox")
+    item = storage.reader_job("browse", "trusted", "lab-models")["spec"]
+    assert item["ttlSecondsAfterFinished"] == 0 and item["activeDeadlineSeconds"] <= 180
+    spec = item["template"]["spec"]
+    c = spec["containers"][0]
+    assert spec["volumes"] == [
+        dict(name="data", persistentVolumeClaim=dict(claimName="lab-models", readOnly=True))
+    ]
+    assert not spec["automountServiceAccountToken"]
+    assert c["volumeMounts"][0]["readOnly"] and c["securityContext"]["readOnlyRootFilesystem"]
+    assert c["securityContext"]["runAsNonRoot"] and not c["securityContext"]["allowPrivilegeEscalation"]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "..",
+        "./folder",
+        "/root",
+        "x//a",
+        "a/../x",
+        "/",
+        "a/",
+        "a\\.\\b",
+        "D:\\data",
+        "a/.git",
+        "x\nz",
+        "\0",
+    ],
+)
+def test_invalid_share_directory(path):
+    from kernel_lab.config import SharedDirectory
+
+    with pytest.raises(ValueError):
+        SharedDirectory(claim="lab-models", uid=UID, subpath=path)
+
+
+def test_reader_lists_only_real_directories_and_pages(tmp_path):
+    import shutil
+    import sys
+
+    from kernel_lab import storage
+
+    if not shutil.which("bwrap"):
+        pytest.skip("Needs a read-only bind mount")
+
+    (tmp_path / "sub dir").mkdir()
+    (tmp_path / "note").write_text("never list file contents")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "outside").symlink_to(tmp_path.parent)
+    for n in range(102):
+        (tmp_path / "sub dir" / f"文件 {n:03}").mkdir()
+
+    def read(path, after="", readonly=True):
+        payload = json.dumps(dict(path=path, list=True, after=after))
+        args = [
+            "bwrap",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--ro-bind" if readonly else "--bind",
+            str(tmp_path),
+            str(tmp_path),
+            sys.executable,
+            "-I",
+            "-c",
+            storage.LIST.replace("'/share'", repr(str(tmp_path))),
+            payload,
+        ]
+        return json.loads(subprocess.check_output(args))
+
+    assert read("", readonly=False) == {"error": True}
+    assert read("") == dict(children=["sub dir"], more=False)
+    assert read("note") == read("outside") == read("absent") == {"error": True}
+    first = read("sub dir")
+    assert len(first["children"]) == 100 and first["more"]
+    assert read("sub dir", first["children"][-1]) == dict(children=["文件 100", "文件 101"], more=False)

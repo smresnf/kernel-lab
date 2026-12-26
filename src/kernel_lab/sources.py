@@ -52,19 +52,19 @@ def overlaps(left, right):
     return left.is_relative_to(right) or right.is_relative_to(left)
 
 
-def check_targets(mounts, aliases):
+def check_targets(targets, aliases):
     paths = [Path(p) for p in aliases.values()]
-    for item in mounts:
-        path = Path(item.target)
+    for target in targets:
+        path = Path(target)
         if (
             path.anchor != "/"
             or path == Path("/")
-            or str(path) != item.target
+            or str(path) != target
             or any(part in ("..", ".git") for part in path.parts)
-            or re.search(r"[\x00-\x1f\x7f]", item.target)
+            or re.search(r"[\x00-\x1f\x7f]", target)
             or any(overlaps(path, other) for other in (*paths, *RESERVED))
         ):
-            raise ValueError(f"挂载位置冲突、路径不规范或覆盖了运行环境 {item.target}")
+            raise ValueError(f"挂载位置冲突、路径不规范或覆盖了运行环境 {target}")
         paths.append(path)
 
 
@@ -210,6 +210,8 @@ def pin(project, directory):
     revisions = {}
     storage = project.inputs.staging if project.inputs else directory.parent.parent
     for name, item in project.mounts.items():
+        if item.shared:
+            continue
         path = resources[name]
         if item.ref:
             update(path, item.location)

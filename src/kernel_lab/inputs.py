@@ -29,6 +29,20 @@ def _roots(files, selected):
     return sorted(roots)
 
 
+def shared_volumes(project):
+    # Attach only the selected directories. The control plane never opens a host path.
+    return [
+        dict(
+            name=f"share-{i}",
+            pvc=dict(claimName=ref.claim, createIfNotExists=False),
+            subPath=ref.subpath,
+            mountPath=project.target(key),
+            readOnly=True,
+        )
+        for i, (key, ref) in enumerate(project.shared.items())
+    ]
+
+
 class Projection:
     def __init__(self, project, directory, base, mounts, *, layout_only=False):
         if not layout_only and any(
@@ -237,19 +251,20 @@ class Projection:
 
     def development(self, pack):
         if self.git_cache:
-            return self._volumes(self._refs())
+            return self._volumes(self._refs()) + shared_volumes(self.project)
         _link(pack, self.root / "base.pack")
         entries = self._refs()
         entries.append(("inputs/" + self.root.name + "/base.pack", "/tmp/base.pack"))
         entries.extend((f"inputs/{self.root.name}/baseline/{p}", "/work/" + str(p)) for p in self.roots)
-        return self._volumes(entries)
+        return self._volumes(entries) + shared_volumes(self.project)
 
     def verification(self, source, label):
         if source == self.base:
             label = "baseline"
         else:
             self.snapshot(source, label)
-        return self._volumes([(f"inputs/{self.root.name}/{label}", "/work"), *self._refs()])
+        entries = [(f"inputs/{self.root.name}/{label}", "/work"), *self._refs()]
+        return self._volumes(entries) + shared_volumes(self.project)
 
     def _refs(self):
         entries = [(sub, self.project.target(k)) for k, sub in self.paths.items()]
@@ -281,9 +296,18 @@ class Projection:
             for i, (sub, mount) in enumerate(entries)
         ]
 
+    def shared_manifest(self):
+        # Both project probes and trusted tests resolve samples inside the same subtree.
+        return {
+            name: dict(target=self.project.target(name), subpath=ref.subpath, claim=ref.claim)
+            for name, ref in self.project.shared.items()
+        }
+
     def manifest(self, volumes):
+        # Runtime mounts are independent of the cached source and dependency layers.
         return json.dumps(
             dict(
+                **({"shared": shared} if volumes and (shared := self.shared_manifest()) else {}),
                 **({"refs": files} if volumes and (files := self.pinned_paths()) else {}),
                 paths=[v["mountPath"] for v in volumes],
                 modules={str(p): sha for p, sha in self.modules.items()},
@@ -309,6 +333,9 @@ class Projection:
 # Run in the clean Pod before starting the Codex endpoint.
 VERIFY = """import hashlib, json, os, subprocess, pathlib, errno
 data = json.load(open('/tmp/lab-inputs.json'))
+for share in data.get('shared', {}).values():
+    with os.scandir(share['target']) as entries:
+        next(entries, None)
 for path, expected in data.get('refs', {}).items():
     if hashlib.sha256(pathlib.Path(path).read_bytes()).hexdigest() != expected:
         raise RuntimeError(f'wrong reference file {path}')

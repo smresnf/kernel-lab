@@ -25,11 +25,12 @@ from . import (
     repo,
     sandbox,
     sources,
+    storage,
     verification,
 )
 from .config import Launch, Project, Settings
 from .coordinator import Coordinator, account_lead_usage
-from .inputs import Projection
+from .inputs import Projection, shared_volumes
 
 ACTIVE = {"starting", "developing", "reviewing", "draining"}
 PENDING = {"waiting", "running"}
@@ -300,7 +301,7 @@ class Lab:
                 checks=list(project.checks),
                 pod_check=bool(project.pod_check),
                 parallel_review=bool(project.pod_check and project.pod_check.parallel_review),
-                resources=list(project.resources),
+                resources=project.resource_names,
                 pool=project.use_pool,
                 pod_development=project.pod_development,
                 persistent_threads=True,
@@ -466,6 +467,8 @@ class Run:
         self.save()
 
     async def work(self):
+        if self.project.shared:
+            await storage.authorize(self.lab.settings.executor, self.project.shared.values())
         if self.project.mounts:
             self.project = await asyncio.to_thread(sources.pin, self.project, self.directory)
             self.data["settings"]["reference_revisions"] = self.project.revisions
@@ -531,6 +534,8 @@ class Run:
                         await asyncio.to_thread(repo.export_pack, self.base, self.data["base"], pack)
                     if self.projection:
                         self.volumes = self.projection.development(pack)
+                    else:
+                        self.volumes = shared_volumes(self.project)
                 if self.coordinator:
                     await self.coordinator.run()
                 else:

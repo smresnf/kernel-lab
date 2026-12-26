@@ -34,7 +34,7 @@ class Selection(Strict):
             name=source.name,
             brief=source.brief,
             environment="pod" if source.pod_development else "pool" if source.use_pool else "local",
-            resources=list(source.resources),
+            resources=source.resource_names,
             checks=list(source.checks),
             cpu=source.pod_cpu,
             memory_mb=source.pod_memory_mb,
@@ -90,13 +90,15 @@ def resolve(settings, source, choice, data):
     inputs = source.inputs if pod else None
     if choice.mounts is None:
         # Older selections only stored resource names. Keep their existing authorization scope.
-        resources = subset(choice.resources, source.resources, "只读资源")
-        if pod and not required(source) <= resources.keys():
+        selected = subset(choice.resources, source.resources | source.shared, "只读资源")
+        if pod and not required(source) <= selected.keys():
             raise ValueError("旧配置缺少依赖，请在项目管理中设置挂载")
+        resources = {key: path for key, path in source.resources.items() if key in selected}
         mounts = {
             key: Mount(name=key, location=str(path), target=source.target(key))
             for key, path in resources.items()
         }
+        mounts.update({k: source.mounts[k] for k in source.shared if k in selected})
         external = []
     else:
         if choice.resources:
@@ -107,6 +109,8 @@ def resolve(settings, source, choice, data):
         resources = {}
         external = []
         for name, item in mounts.items():
+            if item.shared:
+                continue
             approved = source.resources.values() if choice.repository else ()
             if item.ref:
                 path = sources.source_path(settings.access, item, data, approved)
@@ -121,9 +125,9 @@ def resolve(settings, source, choice, data):
             aliases = {
                 k: v
                 for k, v in inputs.aliases.items()
-                if k in mounts and mounts[k].use_alias and mounts[k].target != v
+                if k in resources and mounts[k].use_alias and mounts[k].target != v
             }
-            frozen = [k for k in inputs.frozen_refs if k in mounts and k not in external]
+            frozen = [k for k in inputs.frozen_refs if k in resources and k not in external]
             if any(
                 key in external
                 and mount.startswith("/work/")
@@ -133,7 +137,6 @@ def resolve(settings, source, choice, data):
             ):
                 raise ValueError("工作区文件别名必须使用已发布的原始文件，请更换资源名称")
             inputs = inputs.model_copy(update={"aliases": aliases, "frozen_refs": frozen})
-    sources.check_targets(mounts.values(), inputs.aliases if inputs else {})
     checks = subset(choice.checks, source.checks, "固定测试")
     if not pod and (choice.cpu or choice.memory_mb):
         raise ValueError("只有开发 Pod 可以调整资源")
@@ -176,6 +179,8 @@ def inspect_source(project):
     sources.update(project.repo, project.main.location)
     repo.revision(project.repo, project.reference)
     for key, item in project.mounts.items():
+        if item.shared:
+            continue
         path = project.resources[key]
         if item.ref:
             sources.update(path, item.location)
@@ -263,6 +268,12 @@ class Projects:
                         required=bool(inputs and name in inputs.aliases),
                     )
                     for name, path in source.resources.items()
+                }
+                | {
+                    name: dict(
+                        shared=ref, target=source.target(name), purpose=source.mounts[name].purpose
+                    )
+                    for name, ref in source.shared.items()
                 },
                 environments=environments(source),
                 image=(inputs and inputs.image)

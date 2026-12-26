@@ -11,7 +11,7 @@ NETWORK = ipaddress.ip_network("10.85.35.0/24")
 LABEL = "kernel-lab.dev/storage"
 
 
-def manifests(address, share, claim, namespace="opensandbox"):
+def manifests(address, share, claim, namespace="opensandbox", *, node_label="", directory=""):
     ip = ipaddress.ip_address(address)
     if ip not in NETWORK.hosts():
         raise ValueError("Expected a klwg peer or server IP")
@@ -22,6 +22,17 @@ def manifests(address, share, claim, namespace="opensandbox"):
     common = dict(storageClassName="", accessModes=["ReadOnlyMany"])
     name = "kl-share-" + claim
     metadata = dict(name=name, labels={LABEL: claim})
+    # Operator-facing labels. The source of a mount always comes from CSI.
+    if node_label or directory:
+        if node_label and not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}", node_label):
+            raise ValueError("Invalid storage node label")
+        if len(directory) > 512 or re.search(r"[\x00-\x1f\x7f]", directory):
+            raise ValueError("Invalid directory label")
+        metadata["annotations"] = {
+            f"kernel-lab.dev/{key}": value
+            for key, value in (("node", node_label), ("directory", directory))
+            if value
+        }
     pvc = dict(name=claim, namespace=namespace)
     pv = dict(
         apiVersion="v1",
@@ -66,14 +77,15 @@ def run(*args, data=None):
     return subprocess.check_output(["kubectl", "--request-timeout=30s", *args], input=data, timeout=45)
 
 
-def register(node, share, claim, credentials, check):
+def register(node, share, claim, credentials, check, node_label="", directory=""):
     if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,62}", node):
         raise ValueError("Expected a K3s node name or WireGuard IP")
     if not node.startswith("10.85.35."):
+        node_label = node_label or node
         node = run(
             "get", "node", node, "-o", 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}'
         ).decode()
-    pv, pvc = manifests(node, share, claim)
+    pv, pvc = manifests(node, share, claim, node_label=node_label, directory=directory)
     if (
         credentials.is_symlink()
         or not credentials.is_file()
@@ -154,6 +166,8 @@ def register(node, share, claim, credentials, check):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--node", required=True)
+    parser.add_argument("--node-label", default="", help="Display name for a storage-only host")
+    parser.add_argument("--directory", default="", help="Folder label shown by the project editor")
     parser.add_argument("--share", required=True)
     parser.add_argument("--claim", required=True)
     parser.add_argument("--credentials", type=Path, required=True)

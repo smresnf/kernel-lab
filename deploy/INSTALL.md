@@ -11,7 +11,7 @@ curl -fsSL https://github.com/smresnf/kernel-lab/releases/latest/download/instal
 若要锁定版本或先审阅脚本，在空目录执行以下命令。
 
 ```bash
-release=https://github.com/smresnf/kernel-lab/releases/download/v0.1.7
+release=https://github.com/smresnf/kernel-lab/releases/download/v0.1.8
 curl -fsSLO "$release/install.sh"
 curl -fsSLO "$release/SHA256SUMS"
 sha256sum -c --ignore-missing SHA256SUMS && bash install.sh
@@ -64,7 +64,7 @@ bash install.sh client --prepare --offline-images
 bash install.sh client --join "$HOME/kernel-lab.join" --offline-images
 ```
 
-该选项只预载镜像。安装器从 GitHub Releases 下载归档并核对 SHA-256，启动前交给 [K3s 原生镜像导入](https://docs.k3s.io/add-ons/import-images)。主程序和系统依赖仍需下载或提前准备。v0.1.7 沿用 v0.1.1 的镜像，amd64 归档的下载量如下。
+该选项只预载镜像。安装器从 GitHub Releases 下载归档并核对 SHA-256，启动前交给 [K3s 原生镜像导入](https://docs.k3s.io/add-ons/import-images)。主程序和系统依赖仍需下载或提前准备。v0.1.8 沿用 v0.1.1 的镜像，amd64 归档的下载量如下。
 
 | 镜像包 | server | client |
 |---|---:|---:|
@@ -151,22 +151,28 @@ bash install.sh invite --wireguard --storage-only --server lab.example.com --out
 
 ```bash
 chmod 600 "$HOME/reader.ini"
-bash install.sh volume --node 10.85.35.4 --share Models --claim project-models --credentials "$HOME/reader.ini"
+bash install.sh volume --node 10.85.35.4 --share Models --claim project-models \
+  --node-label files --directory 'D:\data' --credentials "$HOME/reader.ini"
 ```
 
 该命令在缺少 [SMB CSI](https://github.com/kubernetes-csi/csi-driver-smb/blob/master/docs/driver-parameters.md) 时通过 Helm 安装驱动，然后创建 Secret、保留数据的静态 PV 和 opensandbox 命名空间的只读 PVC。`--check` 使用 API server 的 dry-run，不能替代实际挂载测试。每个共享单独使用一个卷，更换来源时使用新卷名。确认加入和挂载后删除两端临时邀请与凭据文件，将所需备份留在受限存储中。
 
-在 `~/.config/kernel-lab/config.toml` 中，把项目已经授权的目录名映射到该 PVC。已有 `exports` 时只添加对应的 `export_claims` 项。面板从空白创建的项目沿用 `default_inputs`，需要时也在该处填写相同映射。
+### 在面板选择共享目录
 
-```toml
-[repositories.example.inputs.exports]
-models = "/mnt/models"
+打开「项目管理 → 编辑项目 → 其他目录 → 添加目录」。在「存储节点」里选择一台机器，再选择共享目录。点击「浏览」可以逐级进入子目录，点击路径上的目录名返回，点击「使用当前目录」确认。也可以直接输入 `cases/step` 这样的相对路径。留空表示共享根目录。填写名称、沙盒挂载路径和用途说明后保存。挂载路径使用容器内的绝对路径，例如 `/samples/step`。
 
-[repositories.example.inputs.export_claims]
-models = "project-models"
+- 新注册的共享会在下次打开项目编辑器时出现。`--node-label` 和 `--directory` 给节点和目录设置显示名称，不改变实际绑定的 SMB 地址。已有卷也可以单独补充这两项显示信息。
+
+```bash
+kubectl annotate pv kl-share-project-models kernel-lab.dev/node=files \
+  'kernel-lab.dev/directory=D:\data'
 ```
 
-本机主 Agent 和路径校验仍使用原有授权路径，它应指向同一数据。开发和验收 Pod 直接从工作节点挂载存储机上的卷，根目录和子目录都按项目选定的沙盒路径只读挂载。Git 固定版本仍使用独立快照。缺少独立卷会导致 Pod 挂载失败，不会退回暂存卷。共享中的文件可以由数据所有者更新，不能当作固定版本。
+- 面板只列出由安装器登记、在当前命名空间内绑定并满足只读限制的卷。控制面需要列举 PV 和 PVC、管理临时 Job 和执行 `pods/exec` 的权限。浏览时使用执行器镜像启动短时只读 Job，只返回当前层的目录名。首次打开需等待 Pod 就绪，后续点击会短暂复用。Job 到期由 Kubernetes 自动清理。无需在 server 上挂载共享或添加 `access.roots`。
+- 项目记录 PVC 名称、UID 和相对子目录。保存时核对目录，启动时复核卷身份。同名重建后需要重新选择。开发和验收 Pod 用 Kubernetes `subPath` 只读挂载。只选子目录时不会同时挂载共享根。主 Agent 在本机只能看到挂载说明。可变数据不能当作固定版本。
+- 使用共享时，开发探针可读取 `/tmp/lab-inputs.json` 中的 `shared`，验收脚本可读取只读的 `/tests/shared.json`。两者都按资源名称列出 `target`、`subpath` 和 `claim`。脚本应使用当前挂载路径，避免依赖固定目录。
+- 在有输入暂存区的项目中，自定义开发探针可从 `/tmp/lab-inputs.json` 的 `shared` 读取每个资源的 `target`、`claim` 和 `subpath`。按实际挂载路径查找文件，未选择的子树不应被探针访问。
+- 本机目录仍可用。旧的 `exports` 和 `export_claims` 路径映射保持兼容。迁移时在原挂载上选择对应共享并保存，复核沙盒路径与检查脚本，再清理预设中不再使用的原路径授权和转发项。已有会话记录无需改写。
 
 迁移原有暂存共享时按以下顺序操作。只注册新的独立 PVC 不需要重建暂存共享。
 

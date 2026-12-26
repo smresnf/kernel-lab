@@ -12,7 +12,7 @@ conf="$HOME/.config/kernel-lab"
 data="$HOME/.local/share/kernel-lab"
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/kernel-lab/downloads"
 version=v1.35.12+k3s1
-lab_version=0.1.7
+lab_version=0.1.8
 image_version=0.1.1
 releases=https://github.com/smresnf/kernel-lab/releases/download
 k3s=/usr/local/bin/k3s
@@ -30,7 +30,7 @@ code=
 url='' out='' join='' iface='' name=''
 wire=false
 storage_only=false
-node='' share='' claim='' credentials=''
+node='' share='' claim='' credentials='' node_label='' directory=''
 domain='' peer='' client_key=''
 wgfile=/etc/wireguard/klwg.conf
 wire_ip=10.85.35.1
@@ -44,6 +44,7 @@ Kernel Lab | Linux and WSL2 with systemd
   bash install.sh invite --wireguard --storage-only --server lab.example.com --out /private/peer.join
   bash install.sh storage --join /private/peer.join
   bash install.sh volume --node NAME_OR_WG_IP --share SHARE --claim PVC --credentials FILE
+                         [--node-label NAME] [--directory DISPLAY_PATH]
   bash install.sh client --prepare        # cache K3s locally, join later
   bash install.sh server [--wireguard | --interface IFACE | --existing | --local] [--no-start]
   bash install.sh invite --wireguard [--server lab.example.com [--name NAME]] --out /private/client.join
@@ -104,6 +105,8 @@ while (($#)); do
         invite:--out) out=${2:?missing output file}; shift ;;
         client:--join|storage:--join) join=${2:?missing join file}; shift ;;
         volume:--node) node=${2:?missing storage peer}; shift ;;
+        volume:--node-label) node_label=${2:?missing node name}; shift ;;
+        volume:--directory) directory=${2:?missing directory label}; shift ;;
         volume:--share) share=${2:?missing share}; shift ;;
         volume:--claim) claim=${2:?missing claim}; shift ;;
         volume:--credentials) credentials=${2:?missing credentials file}; shift ;;
@@ -1029,7 +1032,7 @@ volume_install() {
     local flags=()
     if $check; then flags+=(--check); fi
     python3 "$src/deploy/k3s/storage.py" --node "$node" --share "$share" --claim "$claim" \
-        --credentials "$credentials" "${flags[@]}"
+        --credentials "$credentials" --node-label "$node_label" --directory "$directory" "${flags[@]}"
 }
 
 main() {

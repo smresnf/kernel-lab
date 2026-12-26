@@ -120,6 +120,138 @@ const pathHint = 'required list="inputPaths" maxlength="2048"';
 const purposeField = (key, value) =>
   inputField(key, "用途说明", value, "可选，将随实际路径传给 Agent", 'maxlength="1000"');
 
+function directorySource(row, item, shares, form, source) {
+  const node = row.querySelector("[name=storageNode]");
+  const host = row.querySelector("[data-local]");
+  const remote = row.querySelector("[data-remote]");
+  const folders = row.querySelector("[name=share]");
+  const path = row.querySelector("[name=subpath]");
+  const tree = row.querySelector("[data-tree]");
+  const toggle = row.querySelector("[data-browse]");
+  const saved = item.shared;
+  const current = saved && shares.find((s) => s.uid === saved.uid && s.claim === saved.claim);
+  const nodes = new Map(shares.map((s) => [s.address, s.node]));
+  for (const [value, text] of nodes) node.add(new Option(text, value));
+  if (saved && !current) node.add(new Option("共享已变更，请重新选择", "missing"));
+  node.value = current?.address || (saved ? "missing" : "");
+  node.closest("label").hidden = !saved && !shares.length;
+  let request = 0;
+  function hide() {
+    request++;
+    tree.hidden = true;
+    toggle.setAttribute("aria-expanded", "false");
+  }
+  function changeNode(initial) {
+    const useShare = !!node.value;
+    hide();
+    host.hidden = useShare;
+    host.querySelector("input").disabled = useShare;
+    remote.hidden = !useShare;
+    for (const el of row.querySelectorAll("[data-convert], .alsoMount")) el.hidden = useShare;
+    const options = shares.filter((s) => s.address === node.value);
+    folders.replaceChildren(new Option(options.length ? "请选择共享目录" : "共享目录不可用", ""));
+    for (const share of options) {
+      const label = share.directory === share.share ? share.share : share.directory + " · " + share.share;
+      const option = new Option(label, share.uid);
+      option.dataset.claim = share.claim;
+      folders.add(option);
+    }
+    folders.disabled = !useShare;
+    if (initial && current) folders.value = current.uid;
+    else if (options.length === 1) folders.selectedIndex = 1;
+    path.value = initial ? saved?.subpath || "" : "";
+    toggle.disabled = !folders.value;
+    if (!initial && useShare && form.elements.environment.value !== "pod") {
+      form.elements.environment.value = "pod";
+      adaptEnvironment(form, source);
+    }
+  }
+  node.onchange = () => changeNode(false);
+  folders.onchange = () => {
+    hide();
+    path.value = "";
+    toggle.disabled = !folders.value;
+  };
+  path.oninput = hide;
+  const button = (text, click) => {
+    const el = document.createElement("button");
+    el.type = "button";
+    el.className = "ghost";
+    el.textContent = text;
+    el.onclick = click;
+    return el;
+  };
+  async function open(subpath, after = "") {
+    const id = ++request;
+    tree.hidden = false;
+    toggle.setAttribute("aria-expanded", "true");
+    if (!after) {
+      tree.innerHTML = `<div class="folderNav"></div><div class="folderItems"></div><div role="status"></div>`;
+      const nav = tree.querySelector(".folderNav");
+      nav.append(button("根目录", () => open("")));
+      const parts = subpath ? subpath.split("/") : [];
+      parts.forEach((part, i) =>
+        nav.append(" / ", button(part, () => open(parts.slice(0, i + 1).join("/")))),
+      );
+    }
+    const status = tree.querySelector("[role=status]");
+    const list = tree.querySelector(".folderItems");
+    status.textContent = "正在读取目录…";
+    try {
+      const value = { ...sharedValue(row), subpath, after };
+      const data = await api("storage/directories", value);
+      if (request !== id || !row.isConnected) return;
+      for (const name of data.children) {
+        const child = button(name, () => open(subpath ? subpath + "/" + name : name));
+        child.insertAdjacentHTML("afterbegin", icon("folder"));
+        child.insertAdjacentHTML("beforeend", icon("more"));
+        list.append(child);
+      }
+      if (data.more)
+        list.append(button("显示更多", (e) => {
+          e.currentTarget.remove();
+          open(subpath, data.children.at(-1));
+        }));
+      status.textContent = list.childElementCount ? "" : "没有子目录";
+      const choose = button("使用当前目录", () => {
+        path.value = subpath;
+        hide();
+      });
+      choose.className = "primary";
+      status.append(choose);
+    } catch (err) {
+      if (request !== id) return;
+      status.textContent = err.message;
+      status.append(button("返回根目录", () => open("")));
+    }
+  }
+  toggle.onclick = () => (tree.hidden ? open(path.value) : hide());
+  changeNode(true);
+}
+
+function sharedValue(row) {
+  const option = row.querySelector("[name=share]").selectedOptions[0];
+  return {
+    uid: option.value,
+    claim: option.dataset.claim,
+    subpath: row.querySelector("[name=subpath]").value,
+  };
+}
+
+function directoryFields(item) {
+  return `<div class="storageFields">
+    <label class="field">存储节点<select name="storageNode"><option value="">server 本机路径</option></select></label>
+    <div data-local>${inputField("location", "服务端目录或文件", item.location, "填写绝对路径", pathHint)}</div>
+    <div data-remote hidden>
+      <label class="field">共享目录<select name="share" required></select></label>
+      <label class="field">子目录（可选）<input name="subpath" maxlength="2048" placeholder="留空挂载整个共享目录"></label>
+      <button type="button" data-browse aria-expanded="false">${icon("folder")}浏览</button>
+      <div data-tree hidden></div>
+      <small>选择共享目录会切换到独立 Pod。开发和验收按下方路径只读挂载。</small>
+    </div>
+  </div>`;
+}
+
 function mountRow(item, source) {
   const git = item.ref != null,
     known = Object.hasOwn(source.resources, item.name) && source.resources[item.name],
@@ -132,7 +264,7 @@ function mountRow(item, source) {
         <button type="button" data-remove class="ghost">移除</button>
       </div>
     </div>
-    ${inputField("location", git ? "仓库路径或 HTTPS 地址" : "服务端目录或文件", item.location, git ? "本地 Git 工作副本或 HTTPS 地址" : "填写绝对路径", pathHint)}
+    ${git ? inputField("location", "仓库路径或 HTTPS 地址", item.location, "本地 Git 工作副本或 HTTPS 地址", pathHint) : directoryFields(item)}
     <div class="fields">
       ${inputField("resourceName", "名称", item.name, "例如 sdk", slugOptions)}
       ${git ? inputField("resourceRef", "分支、标签或提交", item.ref, "HEAD") : ""}
@@ -144,28 +276,29 @@ function mountRow(item, source) {
 }
 function mountValue(row) {
   const get = (name) => row.querySelector(`[name="${name}"]`);
+  const shared = !!get("storageNode")?.value;
   return {
     name: get("resourceName").value.trim(),
-    location: get("location").value.trim(),
+    ...(shared ? { shared: sharedValue(row) } : { location: get("location").value.trim() }),
     ref: get("resourceRef")?.value.trim() ?? null,
     target: get("target").value.trim(),
     purpose: get("purpose").value.trim(),
-    use_alias: get("useAlias")?.checked || false,
+    use_alias: !shared && (get("useAlias")?.checked || false),
   };
 }
-function drawMounts(form, source, values) {
+function drawMounts(form, source, values, shares, error) {
   const items =
     values.mounts ??
     values.resources.map((name) => {
       const resource = source.resources[name];
-      return { name, location: resource.path, target: resource.target };
+      return { name, location: resource.path, shared: resource.shared, target: resource.target, purpose: resource.purpose };
     });
   for (const [key, kind, label, desc] of [
     ["repositories", "git", "仓库", "使用指定提交的只读副本，同轮开发和验收共用。"],
-    ["directories", "directory", "目录", "可挂载 SDK、模型库、工具链或单个文件。"],
+    ["directories", "directory", "目录", error || (shares.length ? "选择本机路径或存储节点的共享目录。" : "可挂载 SDK、模型库、工具链或单个文件。")],
   ]) {
     const section = form.querySelector(`[data-section="${key}"]`);
-    section.innerHTML = `<div class="line mountHead"><span>${desc}</span><button type="button" data-add="${kind}">${icon("plus")}添加${label}</button></div>
+    section.innerHTML = `<div class="line mountHead"><span>${esc(desc)}</span><button type="button" data-add="${kind}">${icon("plus")}添加${label}</button></div>
       <div data-rows="${kind}"></div>`;
   }
   function update() {
@@ -181,6 +314,7 @@ function drawMounts(form, source, values) {
     const row = rows.lastElementChild,
       name = row.querySelector("[name=resourceName]"),
       target = row.querySelector("[name=target]");
+    if (key === "directory") directorySource(row, item, shares, form, source);
     row.querySelector("[data-remove]").onclick = () => {
       row.remove();
       update();
@@ -192,16 +326,18 @@ function drawMounts(form, source, values) {
         row.remove();
         add({ ...value, ref: value.ref == null ? "HEAD" : null }, true);
       };
+    let suggested = "";
     name.oninput = () => {
       row.querySelector("strong span").textContent = name.value || "新挂载";
-    };
-    name.onchange = () => {
-      if (!target.value && name.value) target.value = "/refs/" + name.value;
+      if (!target.value || target.value === suggested) {
+        suggested = name.value ? "/refs/" + name.value : "";
+        target.value = suggested;
+      }
     };
     if (reveal) {
       projectTab(rows.closest("section").dataset.section);
       row.scrollIntoView({ block: "nearest" });
-      row.querySelector("input").focus({ preventScroll: true });
+      row.querySelector("label:not([hidden]) > select, input:not(:disabled)").focus({ preventScroll: true });
     }
     update();
   }
@@ -213,7 +349,10 @@ function drawMounts(form, source, values) {
 
 async function editProject(id) {
   const previous = $(".projectTools");
-  const catalog = await api("project-options");
+  const [catalog, storage] = await Promise.all([
+    api("project-options"),
+    api("storage").catch((e) => ({ error: e.message })),
+  ]);
   if (!$panel.open || !previous?.isConnected) return;
   const { repositories, projects, unavailable, roots, git_hosts } = catalog;
   const keys = Object.keys(repositories);
@@ -236,7 +375,7 @@ async function editProject(id) {
       ...roots,
       ...Object.values(repositories).flatMap((r) => [
         r.path,
-        ...Object.values(r.resources).map((v) => v.path),
+        ...Object.values(r.resources).map((v) => v.path).filter(Boolean),
       ]),
     ]),
   ];
@@ -306,7 +445,8 @@ async function editProject(id) {
     inputs.mainLocation.value = values.main?.location || source.path;
     inputs.mainRef.value = values.main?.ref || "HEAD";
     inputs.mainPurpose.value = values.main?.purpose || "";
-    drawMounts(form, source, values);
+    const shares = source.environments.includes("pod") && !storage.error ? storage : [];
+    drawMounts(form, source, values, shares, storage.error);
     $('[data-section="environment"]').innerHTML = environmentFields(source, values);
     $('[data-section="rules"]').innerHTML = ruleFields(source, values);
     inputs.environment.onchange = () => adaptEnvironment(form, source);
@@ -342,6 +482,10 @@ async function saveProject(form) {
     seconds: +data.get("seconds") || null,
   };
   if (!id) values.id = data.get("key");
+  if (values.environment !== "pod" && values.mounts.some((m) => m.shared)) {
+    projectTab("environment");
+    throw Error("共享目录只在独立 Pod 中可用，请选择独立 Pod 或移除共享目录");
+  }
   const button = form.querySelector("[type=submit]"),
     label = button.textContent;
   button.textContent = "正在核对配置…";

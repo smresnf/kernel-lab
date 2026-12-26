@@ -26,6 +26,8 @@ def stage(projection, volumes, check, changes, patch, baseline, attachments):
     root = projection.root / ("tests-" + uuid4().hex)
     root.mkdir()
     files = {"changes.json": json.dumps(changes or {}).encode(), "change.patch": patch}
+    if shared := projection.shared_manifest():
+        files["shared.json"] = json.dumps(shared).encode()
     if check.verifier:
         files["verify.py"] = check.verifier.read_bytes()
     if check.test_timings:

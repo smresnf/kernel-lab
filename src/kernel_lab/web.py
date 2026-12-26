@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, TypeAdapter
 
-from . import context, local_inputs, models, repo, sources, volume_policy
+from . import context, local_inputs, models, repo, sources, storage, volume_policy
 from .config import Goal, Harness, Launch, Minutes, Settings, Strict, state_dir, valid_id
 from .nodes import Monitor
 from .projects import NewProject, Projects, Selection
@@ -96,6 +96,7 @@ def create_app(settings, root, **options):
         with (root / ".lock").open("a") as lock:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             app.state.projects = Projects(settings, root)
+            app.state.storage = storage.Browser(settings.executor)
             app.state.harness = (
                 harnesses.validate_json(harness_file.read_bytes()) if harness_file.is_file() else {}
             )
@@ -103,6 +104,7 @@ def create_app(settings, root, **options):
             try:
                 yield
             finally:
+                await app.state.storage.close()
                 await app.state.lab.close()
 
     app = FastAPI(lifespan=lifespan, openapi_url=None)
@@ -218,6 +220,9 @@ def create_app(settings, root, **options):
                             "target": p.target(alias),
                         }
                         for alias, path in p.resources.items()
+                    }
+                    | {
+                        name: {"shared": ref, "target": p.target(name)} for name, ref in p.shared.items()
                     },
                     "pod_development": p.pod_development,
                     "pod_cpu": p.pod_cpu or settings.pod_cpu,
@@ -245,9 +250,18 @@ def create_app(settings, root, **options):
     def project_options():
         return app.state.projects.options()
 
+    @app.get("/api/storage")
+    async def storage_options():
+        return list((await storage.catalog(settings.executor)).values())
+
+    @app.post("/api/storage/directories")
+    async def directories(values: storage.Browse):
+        return await app.state.storage.browse(values)
+
     async def save_project(key, choice, *, create):
         manager = app.state.projects
         project = await asyncio.to_thread(manager.prepare, choice)
+        await app.state.storage.validate(project)
         if project.inputs and project.inputs.manage_layouts and project.inputs.image_inputs:
             manager.validate(
                 app.state.lab, app.state.harness.get(key), key, choice, project, create=create

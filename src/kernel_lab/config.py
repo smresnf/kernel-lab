@@ -17,6 +17,7 @@ from pydantic import (
     model_validator,
 )
 
+from . import sources
 from .models import Choices, Effort
 
 # OpenSandbox can wait 600 s for scheduling. Leave time for endpoint publication.
@@ -160,17 +161,46 @@ class Repository(Strict):
     purpose: Purpose = ""
 
 
+class SharedDirectory(Strict):
+    """Identity of a registered PVC and a relative directory inside that share."""
+
+    claim: Claim
+    uid: Annotated[str, StringConstraints(pattern=r"^[a-f0-9-]{36}$")]
+    subpath: str = Field(default="", max_length=2048)
+
+    @model_validator(mode="after")
+    def check_path(self):
+        if self.subpath and any(
+            not part
+            or part in (".", "..", ".git", ".ssh", ".gnupg")
+            or re.search(r"[\\:\x00-\x1f\x7f]", part)
+            or len(part.encode("utf-8")) > 255
+            for part in self.subpath.split("/")
+        ):
+            raise ValueError("共享子目录必须是共享根目录内的相对路径")
+        return self
+
+
 class Mount(Strict):
     name: Slug
-    location: Location
+    location: Location | None = None
+    shared: SharedDirectory | None = None
     target: Location
     purpose: Purpose = ""
     use_alias: bool = True
     # A ref identifies a repository. Directories and individual files have no Git revision.
     ref: Ref | None = None
 
+    @model_validator(mode="after")
+    def check_origin(self):
+        if (self.location is None) == (self.shared is None) or (self.shared and self.ref):
+            raise ValueError("请选择唯一的目录来源，仓库不能引用共享卷")
+        return self
+
 
 class Project(Strict):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
     name: str
     repo: Path
     main: Repository | None = None
@@ -192,6 +222,14 @@ class Project(Strict):
         return self.mounts[name].target if name in self.mounts else f"/refs/{name}"
 
     @property
+    def shared(self):
+        return {key: item.shared for key, item in self.mounts.items() if item.shared}
+
+    @property
+    def resource_names(self):
+        return [*self.resources, *self.shared]
+
+    @property
     def reference(self):
         return self.main.ref if self.main else "HEAD"
 
@@ -199,9 +237,11 @@ class Project(Strict):
         lines = [self.brief, "", "本轮工作区（路径均位于沙盒内）"]
         main = self.main.purpose if self.main else ""
         lines.append(f"主仓库 /work · {self.reference} · " + (main or "开发与交付对象"))
-        for name in self.resources:
+        for name in self.resource_names:
             mount = self.mounts.get(name)
             desc = "其他仓库" if mount and mount.ref else "其他目录或文件"
+            if mount and mount.shared:
+                desc = "共享目录（仅在 Pod 内可用）"
             line = f"{desc} {name} · 只读 {self.target(name)}"
             if self.inputs and (alias := self.inputs.aliases.get(name)):
                 line += f" · Pod 内另挂到 {alias}"
@@ -214,6 +254,18 @@ class Project(Strict):
 
     @model_validator(mode="after")
     def validate_paths(self):
+        if self.mounts:
+            sources.check_targets(
+                (self.target(k) for k in self.resource_names), self.inputs.aliases if self.inputs else {}
+            )
+        if self.shared and not self.pod_development:
+            raise ValueError("共享目录需要选择独立 Pod 开发环境")
+        if self.shared.keys() & self.resources.keys() or any(
+            k != m.name for k, m in self.mounts.items()
+        ):
+            raise ValueError("资源名称重复或不匹配")
+        if self.inputs and any(s.claim == self.inputs.claim for s in self.shared.values()):
+            raise ValueError("不能把输入暂存卷作为共享目录")
         if self.pod_development and self.resources and not self.inputs:
             raise ValueError("远程资料挂载需要配置只读 PVC")
         if self.pod_check and not self.inputs:

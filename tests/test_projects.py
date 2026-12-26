@@ -422,3 +422,113 @@ def test_pod_mounts_use_subpaths_and_validate_the_pinned_commit(config, tmp_path
         assert proj.pinned_paths() == {"/vendor/lib/.git/HEAD": digest}
         assert json.loads(proj.manifest(mounts))["refs"] == proj.pinned_paths()
     assert not (tmp_path / "case").exists() and local.read_text() == "updated"
+
+
+def test_registered_subdirectory_browse_save_and_reload(config, tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from kernel_lab import storage, verification
+    from kernel_lab.inputs import Projection, shared_volumes
+
+    root = tmp_path / "runs"
+    ref = dict(claim="kl-models", uid=str(uuid4()), subpath="fixtures/STEP data")
+    share = dict(
+        node="files",
+        share="models",
+        directory="D:\\models",
+        address="10.85.35.7",
+        claim=ref["claim"],
+        uid=ref["uid"],
+    )
+    selected = dict(name="cases", shared=ref, target="/samples/step", purpose="reproduce STEP cases")
+    reads = []
+
+    async def catalog(executor):
+        return {ref["claim"]: share}
+
+    async def query(self, item, **options):
+        reads.append((item.subpath, options))
+        if item.subpath == "gone":
+            raise ValueError("目录不存在")
+        return dict(children=["next"], more=False)
+
+    monkeypatch.setattr(storage, "catalog", catalog)
+    monkeypatch.setattr(storage.Browser, "query", query)
+    with TestClient(create_app(config, root), base_url=LOCAL) as client:
+        assert client.get("/api/storage").json() == [share]
+        assert client.post("/api/storage/directories", json=ref).status_code == 403
+        assert (
+            client.post(
+                "/api/storage/directories", headers=POST, json=ref | {"claim": "lab"}
+            ).status_code
+            == 400
+        )
+        assert not reads
+        assert client.post("/api/storage/directories", headers=POST, json=ref).json()["children"] == [
+            "next"
+        ]
+        for bad in (
+            {"location": "/mnt/host"},
+            {"ref": "HEAD"},
+            {"target": "/work/hide"},
+            {"shared": ref | {"subpath": "gone"}},
+            {"shared": ref | {"claim": "lab"}},
+            {"shared": ref | {"claim": "not-registered"}},
+            {"shared": ref | {"uid": str(uuid4())}},
+        ):
+            assert create(client, resources=[], mounts=[selected | bad]).status_code in {400, 422}
+        assert (
+            create(
+                client,
+                resources=[],
+                mounts=[selected],
+                environment="local",
+                cpu=None,
+                memory_mb=None,
+                seconds=None,
+                parallel_review=False,
+            ).status_code
+            == 400
+        )
+        assert create(client, resources=[], mounts=[selected]).status_code == 201
+        assert reads[-1] == (ref["subpath"], {})
+        assert "D:\\\\" not in (root / "projects.json").read_text()
+    with TestClient(create_app(config, root), base_url=LOCAL) as client:
+        project = client.app.state.lab.settings.projects["test"]
+        saved = client.get("/api/project-options").json()["projects"]["test"]["mounts"][0]
+        assert (
+            saved["location"] is None
+            and saved["shared"] == ref
+            and saved["purpose"] == selected["purpose"]
+        )
+        assert not project.resources and project.resource_names == ["cases"]
+        assert (
+            "/samples/step" in project.instructions() and selected["purpose"] in project.instructions()
+        )
+        assert not sources.pin(project, tmp_path).resources
+        (volume,) = shared_volumes(project)
+        assert volume["pvc"] == {"claimName": ref["claim"], "createIfNotExists": False}
+        assert (
+            volume["readOnly"]
+            and volume["mountPath"] == "/samples/step"
+            and volume["subPath"] == "fixtures/STEP data"
+        )
+        folder = root / "private"
+        folder.mkdir()
+        base = folder / "base"
+        mounts = repo.prepare(project.repo, base, repo.revision(project.repo))
+        with closing(Projection(project, folder, base, mounts)) as proj:
+            volumes = proj.verification(base, "baseline")
+            assert volumes[-1] == volume
+            assert "shared" not in json.loads(proj.manifest([]))
+            expected = dict(
+                cases=dict(target="/samples/step", subpath=ref["subpath"], claim=ref["claim"])
+            )
+            assert json.loads(proj.manifest(volumes))["shared"] == expected
+            tests, _, hashes = verification.stage(proj, volumes, project.pod_check, {}, b"", None, None)
+            assert json.loads((tests / "shared.json").read_bytes()) == expected
+            assert "/tests/shared.json" in hashes
+        assert client.get("/api/projects").json()["projects"][-1]["resources"]["cases"]["shared"] == ref
+        share["uid"] = str(uuid4())
+        with pytest.raises(ValueError, match="共享目录"):
+            asyncio.run(storage.authorize(config.executor, project.shared.values()))

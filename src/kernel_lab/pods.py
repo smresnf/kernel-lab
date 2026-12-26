@@ -331,6 +331,18 @@ uname -n | tee .git/lab-id /out/.lab-id
         raise RuntimeError("沙箱主机名与 K8s Pod 不符")
     identity["revision"] = sha
     identity["tree"] = await run(box, "git rev-parse HEAD^{tree}")
+    if volumes and not projection:
+        paths = [v["mountPath"] for v in volumes]
+        await run(
+            box,
+            f"""python3 -I - <<'PY'
+import os
+for path in {paths!r}:
+    if not os.path.isdir(path) or not os.statvfs(path).f_flag & os.ST_RDONLY:
+        raise RuntimeError("Expected a read-only directory")
+PY""",
+        )
+        identity["inputs"] = dict(paths=paths, readonly=True)
     if projection:
         await run(box, "python3 - <<'PY'\n" + VERIFY + "\nPY", seconds=300)
         identity["inputs"] = projection.summary(volumes)
