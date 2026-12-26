@@ -5,3 +5,4 @@ recursive-include deploy *.conf *.caddy *.service *.sh *Dockerfile
 recursive-include deploy/k3s *.yaml *.txt *.py *.md cri-containerd.apparmor.d LICENSE.containerd
 recursive-include examples *.toml *.py *.hpp *.cpp *.md
 recursive-include examples/zmproject *.sh *.yaml *Dockerfile
+recursive-include baseline *.md *.sh *.py *.service *.timer *.yaml

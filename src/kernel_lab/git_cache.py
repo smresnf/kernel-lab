@@ -7,7 +7,7 @@ import tempfile
 import time
 from pathlib import Path, PurePosixPath
 
-from . import oci, repo
+from . import baseline, oci, repo
 
 # Compact occasionally, before the storage driver's layer limit is approached.
 MAX_LAYERS = 48
@@ -17,6 +17,8 @@ def layout(projection, developer):
     name, mounts = oci.layout(projection)
     mounts = [m for m in mounts if m["mountPath"] != "/work"]
     options = dict(developer=developer, files={}, directories=[])
+    if projection.inputs.baseline:
+        options["build_baseline"] = True
     for key, dest in projection.inputs.aliases.items():
         if dest.startswith("/work/"):
             path = dest.removeprefix("/work/")
@@ -189,6 +191,7 @@ async def snapshot(projection, volumes, label, receipt, archive, node):
         if projection.ref_hashes:
             digest = await with_refs(projection, digest, archive)
             info["ref_sha256"] = projection.ref_hashes
+        build = await baseline.resolve(projection, label) if projection.inputs.baseline else None
     reference = channel.reader + "@" + digest
     if receipt is not None:
         receipt["local_inputs"] = dict(
@@ -197,6 +200,8 @@ async def snapshot(projection, volumes, label, receipt, archive, node):
             cache_sha256=channel.cache_sha256,
             seconds=round(time.monotonic() - start, 3),
         )
+        if projection.inputs.baseline:
+            receipt["local_inputs"]["build_image"] = build.reference if build else None
     return oci.ImageInputs(
         oci.shared_volumes(projection, volumes),
         mounts,
@@ -204,6 +209,7 @@ async def snapshot(projection, volumes, label, receipt, archive, node):
         reference,
         projection.revisions[label],
         node,
+        build=build,
         baseline=projection.revisions["baseline"]
         if any(m["mountPath"] == "/base" for m in mounts)
         else "",

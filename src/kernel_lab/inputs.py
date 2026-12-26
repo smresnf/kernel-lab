@@ -100,6 +100,7 @@ class Projection:
             self.freeze_refs(directory)
         self.publish_lock = asyncio.Lock()
         self.git_images = {}
+        self.build_profile = None
         self.source_slots = {}
         self.source_uploads = Counter()
         self.active_nodes = Counter()

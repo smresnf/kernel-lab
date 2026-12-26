@@ -102,7 +102,16 @@ class ImageCache(ImageRepository):
 Claim = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{0,62}$")]
 
 
+class BuildBaseline(Strict):
+    script: Slug
+    new_sources: list[Annotated[str, StringConstraints(pattern=r"^\.[a-zA-Z0-9_+-]+$")]] = []
+    targets: list[Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_./+-]+$")]] = Field(
+        min_length=1
+    )
+
+
 class PodInputs(Strict):
+    baseline: BuildBaseline | None = None
     exports: dict[Slug, Path] = {}
     # A dedicated PVC exposes exactly the export root, never the staging share.
     export_claims: dict[Slug, Claim] = {}
@@ -308,6 +317,16 @@ class Project(Strict):
                 and set(self.inputs.frozen_refs) <= self.resources.keys()
             ):
                 raise ValueError("固定资料需要 Git 镜像缓存和已授权的文件")
+            if recipe := self.inputs.baseline:
+                if not (
+                    self.inputs.image_inputs
+                    and self.inputs.image_inputs.git_cache
+                    and recipe.script in self.inputs.frozen_refs
+                    and self.pod_check
+                    and self.inputs.image == self.pod_check.image
+                    and re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", self.inputs.image)
+                ):
+                    raise ValueError("基线构建需要 Git 缓存、固定构建脚本和相同的摘要固定镜像")
             if self.inputs.ccache_ref and not self.pod_check:
                 raise ValueError("编译缓存需要非特权 Pod 快照验收")
             if channel := self.inputs.image_inputs:
@@ -394,6 +413,7 @@ class Settings(Strict):
             or not self.executor
             or self.default_inputs.node_cache
             or self.default_inputs.aliases
+            or self.default_inputs.baseline
             or self.default_inputs.ccache_ref
             or self.default_inputs.frozen_refs
             or self.default_inputs.image_inputs

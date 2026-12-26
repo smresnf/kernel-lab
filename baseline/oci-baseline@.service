@@ -1,0 +1,9 @@
+[Unit]
+Description=Publish OCI build baselines for %i
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.local/share/oci-baseline/publish.py %h/.config/oci-baseline/%i.json
+TimeoutStartSec=infinity
+UMask=0077
+NoNewPrivileges=true

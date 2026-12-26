@@ -17,6 +17,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import ccache, feedback, local_inputs, pods, repo, sandbox, timings
+from .baseline import restore_command
 from .oci import ImageInputs
 
 
@@ -37,6 +38,7 @@ def build_key(check, volumes, hashes, base_sha, revision):
         revision,
         volumes.reference,
         volumes.layout_id,
+        volumes.build.reference if volumes.build else None,
         check.model_dump(mode="json"),
         inputs,
     ]
@@ -234,7 +236,8 @@ class ReviewTeam:
     """A read-only snapshot for one submission. No agent runs in the builder."""
 
     async def publish(self, settings, check, box, volumes, root, result):
-        self.settings, self.check, self.volumes = settings, check, volumes
+        self.settings, self.check = settings, check
+        self.volumes = replace(volumes, build=None) if isinstance(volumes, ImageInputs) else volumes
         info = result["executor"]
         self.revision, self.baseline = info["revision"], info["baseline"]
         self.hashes = info["input_sha256"].copy()
@@ -394,6 +397,8 @@ async def run(
             )
             if workspace:
                 options["workspace"] = workspace
+        if isinstance(volumes, ImageInputs) and (not check or (workspace and workspace.prior)):
+            volumes = replace(volumes, build=None)
         try:
             box = await stack.enter_async_context(
                 pods.allocate(settings, ttl, volumes, role="review", **options)
@@ -405,6 +410,10 @@ async def run(
                 on_start(info)
             await prepare_inputs(executor, info, volumes, check, hashes)
             info.update(baseline=base_sha)
+            if isinstance(volumes, ImageInputs) and volumes.build:
+                artifact = volumes.build
+                receipt = await checked(executor, pod, restore_command(artifact, "review"), seconds=180)
+                info["baseline_build"] = dict(reference=artifact.reference, **json.loads(receipt))
         except Exception as exc:
             raise EnvironmentStartError(str(exc)) from exc
         if not check:

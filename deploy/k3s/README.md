@@ -200,7 +200,7 @@ unset KERNEL_LAB_REQUIRED_NODES
 ```
 
 - `KERNEL_LAB_REQUIRED_NODES=lab-server,lab-worker-2,lab-worker-3 bash deploy/k3s/verify.sh --benchmark "$SHA"` 依次在指定节点使用已启用的 Git 缓存或 local-path 对相同提交运行配置的基线检查。可用 `KERNEL_LAB_SUITE` 指定附加套件，用 `KERNEL_LAB_EXPECT_EXIT` 指定预期退出码，默认为 0。每个节点保留单独的 receipt.json，包含 Pod UID、资源请求与上限、镜像、归档与检查脚本摘要、退出码、完整输出和分段耗时。比较总耗时用 including_cleanup，包含本次源码准备、验收作业和结果回收。固定资料预热和公共基线准备另计。在同一版本上再次运行，核对 local_inputs.cache_hit、bytes、镜像摘要或 source_claim 与 Pod UID。已有命中时不应清空工作卷来制造首次样本。
-- `KERNEL_LAB_REQUIRED_NODES=lab-server,lab-worker-2,lab-worker-3 KERNEL_LAB_CHECKOUTS=4 KERNEL_LAB_LOCAL_INPUTS="$conf/config.toml" .venv/bin/pytest -q -s tests/test_local_inputs.py::test_concurrent_project_checkouts` 并发准备四个开发 Pod，核对真实落点、cgroup 配额、只读约束、Git 状态、子模块、LFS、模型读取和空补丁。不调用模型。
+- `KERNEL_LAB_PROJECT=zm KERNEL_LAB_REQUIRED_NODES=lab-server,lab-worker-2,lab-worker-3 KERNEL_LAB_CHECKOUTS=4 KERNEL_LAB_LOCAL_INPUTS="$conf/config.toml" .venv/bin/pytest -q -s tests/test_local_inputs.py::test_concurrent_project_checkouts` 并发准备四个开发 Pod，核对真实落点、cgroup 配额、只读约束、Git 状态、子模块、LFS、模型读取和空补丁。面板保存过挂载选择的项目还需设置 `KERNEL_LAB_RUNS="$HOME/.local/share/kernel-lab/runs"`，使检查使用同一套挂载策略。不调用模型。
 - `bash deploy/k3s/verify.sh --smoke` 对当前可用节点检查执行器、示例程序、所选项目的只读输入和原版 Pod 构建。不会启动模型。
 - `bash deploy/k3s/verify.sh` 要求 lab-worker-2 和 lab-worker-3 均已就绪。实测两个不同节点上的独立工作区、断连隔离、并发编译和 Pod 示例反例。可用 `KERNEL_LAB_REQUIRED_NODES` 指定其他两台需要核实的节点。此变量只检查实际调度结果。
 - `bash deploy/k3s/verify.sh <已结束的双开发实验ID>` 继续从原提交和目标启动一次全新的真实实验。沿用原实验的整轮总时限或不限时设置，旧版的两项时限合并计算。核对两个节点、两条开发线程、并行时段、提交哈希、基线和候选的独立 验收作业及最终评审。

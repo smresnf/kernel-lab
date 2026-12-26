@@ -1,0 +1,10 @@
+[Unit]
+Description=Check configured Git refs for %i
+
+[Timer]
+OnStartupSec=5s
+OnUnitInactiveSec=20s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

@@ -11,6 +11,7 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 
+from .baseline import restore_command
 from .config import POD_START_SECONDS
 from .inputs import VERIFY
 from .oci import CHECKOUT, ImageInputs
@@ -320,6 +321,7 @@ async def prepare(
     project=None,
 ):
     baseline = baseline or sha
+    build = volumes.build if isinstance(volumes, ImageInputs) else None
     if isinstance(volumes, ImageInputs):
         if volumes.revision != baseline:
             raise RuntimeError("开发镜像与基线不符")
@@ -416,6 +418,9 @@ PY""",
             )[-2000:]
         if projection.inputs.hooks:
             await run(box, "git config core.hooksPath " + shlex.quote(projection.inputs.hooks))
+    if build and not previous:
+        receipt = await run(box, restore_command(build, "developer"), seconds=180)
+        identity["baseline_build"] = dict(reference=build.reference, **json.loads(receipt))
     await run(box, executor_command(token), background=True)
     await run(box, WAIT_EXECUTOR)
 

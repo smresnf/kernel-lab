@@ -25,6 +25,7 @@ RESERVED = tuple(
         "/kl-base",
         "/kl-ccache",
         "/kl-build",
+        "/kl-baseline",
         "/proc",
         "/sys",
         "/dev",

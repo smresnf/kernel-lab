@@ -11,6 +11,8 @@ from uuid import uuid4
 
 VOLUME = "kernel-lab-snapshot"
 CHECKOUT = "kernel-lab-checkout"
+BUILD = "oci-build-baseline"
+BUILD_MOUNT = dict(name=BUILD, mountPath="/kl-baseline", readOnly=True)
 DIGEST = re.compile("sha256:[0-9a-f]{64}")
 
 
@@ -43,6 +45,13 @@ def layout(projection):
 
 
 @dataclass(frozen=True)
+class BuildArtifact:
+    reference: str
+    revision: str
+    profile: str
+
+
+@dataclass(frozen=True)
 class ImageInputs:
     shared: list
     mounts: list
@@ -51,6 +60,7 @@ class ImageInputs:
     revision: str = ""
     node: str | None = None
     baseline: str = ""
+    build: BuildArtifact | None = None
 
     def labels(self):
         digest = self.reference.split("@sha256:")[1]
@@ -62,14 +72,24 @@ class ImageInputs:
             labels.update({"kl-base-a": self.baseline[:32], "kl-base-b": self.baseline[32:]})
         if self.node:
             labels["kl-node"] = self.node
+        if self.build:
+            digest = self.build.reference.split("@sha256:")[1]
+            labels.update({"kl-build-a": digest[:32], "kl-build-b": digest[32:]})
         return labels
 
     def verify(self, spec, private=()):
         from .pods import verify_volumes
 
         verify_volumes(spec, self.shared, private, initialize=bool(self.revision and not self.baseline))
-        expected = {"name": VOLUME, "image": {"reference": self.reference, "pullPolicy": "IfNotPresent"}}
-        if [v for v in spec["volumes"] if v.get("image")] != [expected]:
+        images = {VOLUME: self.reference}
+        if self.build:
+            if self.build.revision != (self.baseline or self.revision):
+                raise RuntimeError("构建基线与源码基线不符")
+            images[BUILD] = self.build.reference
+        expected = [
+            dict(name=k, image=dict(reference=v, pullPolicy="IfNotPresent")) for k, v in images.items()
+        ]
+        if [v for v in spec["volumes"] if v.get("image")] != expected:
             raise RuntimeError("验收镜像卷与输入摘要不符")
         if self.revision:
             if self.node and self.node != spec["nodeName"]:
@@ -81,6 +101,12 @@ class ImageInputs:
             if len(helpers) != 1 or helpers[0]["args"][1:] != revisions:
                 raise RuntimeError("检出提交与指定版本不符")
         for c in spec["containers"] + spec.get("initContainers", []):
+            build = [m for m in c.get("volumeMounts", []) if m["name"] == BUILD]
+            uses_build = self.build and (
+                c["name"] == "sandbox" or c["name"] == CHECKOUT and self.baseline
+            )
+            if build != ([BUILD_MOUNT] if uses_build else []):
+                raise RuntimeError("构建基线挂载位置或权限不符")
             actual = [m for m in c.get("volumeMounts", []) if m["name"] in (VOLUME, CHECKOUT)]
             wanted = self.mounts if c["name"] == "sandbox" else []
             if self.revision and c["name"] == CHECKOUT:

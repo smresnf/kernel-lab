@@ -21,6 +21,7 @@ import pytest
 from kernel_lab import local_inputs, pods, repo
 from kernel_lab.config import POD_START_SECONDS, CacheRelease, PodInputs, Project, Settings
 from kernel_lab.inputs import Projection
+from kernel_lab.projects import Projects
 from kernel_lab.runtime import Lab
 
 DIGEST = "a" * 64
@@ -360,8 +361,11 @@ def test_stage_always_releases_temporary_claim(tmp_path, monkeypatch, failure):
 @pytest.mark.skipif(not os.getenv("KERNEL_LAB_LOCAL_INPUTS"), reason="Needs provisioned K3s workers")
 def test_concurrent_project_checkouts():
     settings = Settings.load(Path(os.environ["KERNEL_LAB_LOCAL_INPUTS"]))
+    if history := os.getenv("KERNEL_LAB_RUNS"):
+        # Use the same saved mount selection as the published admission policy.
+        settings = Projects(settings, Path(history)).settings
     project = settings.source(os.environ["KERNEL_LAB_PROJECT"])
-    settings.executor.image = project.inputs.image
+    settings = settings.development_settings(project)
     sha = repo.revision(project.repo)
     required = set(os.environ["KERNEL_LAB_REQUIRED_NODES"].split(","))
     count = int(os.getenv("KERNEL_LAB_CHECKOUTS", str(len(required))))

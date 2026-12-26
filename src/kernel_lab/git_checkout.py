@@ -1,5 +1,6 @@
 """Trusted init container. The sandbox never sees the bare repository or its history."""
 
+import hashlib
 import json
 import os
 import shutil
@@ -7,6 +8,56 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+
+def source_times(root, files):
+    """Restore timestamps only on regular files with matching contents and mode."""
+    count = 0
+    for name, (digest, mode, stamp) in files.items():
+        path = root / name
+        if not path.is_relative_to(root) or path.resolve() != path or not path.is_file():
+            continue
+        st = path.stat()
+        if (st.st_mode & 0o111) != (mode & 0o111):
+            continue
+        with path.open("rb") as f:
+            if hashlib.file_digest(f, "sha256").hexdigest() != digest:
+                continue
+        os.utime(path, (stamp, stamp), follow_symlinks=False)
+        count += 1
+    return count
+
+
+def metadata(directory, revision):
+    if not os.statvfs(directory).f_flag & os.ST_RDONLY:
+        raise RuntimeError("Writable build baseline")
+    data = json.loads((directory / "baseline.json").read_bytes())
+    if data["revision"] != revision:
+        raise RuntimeError("Build baseline revision mismatch")
+    return data
+
+
+def restore(directory, revision, profile, developer):
+    start = time.monotonic()
+    data = metadata(directory, revision)
+    if data["profile"] != profile:
+        raise RuntimeError("Incompatible build inputs")
+    tar = directory / "build.tar"
+    with tar.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != data["sha256"]:
+            raise RuntimeError("Build archive checksum mismatch")
+    count = source_times(Path("/work"), data["files"]) if developer else None
+    dest = Path("/out/build")
+    dest.mkdir()
+    # Preserve nanosecond timestamps from the native Ninja dependency database.
+    subprocess.run(["tar", "--no-same-owner", "-xf", tar, "-C", dest], check=True)
+    return dict(
+        revision=revision,
+        profile=profile,
+        sha256=data["sha256"],
+        restored_times=count,
+        seconds=round(time.monotonic() - start, 4),
+    )
 
 
 def initialize(root, parents):
@@ -59,6 +110,9 @@ def checkout(image, stage, options, revision, baseline=None):
             )
     else:
         subprocess.run([*git, "read-tree", "--reset", "-u", head], env=env, check=True)
+        seed = Path("/kl-baseline")
+        if options.get("build_baseline") and seed.is_mount():
+            source_times(work, metadata(seed, baseline)["files"])
         if baseline:
             # Candidate layers inherit the pinned baseline's objects. Never expose the bare repo.
             base = stage / "base"
@@ -92,6 +146,13 @@ def checkout(image, stage, options, revision, baseline=None):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--restore":
+        print(
+            json.dumps(
+                restore(Path("/kl-baseline"), sys.argv[2], sys.argv[3], sys.argv[4] == "developer")
+            )
+        )
+        raise SystemExit()
     report = checkout(Path("/snapshot"), Path("/stage"), json.loads(sys.argv[1]), *sys.argv[2:])
     print(json.dumps(report))
     Path("/stage/revision").write_text(report["sha"] + "\n")

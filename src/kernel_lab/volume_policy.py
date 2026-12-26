@@ -8,6 +8,8 @@ from pathlib import Path
 from . import git_cache, git_checkout, oci, repo
 from .inputs import Projection
 
+HAS_BUILD = "('kl-build-a' in object.metadata.labels && 'kl-build-b' in object.metadata.labels)"
+
 
 def cel_map(fields, **expressions):
     values = {k: cel(v) for k, v in fields.items()} | expressions
@@ -46,6 +48,8 @@ def git_patches(projection, path, options):
     args = cel(json.dumps(options, ensure_ascii=False))
     base = "" if options["developer"] else f",string({labels}['kl-base-a'] + {labels}['kl-base-b'])"
     mounts = cel(oci.init_mounts())
+    if options.get("build_baseline") and not options["developer"]:
+        mounts += f" + ({HAS_BUILD} ? {cel([oci.BUILD_MOUNT])} : [])"
     if options["developer"]:
         # Match the private /work PVC by its actual OpenSandbox volume name.
         mounts += (
@@ -105,6 +109,18 @@ def policy(projection, developer=False, namespace="opensandbox"):
     if projection.git_cache:
         extra, selector = git_patches(projection, path, options)
         patches.extend(extra)
+        if options.get("build_baseline"):
+            artifact = (
+                f"{source} + object.metadata.labels['kl-build-a'] + object.metadata.labels['kl-build-b']"
+            )
+            spec = cel_map(
+                dict(name=oci.BUILD), image=cel_map(dict(pullPolicy="IfNotPresent"), reference=artifact)
+            )
+            selector += (
+                f" + ({HAS_BUILD} ? [JSONPatch{{op:'add',path:'{path}/volumes/-',value:{spec}}},"
+                f"JSONPatch{{op:'add',path:'{path}/containers/' + string(variables.index) + "
+                f"'/volumeMounts/-',value:{cel(oci.BUILD_MOUNT)}}}] : [])"
+            )
     variables = [
         dict(name="pod", expression="object.spec.template.spec"),
         dict(name="index", expression="variables.pod.containers.map(c,c.name).indexOf('sandbox')"),
