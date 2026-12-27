@@ -49,18 +49,31 @@ def lead_tools():
     mcp.remove_tool("parallel")
 
     @mcp.tool()
-    async def dispatch(goal: str, sources: list[str] | None = None) -> dict:
+    async def dispatch(
+        goal: str, sources: list[str] | None = None, reason: str = "", stop_when: str = ""
+    ) -> dict:
         """Start an independent task with optional accepted patches in /out/d1.patch etc.
         Supplying the same source versions in any order includes their joint rejection reports and files.
         """
-        return await call(kind="dispatch", goal=goal, sources=sources or [])
+        return await call(
+            kind="dispatch", goal=goal, sources=sources or [], reason=reason, stop_when=stop_when
+        )
 
     @mcp.tool()
-    async def retry(task: str, direction: str = "") -> dict:
+    async def redesign(task: str, reason: str, stop_when: str) -> dict:
+        """Give an exact rejected version's goal and counterexamples to a fresh developer.
+        Starts from the round baseline without the old patch or thread. Record why and when to stop.
+        """
+        return await call(kind="dispatch", redesign_from=task, reason=reason, stop_when=stop_when)
+
+    @mcp.tool()
+    async def retry(task: str, direction: str = "", reason: str = "", stop_when: str = "") -> dict:
         """Resume the original thread for one revision and review. Use an exact unfinished or rejected ID.
         Optionally suggest a direction to the developer without changing the acceptance goal.
         """
-        return await call(kind="retry", task=task, direction=direction)
+        return await call(
+            kind="retry", task=task, direction=direction, reason=reason, stop_when=stop_when
+        )
 
     @mcp.tool(name="list")
     async def tasks() -> dict:

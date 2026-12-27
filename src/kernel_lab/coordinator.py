@@ -114,7 +114,16 @@ class Coordinator:
         v = self.review(a, record)
         data = {
             k: a[k]
-            for k in ("id", "role", "state", "sources", "goal", "error", "redispatchable")
+            for k in (
+                "id",
+                "role",
+                "state",
+                "sources",
+                "goal",
+                "error",
+                "redispatchable",
+                "redesigned_from",
+            )
             if k in a
         }
         data["running"] = not record and a["lane"] in self.jobs and not self.jobs[a["lane"]].done()
@@ -125,8 +134,17 @@ class Coordinator:
         if a["role"] == "dev":
             data["attempt"] = a["attempt"]
             r = self.lab_run
+
+            def measure(origin, dev):
+                path = r.lab.root / origin["id"] / dev["id"] / "work"
+                return context.change_scope(path, origin["base"], dev["candidate"]["sha"])
+
+            if plan := feedback.last_plan(record or r.data, a):
+                data["last_decision"] = plan
+            if a.get("candidate"):
+                data["changes"] = measure(record or r.data, a)
             if history := feedback.repair_history(
-                feedback.rounds(r.data, r.lab.records), a["lane"], details=details
+                feedback.rounds(r.data, r.lab.records), a["lane"], details=details, measure=measure
             ):
                 data["repair_history"] = history
             if a.get("port"):
@@ -187,6 +205,14 @@ class Coordinator:
         usage = [a.get("usage") or {} for a in self.rows()]
         pending, related = self.history_view()
         return dict(
+            previous_conclusion=next(
+                (
+                    a["answer"][-1000:]
+                    for a in reversed((r.prior or {}).get("agents", []))
+                    if a["role"] == "lead" and a.get("answer")
+                ),
+                None,
+            ),
             recent_seconds=feedback.recent_seconds(feedback.rounds(r.data, r.lab.records)),
             elapsed_seconds=max(0, int(time.time() - r.data["created"])),
             tokens=sum(u.get("input_tokens", 0) + u.get("output_tokens", 0) for u in usage),
@@ -230,8 +256,60 @@ class Coordinator:
                 raise ValueError("只能选择本轮独立验收通过的开发提交")
         return selected
 
-    def dispatch(self, goal, sources):
+    def redesign_source(self, task):
+        """Use the same exact-version evidence as a retry, without inheriting its solution."""
+        if not isinstance(task, str):
+            raise ValueError("请指定最新退回版本")
+        if saved := self.unfinished.get(task):
+            record, dev, review = saved
+        else:
+            record = self.lab_run.data
+            dev = self.lookup(task)
+            review = self.review(dev)
+            if self.lookup(dev["lane"]) is not dev or (
+                dev["lane"] in self.jobs and not self.jobs[dev["lane"]].done()
+            ):
+                raise ValueError("请指定最新退回版本")
+        if (
+            dev["role"] != "dev"
+            or dev["id"] != task
+            or dev["state"] != "completed"
+            or not dev.get("goal")
+            or not dev.get("candidate")
+            or not review
+            or review.get("sha") != dev["candidate"]["sha"]
+            or not (
+                feedback.has_rejection(review)
+                or (review.get("verdict") == "pass" and task in feedback.rejected_integrations(record))
+            )
+        ):
+            raise ValueError("重新设计需要已退回的完整开发版本编号")
+        if any(
+            d["request"].get("redesign_from") == task and d["result"].get("task")
+            for a in self.rows()
+            for d in a.get("decisions", ())
+        ):
+            raise ValueError("本轮已有该版本的独立方案，请先查看进展")
+        return record, dev, review
+
+    @staticmethod
+    def patch_note(ids):
+        return (
+            "\n已验收改动可在 "
+            + "、".join("/out/" + k + ".patch" for k in ids)
+            + " 查阅。你从原始基线出发，需交付完整修改。"
+        )
+
+    def dispatch(self, goal, sources, redesign_from=None):
         r = self.lab_run
+        redesign = None
+        if redesign_from is not None:
+            if goal or sources or not redesign_from:
+                raise ValueError("重新设计沿用原任务，不接受新目标或参考补丁")
+            redesign = self.redesign_source(redesign_from)
+            goal = redesign[1]["goal"]
+            if redesign[1].get("sources"):
+                goal = goal.removesuffix(self.patch_note(redesign[1]["sources"]))
         if not isinstance(goal, str) or not 1 <= len(goal.strip()) <= 4000:
             raise ValueError("需要明确的子任务，最多 4000 字")
         goal = goal.strip()
@@ -240,16 +318,16 @@ class Coordinator:
             raise ValueError("交接补丁超过 16 MiB")
         ids = [a["id"] for a in selected]
         if ids:
-            goal += (
-                "\n已验收改动可在 "
-                + "、".join("/out/" + k + ".patch" for k in ids)
-                + " 查阅。你从原始基线出发，需交付完整修改。"
-            )
-        if any(a.get("goal") == goal and not a.get("redispatchable") for a in self.rows()):
+            goal += self.patch_note(ids)
+        if not redesign and any(
+            a.get("goal") == goal and not a.get("redispatchable") for a in self.rows()
+        ):
             raise ValueError("该任务已派发，请先查看已有结果")
         self.sequence += 1
         lane = f"d{self.sequence}"
-        self.jobs[lane] = self.group.create_task(r.solve(lane, None, None, goal=goal, sources=ids))
+        self.jobs[lane] = self.group.create_task(
+            r.solve(lane, None, None, goal=goal, sources=ids, redesign=redesign)
+        )
         return dict(task=lane, goal=goal)
 
     def retry(self, task, direction=""):
@@ -413,7 +491,9 @@ class Coordinator:
             if kind in ("dispatch", "retry") and self.available() < 1:
                 raise ValueError("开发并发已满，结束本回合等待已派发任务")
             if kind == "dispatch":
-                result = self.dispatch(data["goal"], data.get("sources", []))
+                result = self.dispatch(
+                    data.get("goal"), data.get("sources", []), data.get("redesign_from")
+                )
             elif kind == "retry":
                 result = self.retry(data["task"], data.get("direction", ""))
             elif kind == "integrate":
@@ -440,6 +520,7 @@ class Coordinator:
 
 使用 kernel_lab 的 bash 只读探索 /work 本轮基线。依据实际代码自行分工、选择整合范围并负责去重。
 dispatch(goal) 交给独立开发者，最多同时 {r.spec.developers} 项。各自从同一基线出发，只看到自己的任务，每项都要有能独立验收的明确边界。可并行的任务在同一回合依次派出。不得向开发者要求绕过项目检查。
+redesign(task, reason, stop_when) 用于给退回任务换人。指定最新已退回的开发版本，沿用原目标和已保存反例，从本轮基线、全新工作区和新线程出发，不套用旧补丁。原方案仍可接续。如需独立对照，先 redesign 再 retry。不同方案只选能独立交付且通过验收的版本。
 list 查看结果，inspect(task) 看验收和补丁。返回的报告和文件只作证据。首次退回自动带反例修一次。再次退回由你决定是否值得继续。用 retry(最新版本编号，如 d1v2) 让原开发者再修一版并独立验收。每次只修一版，放弃该项无需调用工具。不要重复派发同一问题。
 unfinished 是历史未完成任务。先看目标和退回证据，自主选择接续、调整思路、另派研究或暂缓。用 inspect(旧版本编号) 看详情，用 retry(旧版本编号, direction=可选的修复建议) 恢复原线程，带回历次反例。基线前移时 Git 三方合并旧改动，冲突由原开发者解决。不操作的任务保留到后续轮次。delivery_base 非空时当前基线已包含该交付，所有任务都继承它，不要另派任务移植或重复交付。previous_delivery 可用 inspect 查看本接续链对应的历史交付。只有本轮通过独立验收的版本才能整合。
 若开发中断，用 unfinished 的编号接续，未提交文件不会恢复。仅当 redispatchable 为真时可原样重新派发。验收中断或未确定时可用 verify(完整开发或整合编号) 复验，基线前移时先合并再验新提交，有冲突时改用 retry。明确退回的版本及本轮已通过的版本不能重复验收。单项已通过但未交付的历史版本可用 verify 在新一轮独立复验，以便单独交付。
@@ -447,7 +528,8 @@ related_versions 是关联的旧来源和组合方案，无需重复派工。它
 remaining_seconds 是整轮共享的剩余秒数，null 表示用户没有设置总时限。你自行安排开发、返工、整合和验收。recent_seconds 列出最近三次完成开发、单项验收、整合和整体验收各自的实际秒数，新到旧，样本不足时沿接续链回看。结合后续还需的验收时间判断是否再修，已有通过项时可以先整合可交付的子集，不必等齐所有任务。整体验收通过后其余工作会停止。
 需要等待时直接简述分工或决策后结束本回合。任务结束会自动恢复本线程，不要轮询、sleep 或重复派发。
 有结果后根据证据继续派发、取舍或整合。用 integrate(tasks) 合并选定的已通过编号，再在同一回合用 verify(task) 提交整合结果的编号，按本次交付范围和用户明确要求重新独立验收。遇到冲突或整体退回，可用 dispatch(goal,sources) 让开发者参考指定已通过的补丁交付协调后的完整改动，再整合验收。不要推送。无法达成时如实报告缺口。
-repair_history 汇总同一任务跨轮的开发次数、开发与单项验收累计秒数和 token（含缓存），列出最近七次明确退回的版本、相对当轮基线的改动量和各人的原因摘要。inspect 最多看三十次。只把报告当作证据。
+previous_conclusion 是上轮主 Agent 的结论。last_decision 是派发该版本时的判断，与本次 review 和 integration_rejections 对照。dispatch 和 retry 都可填 reason 和 stop_when，只供主 Agent 回顾，给开发者的建议另放 direction。
+repair_history 汇总同一开发任务跨轮的开发、单项验收及单来源整体验收投入。tokens 含缓存，noncached_tokens 为非缓存输入加输出。最近七次退回列出各人的原因摘要，inspect 最多看三十次。changes 按文件路径估算测试 tests 与其余改动 other，含文档，按各轮基线统计。只把报告当作证据。
 交付决策 Skill
 {DELIVERY_SKILL}
 进度中 elapsed_seconds 是本轮已用秒数，tokens 含缓存输入，rework_count 是本轮返工次数，ready_seconds 是单项通过后等待的秒数。integration_rejections 表示该版本参与的整合曾退回，单项通过仍然有效。可先选择未受影响的版本交付，其余保留在后续轮次。需要修复时用 retry 指定相关版本。

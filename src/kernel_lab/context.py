@@ -2,12 +2,51 @@
 
 import hashlib
 import json
+import re
+import subprocess
+from functools import lru_cache
 from pathlib import Path
 
 from . import models, repo
 
 DOCUMENTS = ("AGENTS.md", "AGENTS.override.md", ".codex/AGENTS.md", ".codex/AGENTS.override.md")
 MAX_DOC = 512 * 1024
+
+
+@lru_cache(maxsize=256)
+def change_scope(work, base, sha):
+    """Approximate test vs other churn for the lead. Never used for test selection."""
+    try:
+        raw = repo.git(
+            work,
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--numstat",
+            "-z",
+            base,
+            sha,
+            "--",
+        )
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
+        return None
+    counts = {k: dict(files=0, added=0, removed=0) for k in ("tests", "other")}
+    for entry in raw.split("\0"):
+        if not entry:
+            continue
+        added, removed, path = entry.split("\t", 2)
+        parts = path.lower().split("/")
+        test = bool(
+            {"test", "tests", "__tests__", "spec", "specs"}.intersection(parts[:-1])
+            or re.search(r"(^|[_.-])(test|spec)([_.-]|$)", parts[-1])
+        )
+        fields = counts["tests" if test else "other"]
+        fields["files"] += 1
+        if added != "-":
+            fields["added"] += int(added)
+            fields["removed"] += int(removed)
+    return counts
 
 
 def sha(data):

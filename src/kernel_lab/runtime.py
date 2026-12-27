@@ -601,9 +601,14 @@ class Run:
             history.append(evidence)
         return history
 
-    def prepare_development(self, row, dev, review, previous):
+    def prepare_development(self, row, dev, review, previous, *, redesign=None):
         """Restore a private development checkout and its evidence from the same attempt."""
         parent = self.base
+        if redesign:
+            previous, dev, review = redesign
+            row["redesigned_from"] = dict(run=previous["id"], task=dev["id"])
+        elif dev and dev.get("redesigned_from"):
+            row["redesigned_from"] = dev["redesigned_from"]
         refs = list(dev.get("feedback", [])) if dev else []
         history = self.history[row["lane"]]
         if dev and not history:
@@ -633,17 +638,11 @@ class Run:
                 append_rejection(self.lab.root / record["id"], combined)
         if dev:
             origin = self.lab.root / previous["id"] if previous else self.directory
-            if previous:
-                row["continued_task"] = dict(run=origin.name, task=dev["id"])
-            if dev.get("sources"):
-                row["sources_run"] = dev.get("sources_run", origin.name)
             if dev.get("candidate"):
-                parent = origin / dev["id"] / "work"
+                original = origin / dev["id"] / "work"
                 sha = dev["candidate"]["sha"]
-                if repo.revision(parent) != sha or (review and review.get("sha", sha) != sha):
+                if repo.revision(original) != sha or (review and review.get("sha", sha) != sha):
                     raise ValueError("退回版本与 Git 提交不一致")
-            elif not previous:
-                parent = self.parents[dev["id"]]
             # A passed single task keeps its own Git parent and thread. The joint
             # rejection belongs to the merged SHA, never to its individual parent.
             if review and review.get("verdict") == "pass":
@@ -656,6 +655,16 @@ class Run:
                 if review.get("sha") != dev["candidate"]["sha"]:
                     raise ValueError("退回记录与候选提交不匹配")
                 append_rejection(origin, review)
+        # A redesign inherits only evidence. The checkout, workspace and thread are fresh.
+        if dev and not redesign:
+            if previous:
+                row["continued_task"] = dict(run=origin.name, task=dev["id"])
+            if dev.get("sources"):
+                row["sources_run"] = dev.get("sources_run", origin.name)
+            if dev.get("candidate"):
+                parent = original
+            elif not previous:
+                parent = self.parents[dev["id"]]
             if previous and not previous["settings"].get("persistent_threads"):
                 if self.coordinator:
                     raise ValueError("原开发线程没有持久化，不能恢复")
@@ -752,7 +761,9 @@ class Run:
         self.data["agents"].append(row)
         return row
 
-    async def solve(self, lane, dev, review, *, goal=None, sources=(), previous=None, direction=""):
+    async def solve(
+        self, lane, dev, review, *, goal=None, sources=(), previous=None, direction="", redesign=None
+    ):
         index = int(lane[1:])
         self.history[lane] = []
         attempt = feedback.last_attempt(feedback.rounds(self.data, self.lab.records), lane) if dev else 0
@@ -764,7 +775,9 @@ class Run:
             if direction:
                 row["direction"] = direction
             try:
-                self.prepare_development(row, dev, review, previous)
+                self.prepare_development(
+                    row, dev, review, previous, redesign=redesign if not dev else None
+                )
             except (KeyError, OSError, RuntimeError, ValueError) as exc:
                 row.update(state="failed", error=self.error(exc), ended=now())
                 self.save()
@@ -1037,7 +1050,7 @@ test -z "$(git status --porcelain)" """,
                         box, "git apply --binary --whitespace=nowarn /out/merge-preview.patch"
                     )
                 instruction = agent.pod_prompt(self.project, self.spec, row) + feedback.message(
-                    history, resumed=bool(row.get("resume"))
+                    history, resumed=bool(row.get("resume")), redesign=bool(row.get("redesigned_from"))
                 )
                 instruction += self.time_hint()
                 await asyncio.to_thread(context.capture, self, row, directory, instruction, parent)
@@ -1449,7 +1462,12 @@ test -z "$(git status --porcelain)" """,
                 "\n旧版临时会话已关闭，以下是原任务的开发报告供参考。\n" + row["previous_report"][:6000]
             )
         if history:
-            instruction += feedback.message(history, review=bool(sha), resumed=bool(row.get("resume")))
+            instruction += feedback.message(
+                history,
+                review=bool(sha),
+                resumed=bool(row.get("resume")),
+                redesign=bool(row.get("redesigned_from")),
+            )
         instruction += self.time_hint()
         if history or row.get("sources") or row.get("port", {}).get("conflicts"):
             out = directory / "out"

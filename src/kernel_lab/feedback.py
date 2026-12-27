@@ -57,6 +57,14 @@ def carryover(rounds):
     pending = {key: entry for key, entry in versions.items() if key not in delivered}
     # A delivery should not make an older, failed combination appear new again.
     related = {k: v for k, v in related_versions(versions).items() if k in pending}
+    # The original thread is still recoverable, but its delivered alternative
+    # already covers the same goal. Do not list it as another open task.
+    for key, (_, dev, _) in versions.items():
+        original = dev.get("redesigned_from", {}).get("task")
+        if key in delivered and original in pending:
+            related[original] = key
+        elif original in delivered and key in pending:
+            related[key] = original
     return pending, related
 
 
@@ -121,17 +129,44 @@ def recent_seconds(rounds, limit=3):
     return times
 
 
-def repair_history(records, lane, *, details=False):
+def last_plan(record, dev):
+    """Read the lead's own decision for this version, including a first automatic repair."""
+    for turn in reversed(record["agents"]):
+        for action in reversed(turn.get("decisions", [])):
+            request, result = action["request"], action["result"]
+            if "error" in result or request.get("kind") not in ("retry", "dispatch"):
+                continue
+            target = result.get("next", result.get("task"))
+            if target != dev["id"] and not (
+                request["kind"] == "dispatch" and target == dev["lane"] and dev.get("attempt") == 2
+            ):
+                continue
+            plan = {k: request[k][:400] for k in ("reason", "stop_when") if request.get(k)}
+            if not plan and turn.get("answer"):
+                plan["previous_summary"] = turn["answer"][-500:]
+            return dict(task=target, **plan) if plan else None
+
+
+def repair_history(records, lane, *, details=False, measure=None):
     """Summarize this lane only. Usage on a review row already includes its peers."""
-    attempts = tokens = seconds = 0
+    attempts = tokens = seconds = cached = 0
     rejected = []
     for record in reversed(list(records)):
         versions = {}
+        # Attribute a full rejection only when this is the sole source.
+        single = {
+            row["id"]: row["sources"][0]
+            for row in record["agents"]
+            if row["role"] == "integration" and len(row.get("sources", ())) == 1
+        }
         for row in record["agents"]:
-            if row.get("lane") != lane or row["role"] not in ("dev", "review"):
+            if row["role"] not in ("dev", "review"):
+                continue
+            source = single.get(row.get("candidate_of"))
+            if row.get("lane") != lane and source not in versions:
                 continue
             if row["role"] == "dev":
-                versions[row["id"]] = (row.get("candidate") or {}).get("stat")
+                versions[row["id"]] = row
                 if row.get("reused_candidate"):
                     continue
                 attempts += int(bool(row.get("started")))
@@ -141,25 +176,34 @@ def repair_history(records, lane, *, details=False):
                     for p in row.get("peers", [])
                     if p.get("verdict") == "reject"
                 ] or [row.get("answer") or row.get("reproduction") or ""]
-                version = row["candidate_of"]
-                rejected.append(
-                    dict(
-                        version=version,
-                        stat=versions.get(version),
-                        reasons=[" ".join(text.split())[:100] for text in reasons],
-                    )
+                version = source or row["candidate_of"]
+                dev = versions.get(version, {})
+                entry = dict(
+                    version=version,
+                    stat=(dev.get("candidate") or {}).get("stat"),
+                    reasons=[" ".join(text.split())[:100] for text in reasons],
                 )
+                if source:
+                    entry["integration"] = row["candidate_of"]
+                rejected.append((record, dev, entry))
             if row.get("started") and row.get("ended"):
                 seconds += max(0, row["ended"] - row["started"])
             usage = row.get("usage") or {}
             tokens += usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+            cached += usage.get("cached_input_tokens", 0)
     if rejected:
+        recent = []
+        for record, dev, entry in rejected[-(30 if details else 7) :]:
+            if measure and dev.get("candidate"):
+                entry["changes"] = measure(record, dev)
+            recent.append(entry)
         return dict(
             attempts=attempts,
             tokens=tokens,
+            noncached_tokens=tokens - cached,
             seconds=round(seconds),
             rejections=len(rejected),
-            recent=rejected[-(30 if details else 7) :],
+            recent=recent,
         )
 
 
@@ -432,7 +476,7 @@ def review_details(index, item, paths):
     )
 
 
-def message(history, review=False, *, resumed=False):
+def message(history, review=False, *, resumed=False, redesign=False):
     if not history:
         return ""
     content = [f"此前退回 {i} 的完整记录见 /out/review{i}-details.txt" for i in range(1, len(history))]
@@ -445,6 +489,8 @@ def message(history, review=False, *, resumed=False):
     task = (
         "复测历次与原任务或本次改动相关的反例，报告实测结果。不要把范围外的旧缺陷变成新的验收要求。"
         if review
+        else "从本轮交付基线独立设计。未应用旧方案，不要照搬其补丁。从原任务复现缺陷，复测历次反例，保留基线已有的正确行为。"
+        if redesign and not resumed
         else "当前已检出原任务提交。下列反例来自整合版本，先核对与本任务的关联，只修复本任务影响范围。"
         if resumed and history[-1][0].get("integrated")
         else "先合入来源补丁，复现整合验收的反例并修复，补回归。"

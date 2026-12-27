@@ -818,3 +818,115 @@ def test_shipped_combination_does_not_reactivate_failed_predecessor():
     assert not feedback.unfinished([record])
     saved, related = feedback.carryover([record])
     assert set(saved) == {"d3"} and related["d3"] == "d5"
+
+
+@pytest.mark.parametrize("joint", [False, True])
+def test_lead_can_switch_developer_with_evidence_but_no_old_solution(tmp_path, joint):
+    root = tmp_path / "runs"
+    cfg = settings(tmp_path)
+    old = "d1" if joint else "d1v3"
+    new = "d3" if joint else "d2"
+    plan = dict(reason="check the invariant", stop_when="same failure class")
+    expected = ["r2"] if joint else ["r1", "r1v2", "r1v3"]
+
+    async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
+        key = directory.name
+        event("thread", resume or uuid4().hex)
+
+        async def call(kind, **kwargs):
+            result = await handle(dict(kind=kind, **kwargs))
+            assert "error" not in result, result
+            return result
+
+        async def integrate(task):
+            merge = await call("integrate", tasks=[task])
+            await call("verify", task=merge["id"])
+
+        if lead:
+            status = await call("list")
+            tasks = status["tasks"]
+            if not status["unfinished"]:
+                if not tasks:
+                    await call("dispatch", goal="repair this defect", **plan)
+                    return "start"
+                dev = tasks[0]
+                assert dev["last_decision"]["stop_when"] == plan["stop_when"]
+                if key == "l2":
+                    if joint:
+                        assert "error" in await handle(dict(kind="dispatch", redesign_from="d1"))
+                        await integrate("d1")
+                    else:
+                        await call("retry", task="d1v2", direction="old suggestion", **plan)
+                    return "decision"
+                assert dev["id"] == old
+                assert dev["repair_history"]["rejections"] == len(expected)
+                if joint:
+                    assert dev["repair_history"]["recent"][-1]["integration"] == "d2"
+                else:
+                    assert dev["last_decision"] == dict(task="d1v3", **plan)
+                return "pause this approach"
+            assert status["previous_conclusion"] == "pause this approach"
+            assert status["unfinished"][0]["id"] == old
+            if not tasks:
+                for invalid in (dict(goal="new"), dict(sources=[old])):
+                    assert "error" in await handle(dict(kind="dispatch", redesign_from=old, **invalid))
+                for stale in ("d1v2", "d42"):
+                    assert "error" in await handle(dict(kind="dispatch", redesign_from=stale))
+                start = await call("dispatch", redesign_from=old, **plan)
+                assert start == dict(task=new, goal="repair this defect")
+                assert "error" in await handle(dict(kind="dispatch", redesign_from=old))
+                return "fresh design"
+            assert key == "l2" and tasks[0]["last_decision"] == dict(task=new, **plan)
+            assert tasks[0]["changes"] == dict(
+                other=dict(files=1, added=1, removed=0), tests=dict(files=1, added=1, removed=0)
+            )
+            await integrate(new)
+            return "submitted"
+
+        async def sh(command):
+            assert (await call("bash", command=command))["exit"] == 0
+
+        if key in (new, "r" + new[1:]):
+            assert not resume and "repair this defect" in prompt
+            assert plan["reason"] not in prompt and "old suggestion" not in prompt
+            await sh("! grep old name && test ! -f /out/d1.patch")
+            for i, probe in enumerate(expected, 1):
+                await sh(f"grep -x {probe} /out/review{i}-repro.txt")
+            if not review:
+                assert "从本轮交付基线独立设计" in prompt
+                await sh("echo fresh >>name && mkdir tests && echo regression >tests/new")
+                return "new solution"
+        if review:
+            reject = key in expected
+            await sh("grep base name && test ! -w name")
+            if not reject and key != "r1":
+                await sh("grep fresh name && grep regression tests/new")
+            if reject:
+                await sh(f"echo {key} >/out/repro.txt")
+            return json.dumps(
+                dict(verdict="reject" if reject else "pass", summary=key, reproduction="repro")
+            )
+        await sh(f"echo old-{key} >>name")
+        return "old solution"
+
+    async def run():
+        lab = Lab(cfg, root, execute)
+        first = lab.start(launch())
+        await lab.active[first["id"]].task
+        assert not [a.get("error") for a in first["agents"] if a.get("error")]
+        path = root / first["id"] / "record.json"
+        saved = path.read_bytes()
+        lab = Lab(cfg, root, execute)
+        second = lab.continue_rejected(first["id"], uuid4(), minutes=180)
+        await lab.active[second["id"]].task
+        assert second.get("integration"), [(a["id"], a.get("error")) for a in second["agents"]]
+        assert path.read_bytes() == saved
+        dev = next(a for a in second["agents"] if a["role"] == "dev")
+        assert dev["base"] == first["base"] and not dev.get("resumed_thread")
+        assert dev["redesigned_from"] == dict(run=first["id"], task=old)
+        assert [r["review"] for r in dev["feedback"]] == expected
+        assert not feedback.unfinished([second, first])
+        pending, related = feedback.carryover([second, first])
+        assert old in pending and related[old] == new
+
+    asyncio.run(run())
