@@ -172,6 +172,36 @@ def test_multiple_repros_survive_both_transfers(tmp_path, monkeypatch):
     assert feedback.attachments([(item, files)])["review1-repro.sh"] == b"/out/repro.sh"
 
 
+@pytest.mark.parametrize("limit,capacity", [(5, 4096), (32, 85)])
+def test_collect_keeps_cited_repro_with_source(tmp_path, monkeypatch, limit, capacity):
+    from kernel_lab import feedback
+
+    async def listing(*args):
+        return "\n".join(
+            [
+                f"{kind}_{id_}.{ext}"
+                for id_ in "abcz"
+                for kind, ext in [("probe", "cpp"), ("repro", "sh")]
+            ]
+            + ["probe_a_base.txt", "../repro_outside.sh", "probe_a_base.txt"]
+        )
+
+    async def read(executor, pod, path, size):
+        assert path.startswith("/out/") and ".." not in path
+        return path.encode()
+
+    monkeypatch.setattr(verification, "checked", listing)
+    monkeypatch.setattr(verification, "read", read)
+    monkeypatch.setattr(feedback, "MAX_PROBES", limit)
+    monkeypatch.setattr(feedback, "PROBE_BYTES", capacity)
+    folder = tmp_path / "r1/out"
+    folder.parent.mkdir()
+    asyncio.run(verification.collect(None, "pod", folder, "bash /out/repro_z.sh, ../repro_outside.sh"))
+    item, files = feedback.evidence(tmp_path, dict(id="r1", sha="candidate", commands=[]))
+    assert set(files) == {"repro_z.sh", "probe_z.cpp", "repro_a.sh", "probe_a.cpp", "probe_a_base.txt"}
+    assert "review1-probe_z.cpp" in feedback.attachments([(item, files)])
+
+
 @pytest.mark.skipif(not os.getenv("KERNEL_LAB_INTEGRATION"), reason="Needs OpenSandbox")
 def test_live_checks(tmp_path):
     settings = Settings.load(Path(os.environ["KERNEL_LAB_INTEGRATION"]))
@@ -359,11 +389,17 @@ def test_guard_timeout_preserves_failure_context(monkeypatch):
 def test_transfer_many_prior_attachments_in_one_read(inputs, tmp_path):
     import socket
     import subprocess
+    import zipfile
 
     _, pr, volumes = inputs
     check = PodCheck(image="test", command="build", run_uid=os.getuid())
     files = {f"probe {i}.cpp": i.to_bytes(4) * 128 for i in range(1200)}
     folder, _, hashes = verification.stage(pr, volumes, check, {}, b"change", None, files)
+    reverse = dict(reversed(files.items()))
+    _, _, again = verification.stage(pr, volumes, check, {}, b"change", None, reverse)
+    assert again == hashes
+    with zipfile.ZipFile(folder / "prior.zip") as bundle:
+        assert {x.date_time for x in bundle.infolist()} == {(1980, 1, 1, 0, 0, 0)}
     saved = hashes.copy()
     (tmp_path / "out").mkdir()
     # Emulate a Pod which can only open the one archive for the bulk transfer.

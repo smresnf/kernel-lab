@@ -297,6 +297,26 @@ def probe_order(name):
     return (not name.startswith(("repro", "counterexample")), name)
 
 
+def probe_groups(names, reproduction):
+    """Prefer cited files. Keep repro_X and probe_X together ahead of bulk logs."""
+    cited = set(PROBE.findall(reproduction))
+    names = {name for name in names if PROBE.fullmatch(name)}
+    scripts = {
+        name.removeprefix("repro").rsplit(".", 1)[0] for name in names if name.startswith("repro")
+    }
+    groups = {}
+    for name in sorted(names, key=probe_order):
+        stem, ext = name.rsplit(".", 1)
+        suffix = re.sub(r"^(?:repro|probe)", "", stem)
+        key = "repro" + suffix if ext != "txt" and suffix in scripts else name
+        groups.setdefault(key, []).append(name)
+
+    def priority(group):
+        return (cited.isdisjoint(group), group[0].endswith(".txt"), probe_order(group[0]))
+
+    return sorted(groups.values(), key=priority)
+
+
 def probes(output):
     """Copy bounded plain text, never an executable, symlink or arbitrary reviewer path."""
     files = {}

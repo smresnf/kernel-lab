@@ -76,12 +76,14 @@ def materials(root, project, projection, check, changes, patch, baseline, attach
         # in a single read, independent of the number of historical probes.
         archive = root / "prior.zip"
         with zipfile.ZipFile(archive, "x") as bundle:
-            for name, data in attachments.items():
+            for name, data in sorted(attachments.items()):
                 if not name or Path(name).name != name or name in (".", "..") or "\0" in name:
                     raise ValueError("非法的验收附件")
                 (root / "prior" / name).write_bytes(data)
                 hashes["/tests/prior/" + name] = hashlib.sha256(data).hexdigest()
-                bundle.writestr(name, data)
+                # Use the ZIP epoch so the same verified inputs have the same
+                # archive digest even when the two checks run minutes apart.
+                bundle.writestr(zipfile.ZipInfo(name), data)
         hashes["/tests/prior.zip"] = hashlib.sha256(archive.read_bytes()).hexdigest()
     if baseline:
         (root / "base").mkdir()
@@ -501,7 +503,7 @@ async def reviewer(executor, pod):
         await sandbox.terminate(process)
 
 
-async def collect(executor, pod, output):
+async def collect(executor, pod, output, reproduction=""):
     """Only return small text counterexamples, never build trees or binaries."""
     names = await checked(
         executor,
@@ -510,19 +512,26 @@ async def collect(executor, pod, output):
     )
     remaining = feedback.PROBE_BYTES
     count = 0
-    for name in sorted(names.splitlines(), key=feedback.probe_order):
-        if not feedback.PROBE.fullmatch(name):
+    for group in feedback.probe_groups(names.splitlines(), reproduction):
+        if count + len(group) > feedback.MAX_PROBES:
             continue
-        data = await read(executor, pod, "/out/" + name, feedback.PROBE_BYTES)
-        if not data or b"\0" in data or len(data) > remaining:
-            continue
-        try:
-            data.decode()
-        except UnicodeDecodeError:
-            continue
-        output.mkdir(exist_ok=True)
-        (output / name).write_bytes(data)
-        remaining -= len(data)
-        count += 1
+        pending = {}
+        budget = remaining
+        for name in group:
+            data = await read(executor, pod, "/out/" + name, feedback.PROBE_BYTES)
+            if not data or b"\0" in data or len(data) > budget:
+                break
+            try:
+                data.decode()
+            except UnicodeDecodeError:
+                break
+            pending[name] = data
+            budget -= len(data)
+        else:
+            output.mkdir(exist_ok=True)
+            for name, data in pending.items():
+                (output / name).write_bytes(data)
+            remaining = budget
+            count += len(group)
         if count == feedback.MAX_PROBES or not remaining:
             break

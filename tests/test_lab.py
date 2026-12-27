@@ -1069,9 +1069,9 @@ def test_candidate_cannot_pass_without_both_checks(configuration, tmp_path, monk
     asyncio.run(test())
 
 
-@pytest.mark.parametrize("repair", [True, False])
+@pytest.mark.parametrize("repair,changed", [(True, False), (True, True), (False, False)])
 def test_one_build_per_version_and_one_return_for_both_reviewers(
-    configuration, tmp_path, monkeypatch, repair
+    configuration, tmp_path, monkeypatch, repair, changed
 ):
     fake_pods(configuration, tmp_path, monkeypatch)
     configuration.projects["x"].pod_check = PodCheck(
@@ -1080,8 +1080,18 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
     scopes = []
     active = {}
     peers = {}
-    # After repair the candidate has additional counterexample attachments.
-    counts = {"r1": 2, "r1v2": 2, "r2": 3} if repair else {"r1": 2, "r2": 1}
+    counts = {"r1": 2, "r1v2": 2, "r2": 1} if repair else {"r1": 2, "r2": 1}
+    if changed:
+        original = Run.attachments
+
+        def attachments(self, row, history):
+            files = original(self, row, history)
+            if row.get("integrated"):
+                files["extra.txt"] = b"new material"
+            return files
+
+        monkeypatch.setattr(Run, "attachments", attachments)
+        counts["r2"] = 3
     barriers = {key: asyncio.Barrier(n) for key, n in counts.items()}
 
     @asynccontextmanager
@@ -1104,7 +1114,8 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
             assert result["executor"]["pod"] not in active
         return dict(exit=0, output="ok")
 
-    async def collect(executor, pod, output):
+    async def collect(executor, pod, output, reproduction):
+        assert reproduction == "run-" + peers[pod]
         output.mkdir()
         (output / "repro.cpp").write_text(peers[pod])
 
@@ -1117,8 +1128,13 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
         peers[pod] = name
         group = name.split("-")[0]
         assert "/tests/results.json" in prompt
-        if group == "r2" and not repair:
+        if group == "r2" and not changed:
             assert agent.SINGLE_SOURCE_FOCUS in prompt
+            if repair:
+                for i in (1, 2):
+                    assert f"run-r1-p{i}" in prompt
+                    file = active[pod] / "prior" / f"review1-p{i}-repro.cpp"
+                    assert file.read_text() == f"r1-p{i}"
         else:
             assert sum(f in prompt for f in agent.REVIEW_FOCUS) == 1
         event("thread", "thread-" + name)
@@ -1182,7 +1198,14 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
             assert scopes == ["full", "targeted", "targeted", "full"]
             assert agents["r1"]["verdict"] == "reject"
             assert len(agents["d1v2"]["feedback"]) == 1
-            assert "reused_review" not in agents["r2"]
+            if changed:
+                assert "reused_review" not in agents["r2"]
+            else:
+                assert agents["r2"]["reused_review"] == "r1v2"
+                assert reviews.valid_team(record, agents["r2"])
+                check = next(c for c in agents["r2"]["commands"] if c.get("results_sha256"))
+                check["executor"]["input_sha256"].pop("/tests/prior/review1-p2-repro.cpp")
+                assert not reviews.valid_team(record, agents["r2"])
         else:
             assert scopes == ["full", "targeted", "full"]
             assert agents["r2"]["reused_review"] == "r1"

@@ -55,8 +55,8 @@ def _passed(review, command, count):
     return len({p["id"] for p in peers}) == len({p["executor"]["uid"] for p in peers}) == count
 
 
-def reusable(record, review):
-    """Called after the full check and again at publication. Never follow historical links."""
+def single_source(record, review):
+    """Resolve the exact submitted version, never a lane's latest attempt."""
     if (
         not review.get("integrated")
         or record.get("replay")
@@ -65,20 +65,30 @@ def reusable(record, review):
         or review.get("base") != record["base"]
     ):
         return None
-    rows = record["agents"]
-    by_id = {a["id"]: a for a in rows}
+    by_id = {a["id"]: a for a in record["agents"]}
     merged = by_id.get(review["candidate_of"], {})
     sources = merged.get("sources", [])
     if len(sources) != 1 or merged.get("role") != "integration" or merged.get("state") != "completed":
         return None
     source = by_id.get(sources[0], {})
-    prior = next((a for a in reversed(rows) if a.get("candidate_of") == sources[0]), None)
     if (
         source.get("role") != "dev"
         or source.get("state") != "completed"
         or (source.get("candidate") or {}).get("sha") != review["sha"]
         or (merged.get("candidate") or {}).get("sha") != review["sha"]
-        or not prior
+    ):
+        return None
+    return source
+
+
+def reusable(record, review):
+    """Called after the full check and again at publication. Never follow historical links."""
+    source = single_source(record, review)
+    if not source:
+        return None
+    prior = next((a for a in reversed(record["agents"]) if a.get("candidate_of") == source["id"]), None)
+    if (
+        not prior
         or prior.get("role") != "review"
         or prior.get("integrated")
         or not prior.get("id")

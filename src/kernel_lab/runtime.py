@@ -1089,6 +1089,10 @@ test -z "$(git status --porcelain)" """,
         origin = self.source / row["candidate_of"] / "work"
         if repo.revision(origin) != row["sha"] or repo.revision(self.base) != row["base"]:
             raise RuntimeError("源码提交与记录不一致")
+        if (source := reviews.single_source(self.data, row)) and source.get("feedback"):
+            # The integration has its own lane. Restore the exact candidate's
+            # verified counterexamples for both the full check and its reviewers.
+            self.history[row["lane"]] = await asyncio.to_thread(self.read_history, source)
         work = self.directory / row["id"] / "work"
         await asyncio.to_thread(repo.branch, origin, work)
         try:
@@ -1190,7 +1194,9 @@ test -z "$(git status --porcelain)" """,
         answer = json.loads(report)
         if answer.get("verdict") == "reject":
             try:
-                await verification.collect(executor, pod, output / "out")
+                await verification.collect(
+                    executor, pod, output / "out", answer.get("reproduction") or ""
+                )
             except Exception as exc:
                 actor["attachment_error"] = self.error(exc)
         return answer
