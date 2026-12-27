@@ -116,6 +116,30 @@ def test_compact_session_leaves_receipts_intact(tmp_path, config):
         assert client.get(url + "/d1/commands/1").json()["output"] == "job output"
 
 
+def test_round_durations_distinguish_saved_totals_and_current_activity(tmp_path, config):
+    root = tmp_path / "runs"
+    prior = None
+    for dev, review in [(12292, 8512), (14984, 11850)]:
+        key = uuid4().hex
+        (root / key).mkdir(parents=True)
+        record = dict(
+            id=key,
+            state="completed",
+            agents=[],
+            spec=dict(project="one", reviewers=0),
+            spent=dict(dev=dev, review=review),
+            continued_from=prior,
+        )
+        (root / key / "record.json").write_text(json.dumps(record))
+        prior = key
+    with TestClient(create_app(config, root), base_url=LOCAL) as client:
+        for query in ("", "?compact=true&tail=1"):
+            data = client.get("/api/runs/" + key + query).json()
+            assert data["round_spent"] == dict(dev=2692, review=3338)
+            assert data["spent"] == record["spent"]
+    assert json.loads((root / key / "record.json").read_bytes()) == record
+
+
 def test_native_cluster_read_only_and_metrics_optional(tmp_path, config, monkeypatch):
     kubectl = tmp_path / "server/bin/kubectl"
     kubectl.parent.mkdir(parents=True)
@@ -249,6 +273,19 @@ def test_chat_and_sandbox_in_chrome(tmp_path, config):
             page.wait_for_selector(".prose strong")
             assert page.locator(".prose img").count() == 0
             assert "低" in page.locator(".identity").inner_text()
+            decision = page.evaluate(
+                """decisionInfo({request:{kind:'dispatch',redesign_from:'d1v11'},
+                   result:{task:'d4',goal:'fresh design'}})"""
+            )
+            assert decision["title"] == "换人 d1v11 → d4"
+            assert decision["summary"] == "fresh design" and decision["target"] == "d4"
+            assert (
+                page.evaluate(
+                    """decisionInfo({request:{kind:'retry',task:'d4'},
+                   result:{task:'d4',next:'d4v2'}}).target"""
+                )
+                == "d4v2"
+            )
             page.click('[data-act="workspace"]')
             page.click(".jobs button")
             page.get_by_text("sandbox-ok", exact=True).wait_for()

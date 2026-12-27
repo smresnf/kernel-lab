@@ -17,7 +17,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, TypeAdapter
 
-from . import context, local_inputs, models, repo, sources, storage, volume_policy, workspaces
+from . import context, feedback, local_inputs, models, repo, sources, storage, volume_policy, workspaces
 from .config import Goal, Harness, Launch, Minutes, Settings, Strict, state_dir, valid_id
 from .nodes import Monitor
 from .projects import NewProject, Projects, Selection
@@ -333,6 +333,8 @@ def create_app(settings, root, **options):
         record = find(run)
         lab = app.state.lab
         detail = record | {"can_continue": lab.continuation_error(record) is None}
+        if record.get("spent"):
+            detail["round_spent"] = feedback.round_spent(record, lab.records)
         if compact:
             detail["agents"] = list(conversation(record["agents"], tail, focus))
         if job := lab.active.get(run):

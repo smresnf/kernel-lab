@@ -693,7 +693,7 @@ h1 {
   font-weight: 500;
   color: #0a826e;
 }
-.decide span {
+.decide > span:not(.badge) {
   flex: 1;
   min-width: 0;
   white-space: nowrap;

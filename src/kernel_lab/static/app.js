@@ -412,11 +412,11 @@ function agentMessage(a) {
           ? cmd?.label || cmd?.command?.split("\n")[0] || (state === "waiting" ? "等待执行" : "正在处理…")
           : "");
   const decisions = (a.decisions || [])
-    .map(({ request, result }) => {
-      const kind = { dispatch: "派发", retry: "返工", integrate: "整合", verify: "提交验收" }[request.kind];
-      const task = result.task || result.id || request.task;
-      return `<button class="decide" data-act="agent" data-id="${esc(byId(task)?.id || a.id)}">
-      ${icon("branch")}<b>${esc(kind)} ${esc(task)}</b><span>${esc(result.error || request.goal || request.direction || request.tasks?.join("、") || result.sha)}</span>${icon("more")}</button>`;
+    .map((decision) => {
+      const { title, summary, target, review } = decisionInfo(decision);
+      const plan = decision.request.reason || decision.request.stop_when;
+      return `<button class="decide" data-act="agent" data-id="${esc(plan ? a.id : byId(target)?.id || a.id)}">
+      ${icon("branch")}<b>${esc(title)}</b><span>${esc(summary)}</span>${review ? badge(review.verdict || review.state) : ""}${icon("more")}</button>`;
     })
     .join("");
   const identity = a.model
@@ -474,6 +474,7 @@ function drawConversation(changed = false, keep = false) {
     ${rows.map(agentMessage).join("")}
     ${!rows.length && active(d) ? '<p class="working">正在准备工作区…</p>' : ""}
     ${d.error ? `<div class="info error">${esc(d.error)}</div>` : ""}
+    ${d.post_delivery_error ? `<div class="info">交付已完成，收尾时出现异常。 ${esc(d.post_delivery_error)}</div>` : ""}
     ${
       final?.candidate
         ? `<div class="delivery line"><span>${icon("check")} 整体验收通过 · ${mono(final.candidate.sha.slice(0, 9))}</span>
@@ -514,7 +515,10 @@ function report() {
     <p class="note">${desc.map(esc).join(" · ")}<br>基线 ${mono(run.base.slice(0, 12))} ${run.delivery_base ? "来自 lab/delivery" : ""}</p>
     ${stats(run)}${coordination(run)}${timeline(run)}
     <div id="reportTabs">${tabs(run)}</div>
-    ${run.spent ? `<p class="note">累计开发 ${dur(run.spent.dev)}　累计验收 ${dur(run.spent.review)}，时间可能重叠。</p>` : ""}`,
+    ${run.spent ? `<p class="note">
+      ${run.round_spent ? `本轮开发与协调 ${dur(run.round_spent.dev)}　验收 ${dur(run.round_spent.review)}<br>` : ""}
+      ${run.continued_from ? `跨轮累计开发与协调 ${dur(run.spent.dev)}　验收 ${dur(run.spent.review)}<br>` : ""}
+      同类并行只计一次，开发与验收时间可能重叠。</p>` : ""}`,
   );
   $panel.classList.add("report");
 }

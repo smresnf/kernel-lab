@@ -372,6 +372,8 @@ class Run:
             role: feedback.Activity(feedback.previous_seconds(self.prior, role) if self.prior else 0)
             for role in ("dev", "review")
         }
+        if self.prior:
+            self.data["spent"] = {role: tracker.used for role, tracker in self.activity.items()}
         self.reviewers = asyncio.Semaphore(spec.reviewers)
         self.history = {}
         self.parents = {}

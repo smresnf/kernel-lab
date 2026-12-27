@@ -313,6 +313,25 @@ async function showContext(key) {
   );
 }
 
+function decisionInfo({ request: req, result }) {
+  const target = result.next || result.task || result.id || req.task;
+  const kind = { dispatch: "派发", retry: "返工", integrate: "整合", verify: "提交验收" }[req.kind];
+  const source = req.redesign_from || (req.kind === "retry" && result.next ? req.task : "");
+  const title = [
+    req.redesign_from ? "换人" : kind,
+    source,
+    source && target ? "→" : "",
+    target,
+  ].filter(Boolean).join(" ");
+  const review = !result.error && target && (byId(result.review) || run.agents.find((a) => a.candidate_of === target));
+  return {
+    title,
+    target,
+    summary: result.error || result.goal || req.goal || req.direction || req.tasks?.join("、") || result.sha,
+    review,
+  };
+}
+
 function agentDetail(id) {
   const a = byId(id),
     u = a.usage,
@@ -333,6 +352,9 @@ function agentDetail(id) {
    ${linked ? kv("关联会话", action("agent", linked.id, esc(linked.name) + " ↗")) : ""}
    ${a.thread ? kv("Codex 会话", mono(a.thread)) : ""}
    ${a.continued_task ? kv("接续任务", action("open", a.continued_task.run, "会话 #" + a.continued_task.run.slice(0, 7) + " · " + esc(a.continued_task.task))) : ""}
+   ${a.redesigned_from ? kv("换人前的任务", a.redesigned_from.run === run.id
+      ? action("agent", a.redesigned_from.task, esc(a.redesigned_from.task))
+      : action("open", a.redesigned_from.run, "会话 #" + a.redesigned_from.run.slice(0, 7) + " · " + esc(a.redesigned_from.task))) : ""}
    ${
      a.recovered_from
        ? kv("会话来源", "旧临时会话已结束，按提交和开发报告重建")
@@ -385,14 +407,13 @@ function agentDetail(id) {
    ${text("本次修复建议", a.direction)}
    ${a.sources?.length ? kv("来源", a.sources.map((id) => (a.sources_run && a.sources_run !== run.id ? action("open", a.sources_run, "会话 #" + a.sources_run.slice(0, 7) + " · " + esc(id)) : action("agent", id, esc(byId(id)?.name || id)))).join("　")) : ""}
    ${(a.decisions || [])
-     .map(({ request: req, result }) => {
-       const label = { dispatch: "派发任务", retry: "再修一版", integrate: "整合", verify: "整体验收" }[
-         req.kind
-       ];
-       return text(
-         esc(label + " " + (result.task || result.id || "")),
-         result.error || req.direction || req.goal || req.tasks?.join("、") || result.sha,
-       );
+     .map((decision) => {
+       const { title, summary, target, review } = decisionInfo(decision);
+       const heading = byId(target) ? action("agent", target, esc(title)) : esc(title);
+       return `<h3>${heading}</h3>${summary ? `<p>${esc(summary)}</p>` : ""}
+         ${text("判断依据", decision.request.reason)}
+         ${text("停止条件", decision.request.stop_when)}
+         ${review ? kv("该版本验收", action("agent", review.id, esc(review.id) + " · " + esc(stateNames[review.verdict || review.state]))) : ""}`;
      })
      .join("")}
    ${text("研究方向", a.focus)}${text("异常信息", a.error)}

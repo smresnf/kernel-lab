@@ -18,7 +18,7 @@ journalctl --user -u oci-baseline@zm.service -n 30
 python3 -I baseline/publish.py "$HOME/.config/ci/zm.json"
 ```
 
-一次性调用前也需在目标命名空间应用 `network.yaml`。安装脚本负责安装此策略，并启用独立的 systemd 用户定时器。一次检查完成后约 20 秒再检查。相同配置和 Git 提交只发布一次。多个分支指向同一提交也只编译一次。构建时发生更新，下一次检查会读取最新分支头。没有持续占用 CPU 的构建 Pod。停止定时器可用 `systemctl --user disable --now oci-baseline@zm.timer`。
+一次性调用前也需在目标命名空间应用 `network.yaml`。安装脚本负责安装此策略，并启用独立的 systemd 用户定时器。一次检查完成后约 20 秒再检查。相同配置和 Git 提交只发布一次。多个分支指向同一提交也只编译一次。失败后对这份配置和提交首次等待 60 秒再试，后续等待时间翻倍，最长 30 分钟。等待记录保存在状态目录的 `retries/`，新提交和新构建配置无需等待。构建时发生更新，下一次检查会读取最新分支头。没有持续占用 CPU 的构建 Pod。停止定时器可用 `systemctl --user disable --now oci-baseline@zm.timer`。
 
 ## 配置与发布
 

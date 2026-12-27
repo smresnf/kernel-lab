@@ -306,6 +306,17 @@ def rejected_tasks(records):
     return rejected
 
 
+def round_spent(record, records):
+    """Derive this round's activities without rewriting cumulative historical receipts."""
+    prior = records.get(record.get("continued_from"))
+    if record.get("continued_from") and not prior:
+        return None
+    return {
+        role: max(0, round(total - (previous_seconds(prior, role) if prior else 0), 3))
+        for role, total in record["spent"].items()
+    }
+
+
 def previous_seconds(record, role):
     if record.get("spent"):
         return record["spent"][role]
