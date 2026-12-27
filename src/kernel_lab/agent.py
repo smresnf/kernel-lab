@@ -291,6 +291,12 @@ REVIEW_FOCUS = (
     "沿跨模块调用和数据流检查多处修复组合后的相互影响，重点验证单项验收难以发现的交互问题。",
 )
 
+SINGLE_SOURCE_FOCUS = (
+    "单项与整合提交一致，已有两人独立核验任务和边界。"
+    "请独立核对本轮交付要求、全量测试结果和对既有行为的影响，针对尚未覆盖的风险运行探针。"
+    "发现回归或证据不足时仍须如实报告。"
+)
+
 
 def pod_review_prompt(project, spec, row, result, member=None):
     scope = (

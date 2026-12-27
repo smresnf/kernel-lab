@@ -443,6 +443,7 @@ function agentMessage(a) {
           : ""
       }
       <div class="replyTools">
+        ${a.reused_review ? `<button data-act="agent" data-id="${esc(a.reused_review)}">${icon("review")}沿用 ${esc(a.reused_review)} 的两份单项验收</button>` : ""}
         ${hasWorkspace(a) ? `<button data-act="workspace" data-id="${a.id}">${icon("terminal")}${commands}</button>` : ""}
         ${brief ? `<button data-act="changes" data-id="${a.id}">${icon("branch")}${esc(brief.sha.slice(0, 8))}</button>` : ""}
         <button data-act="agent" data-id="${a.id}">${icon("files")}详情</button>

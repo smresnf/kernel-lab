@@ -23,6 +23,7 @@ from . import (
     models,
     pods,
     repo,
+    reviews,
     sandbox,
     sources,
     storage,
@@ -1201,7 +1202,10 @@ test -z "$(git status --porcelain)" """,
                     raise RuntimeError("多个会话分配到了同一个 Pod")
 
     async def review_team(self, row, result, team):
-        count = 3 if row.get("integrated") else 2
+        focuses = agent.REVIEW_FOCUS if row.get("integrated") else agent.REVIEW_FOCUS[:2]
+        if prior := reviews.reusable(self.data, row):
+            row["reused_review"] = prior["id"]
+            focuses = (agent.SINGLE_SOURCE_FOCUS,)
         peers = row["peers"] = [
             dict(
                 id=f"{row['id']}-p{i}",
@@ -1211,7 +1215,7 @@ test -z "$(git status --porcelain)" """,
                 verdict="uncertain",
                 requested=row["requested"],
             )
-            for i, focus in enumerate(agent.REVIEW_FOCUS[:count], 1)
+            for i, focus in enumerate(focuses, 1)
         ]
 
         async def review(member):

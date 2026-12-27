@@ -5,7 +5,7 @@ import json
 import tempfile
 from pathlib import Path
 
-from . import repo
+from . import repo, reviews
 
 REF = "refs/heads/lab/delivery"
 
@@ -74,10 +74,7 @@ class Delivery:
             and check.get("sha") == sha
             and check["state"] == "completed"
             and check.get("verdict") == "pass"
-            and (
-                not record.get("settings", {}).get("parallel_review") or len(check.get("peers", [])) == 3
-            )
-            and all(p["state"] == "completed" and p["verdict"] == "pass" for p in check.get("peers", []))
+            and reviews.valid_team(record, check)
         ):
             raise ValueError("交付版本与独立整体验收回执不一致")
         folder = self.root / record["id"] / task

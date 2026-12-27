@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from kernel_lab import agent, appserver, feedback, repo, sandbox, verification
+from kernel_lab import agent, appserver, feedback, repo, reviews, sandbox, verification
 from kernel_lab.config import Executor, Launch, PodCheck, PodInputs, Pool, Settings
 from kernel_lab.runtime import Lab, Run, payload_files, write
 from kernel_lab.web import create_app
@@ -1069,7 +1069,10 @@ def test_candidate_cannot_pass_without_both_checks(configuration, tmp_path, monk
     asyncio.run(test())
 
 
-def test_one_build_per_version_and_one_return_for_both_reviewers(configuration, tmp_path, monkeypatch):
+@pytest.mark.parametrize("repair", [True, False])
+def test_one_build_per_version_and_one_return_for_both_reviewers(
+    configuration, tmp_path, monkeypatch, repair
+):
     fake_pods(configuration, tmp_path, monkeypatch)
     configuration.projects["x"].pod_check = PodCheck(
         command="check", image="tools", parallel_review=True
@@ -1077,7 +1080,9 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(configuration, 
     scopes = []
     active = {}
     peers = {}
-    barriers = {key: asyncio.Barrier(n) for key, n in (("r1", 2), ("r1v2", 2), ("r2", 3))}
+    # After repair the candidate has additional counterexample attachments.
+    counts = {"r1": 2, "r1v2": 2, "r2": 3} if repair else {"r1": 2, "r2": 1}
+    barriers = {key: asyncio.Barrier(n) for key, n in counts.items()}
 
     @asynccontextmanager
     async def allocate(settings, ttl, volumes, *, role):
@@ -1112,14 +1117,21 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(configuration, 
         peers[pod] = name
         group = name.split("-")[0]
         assert "/tests/results.json" in prompt
-        assert sum(f in prompt for f in agent.REVIEW_FOCUS) == 1
+        if group == "r2" and not repair:
+            assert agent.SINGLE_SOURCE_FOCUS in prompt
+        else:
+            assert sum(f in prompt for f in agent.REVIEW_FOCUS) == 1
         event("thread", "thread-" + name)
         event("usage", dict(input_tokens=2, output_tokens=1))
         event("item/started", dict(id="cmd", command=name))
         await asyncio.wait_for(barriers[group].wait(), 5)
         event("item/completed", dict(id="cmd", command=name, exitCode=0))
         return json.dumps(
-            dict(verdict="reject" if group == "r1" else "pass", summary=name, reproduction="run-" + name)
+            dict(
+                verdict="reject" if repair and group == "r1" else "pass",
+                summary=name,
+                reproduction="run-" + name,
+            )
         )
 
     @asynccontextmanager
@@ -1165,11 +1177,18 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(configuration, 
         assert record.get("integration") == "d2", [
             (r["id"], r.get("error"), r.get("answer")) for r in record["agents"]
         ]
-        assert not active and len(peers) == 7
-        assert scopes == ["full", "targeted", "targeted", "full"]
-        assert agents["r1"]["verdict"] == "reject"
-        assert len(agents["d1v2"]["feedback"]) == 1
-        for key, n in [("r1", 2), ("r1v2", 2), ("r2", 3)]:
+        assert not active and len(peers) == sum(counts.values())
+        if repair:
+            assert scopes == ["full", "targeted", "targeted", "full"]
+            assert agents["r1"]["verdict"] == "reject"
+            assert len(agents["d1v2"]["feedback"]) == 1
+            assert "reused_review" not in agents["r2"]
+        else:
+            assert scopes == ["full", "targeted", "full"]
+            assert agents["r2"]["reused_review"] == "r1"
+            assert reviews.valid_team(record, agents["r2"])
+            check_reuse_evidence(record)
+        for key, n in counts.items():
             row = agents[key]
             assert len(row["peers"]) == n and row["usage"]["input_tokens"] == n * 2
             checks = [c for c in row["commands"] if c["kind"] == "verify"]
@@ -1183,6 +1202,47 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(configuration, 
                     assert json.loads(log.read_text())["command"] == c["peer"]
 
     asyncio.run(check())
+
+
+def check_reuse_evidence(record):
+    from copy import deepcopy
+
+    def controlled(review):
+        return next(c for c in review["commands"] if c.get("results_sha256"))
+
+    def successful(review):
+        return next(c for c in review["commands"] if c.get("peer"))
+
+    for change in (
+        lambda r: r["d2"].update(sources=["d1", "d3"]),
+        lambda r: r["d1"]["candidate"].update(sha="different"),
+        lambda r: r["r1"].update(base="another"),
+        lambda r: r["r1"].update(verdict="uncertain"),
+        lambda r: r["r1"]["peers"].pop(),
+        lambda r: r["r1"]["peers"][0].update(verdict="reject"),
+        lambda r: r["r1"]["peers"][1].update(state="skipped"),
+        lambda r: r["r1"]["peers"][1].update(executor=r["r1"]["peers"][0]["executor"]),
+        lambda r: successful(r["r1"]).update(exit=1),
+        lambda r: controlled(r["r1"]).update(results_sha256="other"),
+        lambda r: controlled(r["r2"]).update(scope="targeted"),
+        lambda r: controlled(r["r2"]).update(exit=1),
+        lambda r: controlled(r["r2"])["executor"]["input_sha256"].update({"/tests/change.patch": "new"}),
+        lambda r: controlled(r["r2"]).update(build_snapshot={"mode": "restored"}),
+    ):
+        data = deepcopy(record)
+        rows = {a["id"]: a for a in data["agents"]}
+        change(rows)
+        assert not reviews.reusable(data, rows["r2"])
+        assert not reviews.valid_team(data, rows["r2"])
+
+    final = next(a for a in record["agents"] if a["id"] == "r2")
+    assert not reviews.reusable(record | {"replay": {"run": "old"}}, final)
+    assert not reviews.valid_team(record, final | {"reused_review": "unknown"})
+    assert not reviews.valid_team(record, final | {"peers": []})
+    assert not reviews.valid_team(record, final | {"peers": [final["peers"][0] | {"verdict": "reject"}]})
+    assert not reviews.valid_team(record, final | {"commands": [controlled(final)]})
+    prior = next(a for a in record["agents"] if a["id"] == "r1")
+    assert not reviews.valid_team(record, final | {"peers": prior["peers"][:1]})
 
 
 @pytest.mark.parametrize(
