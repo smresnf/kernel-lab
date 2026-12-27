@@ -101,6 +101,7 @@ def create_app(settings, root, **options):
             )
             app.state.lab = Lab(app.state.projects.settings, root, **options)
             if settings.executor:
+                await local_inputs.reap_suspended(settings.executor)
                 for marker in root.glob("*/" + workspaces.MARKER):
                     await workspaces.release(settings.executor, marker)
             app.state.storage = app.state.lab.storage

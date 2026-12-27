@@ -179,7 +179,9 @@ async def with_refs(projection, digest, archive):
     return pinned
 
 
-async def snapshot(projection, volumes, label, receipt, archive, node):
+async def snapshot(
+    projection, volumes, label, receipt, archive, node, *, checkout=None, allow_build=True
+):
     start = time.monotonic()
     channel = projection.inputs.image_inputs
     name, mounts, _ = layout(projection, developer=not label)
@@ -191,7 +193,9 @@ async def snapshot(projection, volumes, label, receipt, archive, node):
         if projection.ref_hashes:
             digest = await with_refs(projection, digest, archive)
             info["ref_sha256"] = projection.ref_hashes
-        build = await baseline.resolve(projection, label) if projection.inputs.baseline else None
+        build = None
+        if projection.inputs.baseline and allow_build:
+            build = await baseline.resolve(projection, label, checkout=checkout)
     reference = channel.reader + "@" + digest
     if receipt is not None:
         receipt["local_inputs"] = dict(

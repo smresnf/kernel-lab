@@ -445,3 +445,72 @@ def test_concurrent_project_checkouts():
                     assert sum(not r["cache_hit"] for r in inputs) <= len(required)
 
             asyncio.run(main())
+
+
+def test_stage_cancel_after_api_accepts_create_is_scoped(tmp_path, monkeypatch):
+    created = asyncio.Event()
+    actions = []
+
+    async def api(executor, *args, body=None):
+        if args[0] == "create":
+            assert body["kind"] == "Job" and body["spec"]["suspend"]
+            actions.append(body["metadata"]["labels"][local_inputs.STAGING])
+            created.set()
+            await asyncio.Event().wait()
+        else:
+            assert args[:1] == ("delete",) and args[2] == "-l"
+            assert args[3] == f"{local_inputs.STAGING}={actions[0]}"
+            assert "--ignore-not-found" in args
+            actions.append(args[1])
+
+    monkeypatch.setattr(local_inputs, "kubectl", api)
+
+    async def use():
+        inputs = SimpleNamespace(image="trusted", staging=tmp_path, claim="share")
+        async with local_inputs.stage(None, inputs, tmp_path / "run/archive", DIGEST, ["worker"]):
+            pytest.fail("cancelled during create")
+
+    async def run():
+        task = asyncio.create_task(use())
+        async with asyncio.timeout(3):
+            await created.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+    asyncio.run(run())
+    assert actions[1:] == ["job", "pvc"]
+
+
+def test_reap_only_expired_owned_suspended_jobs(monkeypatch):
+    key = "a" * 32
+
+    def job(owner=key, suspended=True, name=None, when="2000-01-01T00:00:00Z"):
+        return dict(
+            spec=dict(suspend=suspended),
+            metadata=dict(
+                name=name or "kl-source-" + owner,
+                labels={local_inputs.STAGING: owner},
+                creationTimestamp=when,
+            ),
+        )
+
+    removed = []
+
+    async def api(executor, *args):
+        if args[0] == "get":
+            assert local_inputs.STAGING in args
+            return dict(
+                items=[
+                    job(),
+                    job(suspended=False),
+                    job(owner="bad"),
+                    job(name="different"),
+                    job(when="2099-01-01T00:00:00Z"),
+                ]
+            )
+        removed.append(args[:4])
+
+    monkeypatch.setattr(local_inputs, "kubectl", api)
+    asyncio.run(local_inputs.reap_suspended(None))
+    assert removed == [("delete", "job,pvc", "-l", local_inputs.STAGING + "=" + key)]

@@ -1030,10 +1030,10 @@ class Run:
         inputs = self.project.inputs
         settings = settings.development_settings(self.project)
         async with (
-            local_inputs.localize(
-                settings.executor, self.projection, self.volumes, receipt=row
-            ) as volumes,
-            self.workspaces.development(row, volumes) as workspace,
+            self.workspaces.development_inputs(row, self.projection, self.volumes, parent) as (
+                volumes,
+                workspace,
+            ),
             pods.allocate(settings, self.remaining_seconds, volumes, workspace=workspace) as box,
         ):
             self.check_pod(box.info)
@@ -1114,7 +1114,7 @@ test -z "$(git status --porcelain)" """,
                 independent_check=bool(self.spec.reviewers and self.project.pod_check),
             )
             if workspace:
-                workspace.result = dict(pod=info["pod"], tree=tree)
+                workspace.result = dict(pod=info["pod"], tree=tree, node=info["node"])
         info["released"] = now()
         row["candidate"] = await asyncio.to_thread(
             repo.import_patch,

@@ -435,11 +435,15 @@ sha256sum /tmp/build.tgz"""
             fcntl.flock(lock, fcntl.LOCK_EX)
             tags = set(self.crane("ls", self.c["publisher"]).splitlines())
             failures = []
+            attempted = set()
+            retries = self.state / "retries"
+            retries.mkdir(mode=0o700, exist_ok=True)
             for item in self.c["refs"]:
                 repo = Path(item["repo"])
                 ref = item["ref"]
                 if not repo.is_dir() and item.get("optional"):
                     continue
+                retry = None
                 try:
                     if not ref.startswith("refs/heads/"):
                         raise ValueError("Only named Git heads may publish")
@@ -453,8 +457,18 @@ sha256sum /tmp/build.tgz"""
                         raise ValueError("Missing Git tip")
                     prefix = "baseline-v1-" + key + "-"
                     tag = prefix + revision
+                    path = retries / tag
                     if tag in tags:
+                        path.unlink(missing_ok=True)
                         continue
+                    if tag in attempted:
+                        continue
+                    attempted.add(tag)
+                    last = json.loads(path.read_bytes()) if path.exists() else {}
+                    if last.get("after", 0) > time.time():
+                        log(ref=ref, revision=revision, action="deferred", retry_at=last["after"])
+                        continue
+                    retry = path
                     parent = self.previous(repo, revision, prefix, tags)
                     log(
                         ref=ref,
@@ -464,9 +478,18 @@ sha256sum /tmp/build.tgz"""
                     )
                     self.publish(repo, revision, files, key, tag, parent)
                     tags.add(tag)
+                    retry = None
+                    path.unlink(missing_ok=True)
                 except Exception as exc:
                     failures.append(ref)
-                    log(ref=ref, error=str(exc)[:1900])
+                    after = None
+                    if retry is not None:
+                        delay = min(1800, 2 * last.get("delay", 30))
+                        after = time.time() + delay
+                        temp = retry.with_suffix(".tmp")
+                        temp.write_text(json.dumps(dict(after=after, delay=delay)))
+                        os.replace(temp, retry)
+                    log(ref=ref, error=str(exc)[:1900], retry_at=after)
             if failures:
                 raise RuntimeError("Unpublished: " + ", ".join(failures))
 

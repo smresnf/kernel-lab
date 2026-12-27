@@ -68,16 +68,24 @@ def incremental(work, base, head, new_sources):
     )
 
 
-async def resolve(projection, label):
+async def resolve(projection, label, *, checkout=None):
     """The producer is optional. Missing images use the normal independent build."""
     channel = projection.inputs.image_inputs
     revision = projection.revisions["baseline"]
-    if label != "baseline" and not await asyncio.to_thread(
-        incremental,
-        projection.sources[label],
-        revision,
-        projection.revisions[label],
-        projection.inputs.baseline.new_sources,
+    # Development imports a delta after the baseline image has been checked out.
+    # The resulting work tree, not the image label, determines compatibility.
+    if checkout is None and label != "baseline":
+        checkout = projection.sources[label], projection.revisions[label]
+    if (
+        checkout
+        and checkout[1] != revision
+        and not await asyncio.to_thread(
+            incremental,
+            checkout[0],
+            revision,
+            checkout[1],
+            projection.inputs.baseline.new_sources,
+        )
     ):
         return None
     if not projection.build_profile:

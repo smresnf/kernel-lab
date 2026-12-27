@@ -4,6 +4,7 @@ import asyncio
 import gzip
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -20,6 +21,7 @@ from .config import POD_START_SECONDS
 SNAPSHOT = "kernel-lab.dev/snapshot"
 SHA = "kernel-lab.dev/sha256"
 PLACED = "volume.kubernetes.io/selected-node"
+STAGING = "kernel-lab.dev/staging"
 
 # The Job sees one archive and one new PVC, never a credential or the rest of the share.
 # Check the bytes before extracting. Do not run any code from the archive.
@@ -208,7 +210,13 @@ async def kubectl(executor, *args, body=None):
         stderr=asyncio.subprocess.PIPE,
         env={"PATH": os.environ["PATH"], "HOME": os.environ["HOME"]},
     )
-    stdout, stderr = await proc.communicate(json.dumps(body).encode() if body else None)
+    operation = asyncio.create_task(proc.communicate(json.dumps(body).encode() if body else None))
+    try:
+        stdout, stderr = await asyncio.shield(operation)
+    except asyncio.CancelledError:
+        # Let the bounded API request settle before its caller deletes the resources.
+        await operation
+        raise
     if proc.returncode:
         raise RuntimeError("K3s 输入卷操作失败 " + stderr.decode(errors="replace")[-500:])
     return json.loads(stdout) if stdout and "-o" in args else None
@@ -216,6 +224,33 @@ async def kubectl(executor, *args, body=None):
 
 async def remove(executor, kind, name):
     await kubectl(executor, "delete", kind, name, "--ignore-not-found", "--wait=false")
+
+
+async def discard_stage(executor, kind, owner):
+    # A lost create response gives us no UID. Match our unique label in the API,
+    # never delete a same-named object owned by another request.
+    await kubectl(
+        executor, "delete", kind, "-l", f"{STAGING}={owner}", "--ignore-not-found", "--wait=false"
+    )
+
+
+async def reap_suspended(executor):
+    """A suspended Job never reaches the TTL controller after a process crash."""
+    try:
+        result = await kubectl(executor, "get", "jobs", "-l", STAGING, "-o", "json")
+        for job in result["items"]:
+            meta = job["metadata"]
+            owner = meta["labels"].get(STAGING, "")
+            if (
+                job["spec"].get("suspend") is not True
+                or not re.fullmatch("[0-9a-f]{32}", owner)
+                or meta["name"] not in ("kl-source-" + owner, "kl-cache-" + owner)
+                or time.time() - datetime.fromisoformat(meta["creationTimestamp"]).timestamp() < 300
+            ):
+                continue
+            await discard_stage(executor, "job,pvc", owner)
+    except (KeyError, ValueError, RuntimeError, OSError):
+        logging.getLogger(__name__).exception("暂停的输入任务清理失败")
 
 
 async def upload(executor, name, bundle):
@@ -242,7 +277,8 @@ async def upload(executor, name, bundle):
 @asynccontextmanager
 async def stage(executor, inputs, bundle, digest, nodes, *, persistent=False, key=None):
     """The scheduler places the unpack Job. Its local PVC then constrains OpenSandbox to that node."""
-    name = ("kl-cache-" if persistent else "kl-source-") + uuid4().hex
+    owner = uuid4().hex
+    name = ("kl-cache-" if persistent else "kl-source-") + owner
     claim, job = manifests(
         name,
         inputs.image if inputs else executor.image,
@@ -252,6 +288,8 @@ async def stage(executor, inputs, bundle, digest, nodes, *, persistent=False, ke
         nodes,
         persistent=persistent,
     )
+    for resource in (claim, job):
+        resource["metadata"]["labels"][STAGING] = owner
     if key:
         # The Job is the publication record. Its TTL also collects the dependent PVC.
         for resource in (claim, job):
@@ -259,8 +297,8 @@ async def stage(executor, inputs, bundle, digest, nodes, *, persistent=False, ke
             meta["labels"] = {**meta["labels"], SNAPSHOT: key[:40]}
             meta["annotations"] = {SNAPSHOT: key, SHA: digest}
     keep = False
-    created = await kubectl(executor, "create", "-f", "-", "-o", "json", body=job)
     try:
+        created = await kubectl(executor, "create", "-f", "-", "-o", "json", body=job)
         if not persistent:
             claim["metadata"]["ownerReferences"] = [
                 dict(apiVersion="batch/v1", kind="Job", name=name, uid=created["metadata"]["uid"])
@@ -296,10 +334,10 @@ async def stage(executor, inputs, bundle, digest, nodes, *, persistent=False, ke
     finally:
         if not (keep and key):
             try:
-                await remove(executor, "job", name)
+                await discard_stage(executor, "job", owner)
             finally:
                 if not keep:
-                    await remove(executor, "pvc", name)
+                    await discard_stage(executor, "pvc", owner)
 
 
 def mounts(projection, volumes, roots, source, digest, node):
@@ -445,7 +483,9 @@ async def source_volume(executor, projection, label, key, nodes):
 
 
 @asynccontextmanager
-async def localize(executor, projection, volumes, *, node=None, receipt=None):
+async def localize(
+    executor, projection, volumes, *, node=None, receipt=None, checkout=None, allow_build=True
+):
     if not projection or not projection.cache:
         yield volumes
         return
@@ -457,7 +497,16 @@ async def localize(executor, projection, volumes, *, node=None, receipt=None):
     snapshot = next((v for v in volumes if v["mountPath"] == "/work"), None)
     label = snapshot["subPath"].split("/")[-1] if snapshot else None
     if projection.git_cache:
-        yield await git_cache.snapshot(projection, volumes, label, receipt, archive, node)
+        yield await git_cache.snapshot(
+            projection,
+            volumes,
+            label,
+            receipt,
+            archive,
+            node,
+            checkout=checkout,
+            allow_build=allow_build,
+        )
         return
     if label and projection.inputs.image_inputs and node is None:
         # The kubelet resolves the immutable image *after* scheduling. No local

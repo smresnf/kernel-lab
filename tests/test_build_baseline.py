@@ -149,6 +149,10 @@ def test_both_trusted_heads_deduplicate_and_failed_build_never_publishes(config,
     assert [tag[-40:] for tag in registry if tag.startswith("baseline-")] == [first]
     config["refs"].append(config["refs"][0])
     service.update()
+    assert len(calls) == 2  # No retry while the identical revision is cooling down.
+    now = publisher.time.time()
+    monkeypatch.setattr(publisher.time, "time", lambda: now + 61)
+    service.update()
     service.update()
     assert len(calls) == 3
     assert {tag[-40:] for tag in registry if tag.startswith("baseline-")} == {first, second}
@@ -231,6 +235,10 @@ def test_exact_digest_missing_and_readonly_identity(source, monkeypatch):
 
     monkeypatch.setattr(oci, "crane", hit)
     value = asyncio.run(baseline.resolve(pr, "c"))
+    assert asyncio.run(baseline.resolve(pr, "baseline", checkout=(root, second))) == value
+    (root / "added.h").write_text("shadow")
+    shadow = commit(root)
+    assert asyncio.run(baseline.resolve(pr, "baseline", checkout=(root, shadow))) is None
     assert value.revision == first
     assert value.reference == "reg@" + DEPS
     assert "kl-build-a" in oci.ImageInputs([], [], "key", IMAGE, build=value).labels()
@@ -278,3 +286,32 @@ def test_export_checks_for_silent_truncation(config, tmp_path, monkeypatch, reco
             service.export("reader", tmp_path)
         assert not output.exists()
     assert len(copies) == 2
+
+
+def test_failed_tip_backs_off_across_scans_but_not_new_commits(config, source, monkeypatch):
+    root, first, second = source
+    repo.git(root, "update-ref", "refs/heads/delivery", second)
+    config["refs"] = [dict(repo=str(root), ref="refs/heads/" + name) for name in ("main", "delivery")]
+    calls = []
+
+    def fail(self, repo, revision, *args):
+        calls.append(revision)
+        raise RuntimeError("compile failure")
+
+    monkeypatch.setattr(publisher.Publisher, "publish", fail)
+    monkeypatch.setattr(publisher.Publisher, "crane", lambda *args: "")
+    clock = [1000]
+    monkeypatch.setattr(publisher.time, "time", lambda: clock[0])
+    for delay in (60, 120, 240, 480, 960, 1800, 1800):
+        before = len(calls)
+        with pytest.raises(RuntimeError, match="Unpublished"):
+            publisher.Publisher(config).update()
+        clock[0] += delay - 1
+        publisher.Publisher(config).update()
+        assert calls[before:] == [second]
+        clock[0] += 1
+    clock[0] -= 1
+    repo.git(root, "update-ref", "refs/heads/delivery", first)
+    with pytest.raises(RuntimeError, match="Unpublished"):
+        publisher.Publisher(config).update()
+    assert calls[-1] == first

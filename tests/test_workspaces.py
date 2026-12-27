@@ -146,3 +146,44 @@ def test_snapshot_key_and_receipt_require_the_same_frozen_inputs():
     for bad in ("", output + "\n" + output, output[:-1] + "0", "KL_BUILD_SAVED " + digest):
         with pytest.raises(RuntimeError):
             verification.snapshot_receipt(restored, key, bad)
+
+
+@pytest.mark.parametrize("image", [False, True])
+def test_development_places_legacy_source_with_existing_work_volume(tmp_path, monkeypatch, image):
+    from contextlib import asynccontextmanager
+
+    owner = workspaces.Round(SimpleNamespace(workspace_class="local-path"), tmp_path)
+    projection = SimpleNamespace(git_cache=image)
+    observed = []
+
+    async def kubectl(*args, **kwargs):
+        pass
+
+    @asynccontextmanager
+    async def localize(executor, pr, volumes, **options):
+        observed.append(options)
+        yield volumes
+
+    monkeypatch.setattr(local_inputs, "kubectl", kubectl)
+    monkeypatch.setattr(local_inputs, "localize", localize)
+
+    async def run():
+        row = dict(lane="d1", base="candidate")
+        async with owner.development_inputs(row, projection, [], tmp_path) as (_, first):
+            first.result = dict(pod="pod1", node="worker-a", tree="tree")
+        async with owner.development_inputs(dict(row, resume="thread"), projection, [], tmp_path) as (
+            _,
+            again,
+        ):
+            assert again.claim == first.claim
+        async with owner.development_inputs(
+            dict(row, port=dict(conflicts=["a.h"])), projection, [], tmp_path
+        ):
+            pass
+        assert observed[0]["node"] is None
+        assert observed[1]["node"] == (None if image else "worker-a")
+        assert observed[0]["checkout"] == (tmp_path, "candidate")
+        assert [o["allow_build"] for o in observed] == [True, False, False]
+        await owner.close()
+
+    asyncio.run(run())

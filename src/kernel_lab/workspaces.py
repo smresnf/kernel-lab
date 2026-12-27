@@ -68,14 +68,36 @@ class Round:
     async def close(self):
         await release(self.executor, self.marker)
 
-    def development(self, row, volumes):
+    def development(self, row, volumes, *, image=False):
         # Plain checkouts need no helper. The legacy PVC layout has no Git
         # init container to create writable parents under nested mount points.
-        if not isinstance(volumes, ImageInputs) and any(
-            v["mountPath"].startswith("/work/") for v in volumes
+        if (
+            not image
+            and not isinstance(volumes, ImageInputs)
+            and any(v["mountPath"].startswith("/work/") for v in volumes)
         ):
             return nullcontext(None)
         return self.lease("dev", row["lane"], restore=bool(row.get("resume")))
+
+    @asynccontextmanager
+    async def development_inputs(self, row, projection, volumes, parent):
+        """Resolve local source claims only after the existing workspace is known."""
+        image = bool(projection and projection.git_cache)
+        async with self.development(row, volumes, image=image) as workspace:
+            prior = workspace and workspace.prior
+            node = None
+            if prior and not image and self.executor.workspace_class == "local-path":
+                node = prior["node"]
+            async with local_inputs.localize(
+                self.executor,
+                projection,
+                volumes,
+                node=node,
+                receipt=row,
+                checkout=(parent, row["base"]),
+                allow_build=not (prior or row.get("port", {}).get("conflicts")),
+            ) as localized:
+                yield localized, workspace
 
     async def _remove(self, claim):
         try:
