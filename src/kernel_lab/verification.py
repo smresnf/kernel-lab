@@ -42,11 +42,14 @@ def script(steps):
     return "\n".join(shlex.join(["bash", "-eo", "pipefail", "-c", cmd]) for _, cmd in steps)
 
 
-async def run_checks(executor, pod, check, steps, candidate, suite_lanes, scope, workspace):
+async def run_checks(
+    executor, pod, check, steps, candidate, suite_lanes, scope, workspace, *, build_key=None
+):
     """One isolated Bash per check in the same prepared Pod, with one shared deadline."""
     steps = steps or (("main", check.command),)
     receipts = []
     output = []
+    snapshot = {}
     export = ""
     if workspace:
         digest = workspace.prior["sha256"] if workspace.prior else ""
@@ -82,7 +85,10 @@ async def run_checks(executor, pod, check, steps, candidate, suite_lanes, scope,
             output.append(result["output"])
             if result["exit"] != 0 or result.get("timeout"):
                 return dict(result, output="".join(output)[-sandbox.MAX_OUTPUT :], stages=receipts)
-    return dict(result, output="".join(output)[-sandbox.MAX_OUTPUT :], stages=receipts)
+            if name == "main" and workspace:
+                # Later suites may fill the log buffer. Only the builder emits this receipt.
+                snapshot["build_snapshot"] = snapshot_receipt(workspace, build_key, result["output"])
+    return dict(result, output="".join(output)[-sandbox.MAX_OUTPUT :], stages=receipts, **snapshot)
 
 
 def build_key(check, volumes, hashes, base_sha, revision):
@@ -488,7 +494,15 @@ async def run(
         result = {}
         try:
             result = await run_checks(
-                executor, pod, check, steps, candidate, suite_lanes, scope, workspace
+                executor,
+                pod,
+                check,
+                steps,
+                candidate,
+                suite_lanes,
+                scope,
+                workspace,
+                build_key=key if workspace else None,
             )
         finally:
             info["test_ended"] = round(time.time(), 3)
@@ -529,8 +543,6 @@ async def run(
                 result["ccache_error"] = str(exc)[:300]
         if live is not None and result["exit"] == 0:
             if team is not None:
-                if workspace:
-                    result["build_snapshot"] = snapshot_receipt(workspace, key, result["output"])
                 await team.publish(settings, check, box, volumes, root, result)
                 if workspace:
                     workspace.result = dict(

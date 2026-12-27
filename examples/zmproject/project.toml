@@ -109,6 +109,7 @@ unset CCACHE_STATSLOG
 
 [projects.zm.pod_check.suites]
 triangles = '''
+source "$(python3 -I -c 'import json; print(json.load(open("/tests/mounts.json"))["build"]["target"])')"
 cat >/out/independent.cpp <<'CPP'
 #include <zmkernel/math/contact.h>
 #include <zmkernel/math/dist.h>
