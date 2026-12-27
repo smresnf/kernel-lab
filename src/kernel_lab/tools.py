@@ -50,13 +50,23 @@ def lead_tools():
 
     @mcp.tool()
     async def dispatch(
-        goal: str, sources: list[str] | None = None, reason: str = "", stop_when: str = ""
+        goal: str,
+        sources: list[str] | None = None,
+        reason: str = "",
+        stop_when: str = "",
+        covers: list[str] | None = None,
     ) -> dict:
         """Start an independent task with optional accepted patches in /out/d1.patch etc.
+        Only list exact source IDs in covers if this task must also deliver their full goals.
         Supplying the same source versions in any order includes their joint rejection reports and files.
         """
         return await call(
-            kind="dispatch", goal=goal, sources=sources or [], reason=reason, stop_when=stop_when
+            kind="dispatch",
+            goal=goal,
+            sources=sources or [],
+            reason=reason,
+            stop_when=stop_when,
+            covers=covers or [],
         )
 
     @mcp.tool()

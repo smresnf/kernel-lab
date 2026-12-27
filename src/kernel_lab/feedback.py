@@ -31,11 +31,28 @@ def rejected_integrations(record):
 def carryover(rounds):
     """Latest durable work per lane, including tasks deferred for more than one round."""
     latest = {}
-    delivered = set()
-    for record in rounds:  # newest first
-        for item in reversed(record["agents"]):
-            if item["id"] == record.get("integration") or item["id"] in delivered:
-                delivered.update(item.get("sources", []))
+    records = list(rounds)
+    roots, versions, delivered = {}, {}, set()
+    for record in reversed(records):
+        for item in record["agents"]:
+            key = item["id"]
+            if item["role"] == "integration" and key == record.get("integration"):
+                delivered.update(item["sources"])
+            if item["role"] != "dev":
+                continue
+            lane = item.get("lane", key)
+            origin = item.get("redesigned_from", {}).get("task")
+            roots.setdefault(lane, roots.get(origin, lane))
+            roots[key] = roots[lane]
+            versions[key] = item
+    # Only goals explicitly included in the reviewed scope travel with a
+    # delivery. Development sources alone are references to patch files.
+    stack = list(delivered)
+    while stack:
+        extra = set(versions.get(stack.pop(), {}).get("covers", ())) - delivered
+        delivered.update(extra)
+        stack.extend(extra)
+    for record in records:  # newest first
         reviews = {a["candidate_of"]: a for a in record["agents"] if a["role"] == "review"}
         for dev in reversed(record["agents"]):
             if dev["role"] != "dev":
@@ -53,18 +70,17 @@ def carryover(rounds):
                 continue
             latest.setdefault(dev.get("lane", dev["id"]), (record, dev, reviews.get(dev["id"])))
     # A single pass is evidence for a candidate, never a delivery receipt.
-    versions = {entry[1]["id"]: entry for entry in latest.values()}
-    pending = {key: entry for key, entry in versions.items() if key not in delivered}
+    durable = {entry[1]["id"]: entry for entry in latest.values()}
+    pending = {key: entry for key, entry in durable.items() if key not in delivered}
     # A delivery should not make an older, failed combination appear new again.
-    related = {k: v for k, v in related_versions(versions).items() if k in pending}
-    # The original thread is still recoverable, but its delivered alternative
-    # already covers the same goal. Do not list it as another open task.
-    for key, (_, dev, _) in versions.items():
-        original = dev.get("redesigned_from", {}).get("task")
-        if key in delivered and original in pending:
-            related[original] = key
-        elif original in delivered and key in pending:
-            related[key] = original
+    related = {k: v for k, v in related_versions(durable).items() if k in pending}
+    # A redesign keeps the original goal through later attempts on either
+    # thread. Prefer the shipped version, otherwise the newest durable one.
+    primary = {roots[k]: k for k in sorted(delivered) if k in roots}
+    for key in pending:
+        chosen = primary.setdefault(roots[key], key)
+        if chosen != key:
+            related[key] = chosen
     return pending, related
 
 
@@ -77,7 +93,7 @@ def related_versions(versions):
     """Group older inputs for display only. They stay inspectable and recoverable."""
     related = {}
     for key, (_, dev, review) in versions.items():
-        if not dev.get("candidate") or not (sources := dev.get("sources")):
+        if not dev.get("candidate") or not (sources := dev.get("covers")):
             continue
         # A failed combination does not replace its independent parts.
         if len(sources) > 1 and not (review and review.get("verdict") == "pass"):
@@ -93,11 +109,11 @@ def related_versions(versions):
         while stack:
             part = versions.get(stack.pop())
             if part:
-                parents = set(part[1].get("sources", [])) - inputs
+                parents = set(part[1].get("covers", [])) - inputs
                 inputs.update(parents)
                 stack.extend(parents)
         for other, (_, earlier, report) in versions.items():
-            parts = earlier.get("sources", [])
+            parts = earlier.get("covers", [])
             if (
                 len(parts) > 1
                 and set(parts) <= inputs

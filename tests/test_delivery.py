@@ -259,3 +259,44 @@ def test_restore_uses_only_reviewed_combination_and_keeps_upstream_untouched(tmp
     recovered["error"] = "整轮总时限已到"
     finish_record(recovered, "failed")
     assert recovered["state"] == "completed" and "时限" in recovered["post_delivery_error"]
+
+
+@pytest.mark.parametrize("include", [False, True])
+def test_patch_reference_only_closes_a_goal_if_reviewed_and_shipped(tmp_path, include):
+    async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
+        event("thread", resume or uuid4().hex)
+        key = directory.name
+        if lead:
+            if key == "l1":
+                return str(await handle(dict(kind="dispatch", goal="create file A")))
+            if key == "l2":
+                request = dict(kind="dispatch", goal="create file B", sources=["d1"])
+                assert "error" in await handle(dict(**request, covers=["d99"]))
+                return str(await handle(dict(**request, covers=["d1"] if include else [])))
+            result = await handle(dict(kind="integrate", tasks=["d2"]))
+            return str(await handle(dict(kind="verify", task=result["id"])))
+        if review:
+            await handle(dict(kind="bash", command="ls"))
+            return json.dumps(dict(verdict="pass", summary="tested", reproduction="ls"))
+        command = "echo one >A" if key == "d1" else "test -s /out/d1.patch && echo two >B"
+        if key == "d2" and include:
+            command += " && echo one >A"
+        assert (await handle(dict(kind="bash", command=command)))["exit"] == 0
+        return "changes"
+
+    async def run():
+        lab = Lab(configuration(tmp_path), tmp_path / "runs", execute)
+        record = lab.start(launch())
+        await lab.active[record["id"]].task
+        assert record.get("integration") == "d3", [(a["id"], a.get("error")) for a in record["agents"]]
+        rows = {a["id"]: a for a in record["agents"]}
+        assert rows["r2"]["goal"] == rows["d2"]["goal"]
+        assert ("create file A" in rows["r3"]["delivery_scope"][0]["goal"]) == include
+        tree = repo.git(
+            lab.deliveries["sample"].path, "ls-tree", "--name-only", delivery.REF
+        ).splitlines()
+        assert "B" in tree and ("A" in tree) == include
+        assert set(feedback.unfinished([record])) == (set() if include else {"d1"})
+        assert bool(lab.continuation_error(record)) == include
+
+    asyncio.run(run())

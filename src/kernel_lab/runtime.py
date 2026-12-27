@@ -630,6 +630,8 @@ class Run:
             row["redesigned_from"] = dict(run=previous["id"], task=dev["id"])
         elif dev and dev.get("redesigned_from"):
             row["redesigned_from"] = dev["redesigned_from"]
+        if dev and dev.get("covers"):
+            row["covers"] = dev["covers"]
         refs = list(dev.get("feedback", [])) if dev else []
         history = self.history[row["lane"]]
         if dev and not history:
@@ -783,7 +785,17 @@ class Run:
         return row
 
     async def solve(
-        self, lane, dev, review, *, goal=None, sources=(), previous=None, direction="", redesign=None
+        self,
+        lane,
+        dev,
+        review,
+        *,
+        goal=None,
+        sources=(),
+        previous=None,
+        direction="",
+        redesign=None,
+        covers=(),
     ):
         index = int(lane[1:])
         self.history[lane] = []
@@ -793,6 +805,8 @@ class Run:
             row = self.new("dev", index, attempt=attempt)
             if goal:
                 row.update(goal=goal, sources=list(sources))
+            if covers:
+                row["covers"] = list(covers)
             if direction:
                 row["direction"] = direction
             try:

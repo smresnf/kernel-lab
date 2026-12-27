@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from kernel_lab import feedback, repo
+from kernel_lab import feedback, pods, repo
 from kernel_lab.config import Launch, Settings
 from kernel_lab.runtime import Lab
 
@@ -704,7 +704,7 @@ def test_group_related_work_without_hiding_independent_alternatives():
 
     def entry(key, verdict, *sources):
         time = 10 * len(pending)
-        dev = dict(candidate={"sha": key}, sources=list(sources), started=time, ended=time + 5)
+        dev = dict(candidate={"sha": key}, covers=list(sources), started=time, ended=time + 5)
         pending[key] = ({}, dev, dict(state="completed", verdict=verdict))
 
     entry("a", "pass")
@@ -804,6 +804,7 @@ def test_shipped_combination_does_not_reactivate_failed_predecessor():
                 lane=key,
                 candidate={"sha": key},
                 sources=sources,
+                covers=sources,
                 started=t,
                 ended=t + 2,
             )
@@ -820,12 +821,12 @@ def test_shipped_combination_does_not_reactivate_failed_predecessor():
     assert set(saved) == {"d3"} and related["d3"] == "d5"
 
 
-@pytest.mark.parametrize("joint", [False, True])
-def test_lead_can_switch_developer_with_evidence_but_no_old_solution(tmp_path, joint):
+@pytest.mark.parametrize("joint,disconnect", [(False, False), (True, False), (False, True)])
+def test_lead_can_switch_developer_with_evidence_but_no_old_solution(tmp_path, joint, disconnect):
     root = tmp_path / "runs"
     cfg = settings(tmp_path)
     old = "d1" if joint else "d1v3"
-    new = "d3" if joint else "d2"
+    new = "d3" if joint or disconnect else "d2"
     plan = dict(reason="check the invariant", stop_when="same failure class")
     expected = ["r2"] if joint else ["r1", "r1v2", "r1v3"]
 
@@ -845,7 +846,7 @@ def test_lead_can_switch_developer_with_evidence_but_no_old_solution(tmp_path, j
         if lead:
             status = await call("list")
             tasks = status["tasks"]
-            if not status["unfinished"]:
+            if not status["unfinished"] and not status["related_versions"]:
                 if not tasks:
                     await call("dispatch", goal="repair this defect", **plan)
                     return "start"
@@ -866,18 +867,21 @@ def test_lead_can_switch_developer_with_evidence_but_no_old_solution(tmp_path, j
                     assert dev["last_decision"] == dict(task="d1v3", **plan)
                 return "pause this approach"
             assert status["previous_conclusion"] == "pause this approach"
-            assert status["unfinished"][0]["id"] == old
-            if not tasks:
+            if not tasks or tasks[-1].get("redispatchable"):
+                assert status["unfinished"][0]["id"] == old
                 for invalid in (dict(goal="new"), dict(sources=[old])):
                     assert "error" in await handle(dict(kind="dispatch", redesign_from=old, **invalid))
                 for stale in ("d1v2", "d42"):
                     assert "error" in await handle(dict(kind="dispatch", redesign_from=stale))
                 start = await call("dispatch", redesign_from=old, **plan)
-                assert start == dict(task=new, goal="repair this defect")
+                assert start == dict(
+                    task="d2" if disconnect and not tasks else new, goal="repair this defect"
+                )
                 assert "error" in await handle(dict(kind="dispatch", redesign_from=old))
                 return "fresh design"
-            assert key == "l2" and tasks[0]["last_decision"] == dict(task=new, **plan)
-            assert tasks[0]["changes"] == dict(
+            assert not status["unfinished"] and status["related_versions"][0]["id"] == old
+            assert tasks[-1]["last_decision"] == dict(task=new, **plan)
+            assert tasks[-1]["changes"] == dict(
                 other=dict(files=1, added=1, removed=0), tests=dict(files=1, added=1, removed=0)
             )
             await integrate(new)
@@ -886,6 +890,8 @@ def test_lead_can_switch_developer_with_evidence_but_no_old_solution(tmp_path, j
         async def sh(command):
             assert (await call("bash", command=command))["exit"] == 0
 
+        if disconnect and key == "d2":
+            raise pods.ForwardLost("disconnected")
         if key in (new, "r" + new[1:]):
             assert not resume and "repair this defect" in prompt
             assert plan["reason"] not in prompt and "old suggestion" not in prompt
@@ -921,12 +927,64 @@ def test_lead_can_switch_developer_with_evidence_but_no_old_solution(tmp_path, j
         await lab.active[second["id"]].task
         assert second.get("integration"), [(a["id"], a.get("error")) for a in second["agents"]]
         assert path.read_bytes() == saved
-        dev = next(a for a in second["agents"] if a["role"] == "dev")
+        dev = next(a for a in second["agents"] if a["id"] == new)
         assert dev["base"] == first["base"] and not dev.get("resumed_thread")
         assert dev["redesigned_from"] == dict(run=first["id"], task=old)
         assert [r["review"] for r in dev["feedback"]] == expected
         assert not feedback.unfinished([second, first])
         pending, related = feedback.carryover([second, first])
         assert old in pending and related[old] == new
+
+    asyncio.run(run())
+
+
+def test_redesign_goal_survives_retries_on_either_thread_and_chained_handoffs():
+    def dev(lane, version, original=None):
+        row = dict(role="dev", lane=lane, id=version, state="completed", candidate=dict(sha=version))
+        if original:
+            row["redesigned_from"] = dict(task=original)
+        return row
+
+    old = dict(agents=[dev("d1", "d1v2"), dev("d2", "d2", "d1v2")])
+    new = dict(agents=[dev("d1", "d1v3"), dev("d3", "d3", "d2"), dev("d3", "d3v2", "d2")])
+    assert set(feedback.unfinished([new, old])) == {"d3v2"}
+    for shipped in ("d3v2", "d2", "d1v3", "d1v2"):
+        end = dict(integration="d4", agents=[dict(role="integration", id="d4", sources=[shipped])])
+        saved, related = feedback.carryover([end, new, old])
+        assert set(saved) == {"d1v3", "d2", "d3v2"} - {shipped}
+        assert related == dict.fromkeys(saved, shipped)
+        assert not feedback.unfinished([end, new, old])
+
+
+def test_concurrent_rechecks_respect_single_inflight_slot(tmp_path):
+    seen = []
+
+    async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
+        event("thread", resume or uuid4().hex)
+        key = directory.name
+        if lead:
+            tasks = (await handle(dict(kind="list")))["tasks"]
+            if len(tasks) < 3:
+                return str(await handle(dict(kind="dispatch", goal=f"work{len(tasks)}")))
+            if not seen:
+                results = await asyncio.gather(
+                    *(handle(dict(kind="verify", task=t["id"])) for t in tasks)
+                )
+                seen.extend(results)
+                assert (await handle(dict(kind="list")))["available"] == 0
+            return "done"
+        if review:
+            await handle(dict(kind="bash", command="cat name"))
+            return json.dumps(dict(verdict="uncertain", summary="inconclusive", reproduction="test"))
+        await handle(dict(kind="bash", command=f"echo {key} >>name"))
+        return "changes"
+
+    async def run():
+        lab = Lab(settings(tmp_path), tmp_path / "runs", execute)
+        record = lab.start(launch().model_copy(update=dict(developers=1)))
+        await lab.active[record["id"]].task
+        assert not [a for a in record["agents"] if a.get("error")]
+        assert sum("并发已满" in r.get("error", "") for r in seen) == 2
+        assert len([a for a in record["agents"] if a.get("recheck")]) == 1
 
     asyncio.run(run())

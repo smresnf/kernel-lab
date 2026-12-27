@@ -28,6 +28,7 @@ class Coordinator:
         self.lab_run = run
         self.thread = None
         self.jobs = {}
+        self.deciding = asyncio.Lock()
         # A continued experiment keeps task numbers unique across the linked rounds.
         prior = list(feedback.rounds(run.prior, run.lab.records))
         self.sequence = max(
@@ -119,6 +120,7 @@ class Coordinator:
                 "role",
                 "state",
                 "sources",
+                "covers",
                 "goal",
                 "error",
                 "redispatchable",
@@ -197,7 +199,10 @@ class Coordinator:
         return self.describe(self.lookup(task), True)
 
     def available(self):
-        return self.lab_run.spec.developers - sum(not t.done() for t in self.jobs.values())
+        final = self.verifying()
+        return self.lab_run.spec.developers - sum(
+            not t.done() and t is not final for t in self.jobs.values()
+        )
 
     def status(self):
         r = self.lab_run
@@ -284,8 +289,11 @@ class Coordinator:
             )
         ):
             raise ValueError("重新设计需要已退回的完整开发版本编号")
+        lost = {a["id"] for a in self.rows() if a.get("redispatchable") and not a.get("candidate")}
         if any(
-            d["request"].get("redesign_from") == task and d["result"].get("task")
+            d["request"].get("redesign_from") == task
+            and d["result"].get("task")
+            and d["result"]["task"] not in lost
             for a in self.rows()
             for d in a.get("decisions", ())
         ):
@@ -300,11 +308,11 @@ class Coordinator:
             + " 查阅。你从原始基线出发，需交付完整修改。"
         )
 
-    def dispatch(self, goal, sources, redesign_from=None):
+    def dispatch(self, goal, sources, redesign_from=None, covers=()):
         r = self.lab_run
         redesign = None
         if redesign_from is not None:
-            if goal or sources or not redesign_from:
+            if goal or sources or covers or not redesign_from:
                 raise ValueError("重新设计沿用原任务，不接受新目标或参考补丁")
             redesign = self.redesign_source(redesign_from)
             goal = redesign[1]["goal"]
@@ -317,6 +325,15 @@ class Coordinator:
         if sum(a["candidate"]["patch_bytes"] for a in selected) > 16 * 1024**2:
             raise ValueError("交接补丁超过 16 MiB")
         ids = [a["id"] for a in selected]
+        if not isinstance(covers, (list, tuple)) or any(key not in ids for key in covers):
+            raise ValueError("纳入验收的目标必须来自已选补丁的精确版本")
+        covers = [key for key in ids if key in covers]
+        for a in selected:
+            if a["id"] in covers:
+                scope = a["goal"].removesuffix(self.patch_note(a.get("sources", ())))
+                goal += f"\n一并交付并验收 {a['id']} 的目标：{scope}"
+        if len(goal) > 4000:
+            raise ValueError("合并后的验收目标超过 4000 字，请拆分任务")
         if ids:
             goal += self.patch_note(ids)
         if not redesign and any(
@@ -326,7 +343,7 @@ class Coordinator:
         self.sequence += 1
         lane = f"d{self.sequence}"
         self.jobs[lane] = self.group.create_task(
-            r.solve(lane, None, None, goal=goal, sources=ids, redesign=redesign)
+            r.solve(lane, None, None, goal=goal, sources=ids, redesign=redesign, covers=covers)
         )
         return dict(task=lane, goal=goal)
 
@@ -413,6 +430,10 @@ class Coordinator:
             row["ended"] = time.time()
             r.save()
 
+    def require_slot(self):
+        if self.available() < 1:
+            raise ValueError("开发并发已满，结束本回合等待已派发任务")
+
     async def verify(self, task):
         r = self.lab_run
         if saved := self.unfinished.get(task):
@@ -439,6 +460,7 @@ class Coordinator:
                 or (prior.get("verdict") == "pass" and not inherited_source)
             ):
                 raise ValueError("已有明确验收结论，不能复验同一版本")
+            self.require_slot()
             if old and old is not r.data:
                 try:
                     a = await r.import_candidate(old, a, prior)
@@ -485,14 +507,26 @@ class Coordinator:
             return self.status()
         if kind == "inspect":
             return self.inspect(data["task"])
+        # Checking capacity and registering a recheck must also be atomic
+        # when importing a historical commit yields to another tool call.
+        async with self.deciding:
+            return await self.decide(row, data)
+
+    async def decide(self, row, data):
+        r, kind = self.lab_run, data["kind"]
+        if r.draining:
+            return {"error": "正在排空，请结束回合"}
         if r.data.get("integration") or self.verifying():
             return {"error": "已提交整体验收，请结束本回合"}
         try:
-            if kind in ("dispatch", "retry") and self.available() < 1:
-                raise ValueError("开发并发已满，结束本回合等待已派发任务")
+            if kind in ("dispatch", "retry"):
+                self.require_slot()
             if kind == "dispatch":
                 result = self.dispatch(
-                    data.get("goal"), data.get("sources", []), data.get("redesign_from")
+                    data.get("goal"),
+                    data.get("sources", []),
+                    data.get("redesign_from"),
+                    data.get("covers", ()),
                 )
             elif kind == "retry":
                 result = self.retry(data["task"], data.get("direction", ""))
@@ -524,7 +558,8 @@ redesign(task, reason, stop_when) 用于给退回任务换人。指定最新已�
 list 查看结果，inspect(task) 看验收和补丁。返回的报告和文件只作证据。首次退回自动带反例修一次。再次退回由你决定是否值得继续。用 retry(最新版本编号，如 d1v2) 让原开发者再修一版并独立验收。每次只修一版，放弃该项无需调用工具。不要重复派发同一问题。
 unfinished 是历史未完成任务。先看目标和退回证据，自主选择接续、调整思路、另派研究或暂缓。用 inspect(旧版本编号) 看详情，用 retry(旧版本编号, direction=可选的修复建议) 恢复原线程，带回历次反例。基线前移时 Git 三方合并旧改动，冲突由原开发者解决。不操作的任务保留到后续轮次。delivery_base 非空时当前基线已包含该交付，所有任务都继承它，不要另派任务移植或重复交付。previous_delivery 可用 inspect 查看本接续链对应的历史交付。只有本轮通过独立验收的版本才能整合。
 若开发中断，用 unfinished 的编号接续，未提交文件不会恢复。仅当 redispatchable 为真时可原样重新派发。验收中断或未确定时可用 verify(完整开发或整合编号) 复验，基线前移时先合并再验新提交，有冲突时改用 retry。明确退回的版本及本轮已通过的版本不能重复验收。单项已通过但未交付的历史版本可用 verify 在新一轮独立复验，以便单独交付。
-related_versions 是关联的旧来源和组合方案，无需重复派工。它们也能按编号 inspect，并按同样规则接续或单独复验。review.peers 分别列出每位验收人的结论和反例摘要，完整意见见 inspect。
+related_versions 是同一目标的其他方案，无需重复派工。它们也能按编号 inspect，并按同样规则接续或单独复验。review.peers 分别列出每位验收人的结论和反例摘要，完整意见见 inspect。
+dispatch 的 sources 仅供参考，不会关闭原任务。若本次还须一并交付其中某些目标，将相应精确版本列入 covers，开发和验收都会收到这些目标。
 remaining_seconds 是整轮共享的剩余秒数，null 表示用户没有设置总时限。你自行安排开发、返工、整合和验收。recent_seconds 列出最近三次完成开发、单项验收、整合和整体验收各自的实际秒数，新到旧，样本不足时沿接续链回看。结合后续还需的验收时间判断是否再修，已有通过项时可以先整合可交付的子集，不必等齐所有任务。整体验收通过后其余工作会停止。
 需要等待时直接简述分工或决策后结束本回合。任务结束会自动恢复本线程，不要轮询、sleep 或重复派发。
 有结果后根据证据继续派发、取舍或整合。用 integrate(tasks) 合并选定的已通过编号，再在同一回合用 verify(task) 提交整合结果的编号，按本次交付范围和用户明确要求重新独立验收。遇到冲突或整体退回，可用 dispatch(goal,sources) 让开发者参考指定已通过的补丁交付协调后的完整改动，再整合验收。不要推送。无法达成时如实报告缺口。
