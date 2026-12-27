@@ -1075,9 +1075,15 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
 ):
     fake_pods(configuration, tmp_path, monkeypatch)
     configuration.projects["x"].pod_check = PodCheck(
-        command="check", image="tools", parallel_review=True
+        command="check",
+        image="tools",
+        parallel_review=True,
+        suites={"numbered": "test-suite"},
+        lane_suites=["numbered"],
     )
     scopes = []
+    suite_lanes = []
+    replayed = []
     active = {}
     peers = {}
     counts = {"r1": 2, "r1v2": 2, "r2": 1} if repair else {"r1": 2, "r2": 1}
@@ -1108,7 +1114,12 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
 
     async def execute(executor, pod, cmd, *args, **kwargs):
         if "KL_TEST_SCOPE=" in cmd:
-            scopes.append(cmd.split("KL_TEST_SCOPE=")[1].splitlines()[0])
+            if cmd.endswith("\ncheck\n"):
+                scopes.append(cmd.split("KL_TEST_SCOPE=")[1].splitlines()[0])
+            elif cmd.endswith("\ntest-suite\n"):
+                suite_lanes.append(cmd.split("LAB_CANDIDATE=")[1].split()[0])
+            else:
+                assert cmd.endswith("\ngrep fixed version\n")
         elif "results.json" in cmd:
             result = json.loads((active[pod] / "results.json").read_bytes())
             assert result["executor"]["pod"] not in active
@@ -1129,7 +1140,10 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
         group = name.split("-")[0]
         assert "/tests/results.json" in prompt
         if group == "r2" and not changed:
-            assert agent.SINGLE_SOURCE_FOCUS in prompt
+            if replayed:
+                assert sum(f in prompt for f in agent.REVIEW_FOCUS) == 1
+            else:
+                assert agent.SINGLE_SOURCE_FOCUS in prompt
             if repair:
                 for i in (1, 2):
                     assert f"run-r1-p{i}" in prompt
@@ -1187,13 +1201,18 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
 
     async def check():
         lab = Lab(configuration, tmp_path / "runs", execute=lead)
-        record = lab.start(request(developers=1, reviewers=1, coordinated=True, slots=3, per_agent=1))
+        record = lab.start(
+            request(
+                developers=1, reviewers=1, coordinated=True, slots=3, per_agent=1, check_suite="numbered"
+            )
+        )
         await asyncio.wait_for(lab.active[record["id"]].task, 20)
         agents = {r["id"]: r for r in record["agents"]}
         assert record.get("integration") == "d2", [
             (r["id"], r.get("error"), r.get("answer")) for r in record["agents"]
         ]
         assert not active and len(peers) == sum(counts.values())
+        assert suite_lanes == ["d1"] * (4 if repair else 3)
         if repair:
             assert scopes == ["full", "targeted", "targeted", "full"]
             assert agents["r1"]["verdict"] == "reject"
@@ -1204,8 +1223,11 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
                 assert agents["r2"]["reused_review"] == "r1v2"
                 assert reviews.valid_team(record, agents["r2"])
                 check = next(c for c in agents["r2"]["commands"] if c.get("results_sha256"))
-                check["executor"]["input_sha256"].pop("/tests/prior/review1-p2-repro.cpp")
+                hashes = check["executor"]["input_sha256"]
+                path = "/tests/prior/review1-p2-repro.cpp"
+                saved = hashes.pop(path)
                 assert not reviews.valid_team(record, agents["r2"])
+                hashes[path] = saved
         else:
             assert scopes == ["full", "targeted", "full"]
             assert agents["r2"]["reused_review"] == "r1"
@@ -1223,6 +1245,18 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
                 if c["kind"] == "pod":
                     log = lab.root / record["id"] / key / f"cmd-{c['id']}.json"
                     assert json.loads(log.read_text())["command"] == c["peer"]
+        if repair and not changed:
+            barriers["r2"] = asyncio.Barrier(3)
+            for target in ("delivery", "d2"):
+                replayed.append(target)
+                replay = lab.start(
+                    request(slots=3, reviewers=1, check_suite="numbered"),
+                    {"run": record["id"], "agent": target},
+                )
+                await asyncio.wait_for(lab.active[replay["id"]].task, 15)
+                integrated = next(a for a in replay["agents"] if a.get("integrated"))
+                assert "reused_review" not in integrated and len(integrated["peers"]) == 3
+                assert integrated["verdict"] == "pass", integrated.get("answer")
 
     asyncio.run(check())
 
@@ -1248,6 +1282,8 @@ def check_reuse_evidence(record):
         lambda r: successful(r["r1"]).update(exit=1),
         lambda r: controlled(r["r1"]).update(results_sha256="other"),
         lambda r: controlled(r["r2"]).update(scope="targeted"),
+        lambda r: controlled(r["r2"]).update(test_lanes=["d2"]),
+        lambda r: controlled(r["r2"])["stages"].pop(),
         lambda r: controlled(r["r2"]).update(exit=1),
         lambda r: controlled(r["r2"])["executor"]["input_sha256"].update({"/tests/change.patch": "new"}),
         lambda r: controlled(r["r2"]).update(build_snapshot={"mode": "restored"}),

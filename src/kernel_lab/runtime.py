@@ -5,7 +5,6 @@ import hashlib
 import json
 import math
 import secrets
-import shlex
 import shutil
 import time
 from contextlib import AsyncExitStack
@@ -215,26 +214,22 @@ class Lab:
             ):
                 raise ValueError("同一个请求 ID 不能更改参数")
             return old
+        steps = ()
         if project.pod_development and (project.pod_check or project.checks):
-            project = project.model_copy(deep=True)
-            check = project.pod_check
-            if spec.check_suite:
-                check.command += "\n" + check.suites[spec.check_suite]
-            commands = [
-                f"printf '%s\\n' {shlex.quote(name)}\nbash -eo pipefail -c {shlex.quote(command)}"
-                for name, command in project.checks.items()
-            ]
-            if check:
-                check.command = "\n".join([check.command, *commands])
+            steps = verification.check_steps(project, spec.check_suite)
+            command = verification.script(steps)
+            if project.pod_check:
+                check = project.pod_check.model_copy(update={"command": command})
             else:
                 env = self.settings.development_settings(project)
-                project.pod_check = PodCheck(
+                check = PodCheck(
                     image=env.executor.image,
                     cpu=env.pod_cpu,
                     memory_mb=env.pod_memory_mb,
                     seconds=min(self.settings.max_command_seconds, 1800),
-                    command="\n".join(commands),
+                    command=command,
                 )
+            project = project.model_copy(update={"pod_check": check})
         store = self.deliveries[spec.project]
         tip = store.head()
         if replay or continued:
@@ -323,7 +318,7 @@ class Lab:
             ),
         )
         write(run_dir / "project.json", project.model_dump(mode="json"))
-        run = Run(self, spec, project, record, run_dir, source, candidates)
+        run = Run(self, spec, project, record, run_dir, source, candidates, steps=steps)
         self.records[key] = record
         self.active[key] = run
         run.save()
@@ -344,7 +339,7 @@ class Lab:
 
 
 class Run:
-    def __init__(self, lab, spec, project: Project, data, directory, source, candidates):
+    def __init__(self, lab, spec, project: Project, data, directory, source, candidates, *, steps=()):
         self.lab = lab
         self.spec = spec
         self.project = project
@@ -366,6 +361,7 @@ class Run:
         self.verification = asyncio.Lock()
         self.baselines = {}
         self.candidates = candidates
+        self.check_steps = steps
         self.slots = asyncio.Semaphore(spec.slots)
         self.per_agent = {}
         self.mounts = {}
@@ -435,6 +431,7 @@ class Run:
                     self.lab.records[self.data["replay"]["run"]] if self.data["replay"] else self.data
                 )
                 by_id = {a["id"]: a for a in original["agents"]}
+                item["source_lanes"] = [by_id[k].get("lane", k) for k in source["sources"]]
                 item["delivery_scope"] = [
                     {
                         "id": key,
@@ -1102,7 +1099,8 @@ test -z "$(git status --porcelain)" """,
         origin = self.source / row["candidate_of"] / "work"
         if repo.revision(origin) != row["sha"] or repo.revision(self.base) != row["base"]:
             raise RuntimeError("源码提交与记录不一致")
-        if (source := reviews.single_source(self.data, row)) and source.get("feedback"):
+        original = self.lab.records[self.data["replay"]["run"]] if self.data["replay"] else self.data
+        if (source := reviews.single_source(original, row)) and source.get("feedback"):
             # The integration has its own lane. Restore the exact candidate's
             # verified counterexamples for both the full check and its reviewers.
             self.history[row["lane"]] = await asyncio.to_thread(self.read_history, source)
@@ -1133,7 +1131,7 @@ test -z "$(git status --porcelain)" """,
     async def baseline(self, row, name, cmd, kind):
         # An optional suite can choose different probes using LAB_CANDIDATE.
         lane = (
-            row["lane"]
+            tuple(row.get("source_lanes") or [row["lane"]])
             if kind == "verify" and self.spec.check_suite in self.project.pod_check.lane_suites
             else None
         )
@@ -1340,14 +1338,19 @@ test -z "$(git status --porcelain)" """,
                 binary=True,
             )
             inputs["attachments"] = self.attachments(row, self.history[row["lane"]])
+        lanes = row.get("source_lanes") or [row["lane"]]
+        numbered = check and self.spec.check_suite in check.lane_suites
+        candidate = lanes[0] if not is_base or numbered else "base"
+        if check:
+            meta["test_lanes"] = lanes if numbered else [candidate]
+            inputs["steps"] = self.check_steps
+            inputs["suite_lanes"] = lanes if numbered else ()
         return await verification.run(
             self.lab.settings.development_settings(self.project),
             check,
             self.projection,
             volumes,
-            row["lane"]
-            if not is_base or (check and self.spec.check_suite in check.lane_suites)
-            else "base",
+            candidate,
             revision=self.data["base"] if is_base else row["sha"],
             live=None if is_base else owner,
             team=team,
@@ -1583,6 +1586,7 @@ test -z "$(git status --porcelain)" """,
                         "artifact",
                         "build_snapshot",
                         "results_sha256",
+                        "stages",
                         "scope",
                     ):
                         if key in result:

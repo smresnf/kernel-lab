@@ -19,6 +19,7 @@ def _controlled(review, scope):
         or command.get("state") != "completed"
         or command.get("exit") != 0
         or command.get("timeout")
+        or any(stage.get("exit") != 0 for stage in command.get("stages", []))
         or not info.get("readonly")
         or info.get("revision") != review["sha"]
         or info.get("baseline") != review["base"]
@@ -57,13 +58,7 @@ def _passed(review, command, count):
 
 def single_source(record, review):
     """Resolve the exact submitted version, never a lane's latest attempt."""
-    if (
-        not review.get("integrated")
-        or record.get("replay")
-        or not record.get("settings", {}).get("parallel_review")
-        or not review.get("sha")
-        or review.get("base") != record["base"]
-    ):
+    if not review.get("integrated") or not review.get("sha") or review.get("base") != record["base"]:
         return None
     by_id = {a["id"]: a for a in record["agents"]}
     merged = by_id.get(review["candidate_of"], {})
@@ -83,6 +78,8 @@ def single_source(record, review):
 
 def reusable(record, review):
     """Called after the full check and again at publication. Never follow historical links."""
+    if record.get("replay") or not record.get("settings", {}).get("parallel_review"):
+        return None
     source = single_source(record, review)
     if not source:
         return None
@@ -101,7 +98,7 @@ def reusable(record, review):
     full = _controlled(review, "full")
     if not targeted or not full or not _passed(prior, targeted, 2):
         return None
-    if any(targeted.get(k) != full.get(k) for k in ("command", "artifact")):
+    if any(targeted.get(k) != full.get(k) for k in ("command", "artifact", "test_lanes", "stages")):
         return None
     if any(targeted["executor"].get(k) != full["executor"].get(k) for k in ("input_sha256", "image")):
         return None

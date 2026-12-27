@@ -25,6 +25,66 @@ class EnvironmentStartError(RuntimeError):
     """No controlled process ran. A baseline may retry allocation once."""
 
 
+def check_steps(project, suite):
+    steps = []
+    if check := project.pod_check:
+        steps.append(("main", check.command))
+        if suite:
+            steps.append(("suite/" + suite, check.suites[suite]))
+    steps.extend(("check/" + name, cmd) for name, cmd in project.checks.items())
+    return tuple(steps)
+
+
+def script(steps):
+    """Command text for receipts. The executor runs each step separately."""
+    if len(steps) == 1:
+        return steps[0][1]
+    return "\n".join(shlex.join(["bash", "-eo", "pipefail", "-c", cmd]) for _, cmd in steps)
+
+
+async def run_checks(executor, pod, check, steps, candidate, suite_lanes, scope, workspace):
+    """One isolated Bash per check in the same prepared Pod, with one shared deadline."""
+    steps = steps or (("main", check.command),)
+    receipts = []
+    output = []
+    export = ""
+    if workspace:
+        digest = workspace.prior["sha256"] if workspace.prior else ""
+        export = f"export KL_BUILD_CACHE=/kl-build KL_BUILD_RESTORE={shlex.quote(digest)}\n"
+    deadline = time.monotonic() + check.seconds
+    for name, command in steps:
+        lanes = suite_lanes if name.startswith("suite/") and suite_lanes else (candidate,)
+        for lane in lanes:
+            cmd = (
+                export
+                + f"export WORK_OUTPUT=/out LAB_CANDIDATE={shlex.quote(lane)} KL_TEST_SCOPE={scope}\n"
+                + "set -o pipefail\n"
+                + command
+                + "\n"
+            )
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError
+                result = await execute(executor, pod, cmd, remaining)
+            except TimeoutError:
+                result = dict(exit=124, timeout=True, output=f"受控测试超过 {check.seconds} 秒")
+            receipts.append(
+                dict(
+                    name=name,
+                    lane=lane,
+                    command_sha256=hashlib.sha256(command.encode()).hexdigest(),
+                    exit=result["exit"],
+                )
+            )
+            if len(steps) > 1:
+                output.append(f"\n[{name} · {lane}]\n")
+            output.append(result["output"])
+            if result["exit"] != 0 or result.get("timeout"):
+                return dict(result, output="".join(output)[-sandbox.MAX_OUTPUT :], stages=receipts)
+    return dict(result, output="".join(output)[-sandbox.MAX_OUTPUT :], stages=receipts)
+
+
 def build_key(check, volumes, hashes, base_sha, revision):
     # A verifier opting in must build the same targets in both scopes. Test
     # ordering and reviewer attachments are not compiler inputs.
@@ -354,6 +414,8 @@ async def run(
     integrated=False,
     snapshot=None,
     workspaces=None,
+    steps=(),
+    suite_lanes=(),
 ):
     """A team retains the staged inputs only. A solo reviewer keeps the checked Pod."""
     if team is not None and live is None:
@@ -423,15 +485,11 @@ async def run(
             return {"executor": info}
         info["test_started"] = round(time.time(), 3)
         scope = "full" if integrated or revision == base_sha else "targeted"
-        cmd = f"export WORK_OUTPUT=/out LAB_CANDIDATE={shlex.quote(candidate)} KL_TEST_SCOPE={scope}\nset -o pipefail\n{check.command}\n"
-        if workspace:
-            digest = workspace.prior["sha256"] if workspace.prior else ""
-            cmd = f"export KL_BUILD_CACHE=/kl-build KL_BUILD_RESTORE={shlex.quote(digest)}\n" + cmd
         result = {}
         try:
-            result = await execute(executor, pod, cmd, check.seconds)
-        except TimeoutError:
-            result = dict(exit=124, timeout=True, output=f"受控测试超过 {check.seconds} 秒")
+            result = await run_checks(
+                executor, pod, check, steps, candidate, suite_lanes, scope, workspace
+            )
         finally:
             info["test_ended"] = round(time.time(), 3)
             if check.test_timings and report_dir:

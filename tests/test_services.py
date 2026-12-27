@@ -425,3 +425,37 @@ def test_transfer_many_prior_attachments_in_one_read(inputs, tmp_path):
     hashes = saved
     (folder / "prior.zip").write_bytes(b"tampered")
     assert b"Input mismatch" in guard().stderr
+
+
+@pytest.mark.parametrize("end", ["exit 0", "exec true"])
+def test_each_required_check_has_a_real_exit_even_if_a_suite_exits(monkeypatch, end):
+    import subprocess
+
+    check = PodCheck(
+        image="test",
+        command="echo build; " + end,
+        suites={"numbered": 'echo "lane=$LAB_CANDIDATE"; ' + end},
+        lane_suites=["numbered"],
+    )
+    p = SimpleNamespace(pod_check=check, checks={"required": "echo regression; exit 17"})
+    steps = verification.check_steps(p, "numbered")
+
+    async def shell(executor, pod, cmd, seconds):
+        result = await asyncio.to_thread(
+            subprocess.run, ["bash", "-ec", cmd], capture_output=True, text=True, timeout=seconds
+        )
+        return dict(exit=result.returncode, output=result.stdout)
+
+    monkeypatch.setattr(verification, "execute", shell)
+    result = asyncio.run(
+        verification.run_checks(None, None, check, steps, "d1", ["d1", "d4"], "full", None)
+    )
+    assert result["exit"] == 17 and "regression" in result["output"]
+    assert [(s["name"], s["lane"], s["exit"]) for s in result["stages"]] == [
+        ("main", "d1", 0),
+        ("suite/numbered", "d1", 0),
+        ("suite/numbered", "d4", 0),
+        ("check/required", "d1", 17),
+    ]
+    assert result["output"].count("build") == 1
+    assert "lane=d1" in result["output"] and "lane=d4" in result["output"]
