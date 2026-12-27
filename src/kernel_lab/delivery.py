@@ -8,6 +8,7 @@ from pathlib import Path
 from . import repo, reviews
 
 REF = "refs/heads/lab/delivery"
+PUBLICATIONS = "refs/kernel-lab/published/"
 
 
 def verified_patch(folder, base, sha):
@@ -53,8 +54,8 @@ class Delivery:
             self.advance(sha, None)
             return
 
-    def stage(self, record, task):
-        """Import the exact reviewed objects without publishing an unverified branch."""
+    def verified(self, record, task):
+        """Verify the same Git and review evidence before publication and during recovery."""
         candidate = next(a for a in record["agents"] if a["id"] == task)
         check = next((a for a in reversed(record["agents"]) if a.get("candidate_of") == task), None)
         sha = (candidate.get("candidate") or {}).get("sha")
@@ -79,6 +80,13 @@ class Delivery:
             raise ValueError("交付版本与独立整体验收回执不一致")
         folder = self.root / record["id"] / task
         verified_patch(folder, base, sha)
+        return sha
+
+    def stage(self, record, task):
+        """Import the exact reviewed objects without publishing an unverified branch."""
+        sha = self.verified(record, task)
+        base = record["base"]
+        folder = self.root / record["id"] / task
         self.path.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not (self.path / "HEAD").exists():
             fmt = repo.git(folder / "work", "rev-parse", "--show-object-format")
@@ -100,12 +108,33 @@ class Delivery:
         repo.git(self.path, "merge-base", "--is-ancestor", base, sha)
         return sha
 
-    def advance(self, sha, expected):
-        """Compare and swap, including simultaneous first deliveries."""
+    def advance(self, sha, expected, *, run=None):
+        """Publish the tip and proof of this run's successful CAS in one Git transaction."""
+        commands = f"update {REF} {sha} {expected or '0' * len(sha)}\n"
+        if run:
+            commands += f"create {PUBLICATIONS}{run} {sha}\n"
         try:
-            repo.git(self.path, "update-ref", REF, sha, expected or "0" * len(sha))
+            repo.git(self.path, "update-ref", "--stdin", data=commands.encode())
         except RuntimeError as exc:
             raise ValueError("项目已有更新交付，本次未覆盖。请接续并在新基线上重新验收") from exc
+
+    def published(self, record):
+        """A matching tip alone is insufficient when two rounds propose the same commit."""
+        intent = record.get("publication")
+        if not intent or record.get("integration") or not self.path.exists():
+            return None
+        ref = PUBLICATIONS + record["id"]
+        sha = repo.git(self.path, "for-each-ref", "--format=%(objectname)", ref)
+        if not sha:
+            return None
+        if (
+            sha != intent["sha"]
+            or intent["expected"] != record.get("delivery_base")
+            or self.verified(record, intent["task"]) != sha
+        ):
+            raise ValueError("交付记录与 Git 发布引用不一致")
+        repo.git(self.path, "merge-base", "--is-ancestor", sha, REF)
+        return intent["task"]
 
     def transplant(self, original, prior, sha, base, dest, protected=()):
         """Three-way merge a saved delta onto this round's immutable delivery."""

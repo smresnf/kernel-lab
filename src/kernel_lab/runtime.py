@@ -55,7 +55,10 @@ def write(path, value):
 
 
 def finish_record(record, state):
-    record.update(state=state, ended=now())
+    if record.get("integration") and state != "completed":
+        record["post_delivery_error"] = record.pop("error", f"发布后会话结束（{state}）")
+        state = "completed"
+    record.update(state=state, ended=record.get("ended") or now())
     for row in record["agents"]:
         for item in [row, *row.get("peers", []), *row["commands"]]:
             if item["state"] in PENDING:
@@ -141,10 +144,6 @@ class Lab:
         for path in self.root.glob("*/record.json"):
             item = json.loads(path.read_text())
             account_lead_usage(item["agents"])
-            if item["state"] in ACTIVE:
-                finish_record(item, "interrupted")
-                item["error"] = "服务中断，未自动重跑"
-                write(path, item)
             self.records[item["id"]] = item
 
         self.deliveries = {
@@ -152,6 +151,15 @@ class Lab:
         }
         for store in self.deliveries.values():
             store.restore(self.records.values())
+        for item in self.records.values():
+            store = self.deliveries.get(item["spec"]["project"]) if item.get("publication") else None
+            recovered = store and store.published(item)
+            if recovered:
+                item["integration"] = recovered
+            if recovered or item["state"] in ACTIVE:
+                item.setdefault("error", "服务中断，未自动重跑")
+                finish_record(item, "interrupted")
+                write(self.root / item["id"] / "record.json", item)
 
     def role_models(self, project):
         return models.defaults(self.settings) | self.preferences.get(project, {})
@@ -195,6 +203,17 @@ class Lab:
             params["role_models"] = role_models
         spec = Launch(**(Launch.legacy_minutes(old["spec"]) | params))
         return self.start(spec, continued=run)
+
+    def prepared_baseline(self, original, base):
+        key = original.get("baseline_run", original["id"])
+        owner = self.records.get(key)
+        if owner is None or owner["base"] != base:
+            return None
+        # Older versions wrote mounts.json atomically at the end of preparation.
+        ready = owner.get("baseline_ready")
+        if ready is None:
+            ready = (self.root / key / "mounts.json").is_file()
+        return key if ready else None
 
     def start(self, spec: Launch, replay=None, *, continued=None):
         project = self.settings.projects.get(spec.project)
@@ -298,11 +317,9 @@ class Lab:
             agents=[],
             replay=replay,
             continued_from=continued,
-            baseline_run=(
-                original.get("baseline_run", prior)
-                if (continued or replay) and original["base"] == base
-                else key
-            ),
+            baseline_run=(self.prepared_baseline(original, base) if continued or replay else None)
+            or key,
+            baseline_ready=False,
             delivery_base=original.get("delivery_base") if replay else tip if tip == base else None,
             drain=False,
             settings=dict(
@@ -477,7 +494,10 @@ class Run:
         sha = await asyncio.to_thread(self.delivery.stage, self.data, task)
         if self.draining:
             return
-        self.delivery.advance(sha, self.data["delivery_base"])
+        expected = self.data["delivery_base"]
+        self.data["publication"] = dict(task=task, sha=sha, expected=expected)
+        self.save()
+        self.delivery.advance(sha, expected, run=self.data["id"])
         self.data["integration"] = task
         self.save()
 
@@ -502,7 +522,11 @@ class Run:
                 self.data["base"],
                 source=self.delivery.path if self.data["delivery_base"] else None,
             )
+            if repo.revision(self.base) != self.data["base"]:
+                raise ValueError("准备的验收基线版本异常")
             write(self.directory / "mounts.json", self.mounts)
+        self.data["baseline_ready"] = True
+        self.save()
         if self.project.inputs:
             # Cancelling to_thread cannot stop it. Keep ownership of the staging
             # directory so run() can remove it even if the deadline hits here.

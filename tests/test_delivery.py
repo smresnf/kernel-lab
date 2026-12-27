@@ -2,13 +2,14 @@
 
 import asyncio
 import json
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 
 from kernel_lab import delivery, feedback, git_cache, repo
 from kernel_lab.config import Launch, Settings
-from kernel_lab.runtime import Lab
+from kernel_lab.runtime import Lab, finish_record
 
 
 def configuration(tmp_path):
@@ -93,10 +94,21 @@ def test_inherited_conflict_returns_to_owner_on_new_delivery(tmp_path, resolve):
         )
         frozen = (root / first["id"] / "record.json").read_bytes()
         lab = Lab(cfg, root, execute)
+        prior = first["id"]
+        if resolve:
+            with patch.object(repo, "prepare", side_effect=OSError("out of space")):
+                broken = lab.continue_rejected(prior, uuid4())
+                await lab.active[broken["id"]].task
+            assert broken["state"] == "failed" and not broken["baseline_ready"]
+            assert broken["base"] == tip and not broken["agents"]
+            prior = broken["id"]
+            lab = Lab(cfg, root, execute)
         request = uuid4()
-        run = lab.continue_rejected(first["id"], request)
+        run = lab.continue_rejected(prior, request)
         await lab.active[run["id"]].task
-        assert lab.continue_rejected(first["id"], request) is run
+        assert lab.continue_rejected(prior, request) is run
+        assert run["baseline_ready"] and run["baseline_run"] == request.hex
+        assert first["publication"]["task"] == "d3"
         assert run["base"] == run["delivery_base"] == tip
         rows = {a["id"]: a for a in run["agents"]}
         assert rows["d2v2"]["port"]["conflicts"] == ["f"]
@@ -107,7 +119,8 @@ def test_inherited_conflict_returns_to_owner_on_new_delivery(tmp_path, resolve):
             assert repo.git(store.path, "show", delivery.REF + ":f") == "first and second"
             assert repo.git(store.path, "show", delivery.REF + ":g") == "saved"
             with pytest.raises(ValueError, match="已有更新交付"):
-                store.advance(tip, tip)
+                store.advance(tip, tip, run="stale")
+            assert not repo.git(store.path, "for-each-ref", delivery.PUBLICATIONS + "stale")
             assert store.head() == rows["d4"]["candidate"]["sha"]
             with pytest.raises(ValueError, match="最新版本"):
                 lab.start(launch().model_copy(update={"revision": tip}))
@@ -224,3 +237,25 @@ def test_restore_uses_only_reviewed_combination_and_keeps_upstream_untouched(tmp
     assert repo.revision(project.repo) == base
     assert not repo.git(project.repo, "for-each-ref", delivery.REF)
     assert not repo.git(project.repo, "status", "--porcelain")
+
+    # An identical tip (without this round's publication ref) proves nothing.
+    record.pop("integration")
+    record.update(state="running", publication=dict(task="d3", sha=c["sha"], expected=None))
+    for a in record["agents"]:
+        a["commands"] = []
+    assert not store.published(record)
+    repo.git(store.path, "update-ref", "-d", delivery.REF, c["sha"])
+    path = folder / "record.json"
+    path.write_text(json.dumps(record))
+    store.advance(c["sha"], None, run=record["id"])
+    # Crash after the Git transaction but before the second record write.
+    recovered = Lab(cfg, root).records["historical"]
+    assert recovered["state"] == "completed" and recovered["integration"] == "d3"
+    assert "服务中断" in recovered["post_delivery_error"] and "error" not in recovered
+    assert Lab(cfg, root).records["historical"] == recovered
+    assert json.loads(path.read_bytes()) == recovered
+    with pytest.raises(ValueError, match="回执"):
+        store.published(record | dict(agents=[candidate, check | dict(verdict="reject")]))
+    recovered["error"] = "整轮总时限已到"
+    finish_record(recovered, "failed")
+    assert recovered["state"] == "completed" and "时限" in recovered["post_delivery_error"]
