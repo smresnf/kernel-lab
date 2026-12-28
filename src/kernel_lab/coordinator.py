@@ -26,6 +26,7 @@ def account_lead_usage(rows):
 class Coordinator:
     def __init__(self, run):
         self.lab_run = run
+        self.previous = feedback.previous_status(run.prior, run.lab.records)
         self.thread = None
         self.jobs = {}
         self.deciding = asyncio.Lock()
@@ -210,14 +211,7 @@ class Coordinator:
         usage = [a.get("usage") or {} for a in self.rows()]
         pending, related = self.history_view()
         return dict(
-            previous_conclusion=next(
-                (
-                    a["answer"][-1000:]
-                    for a in reversed((r.prior or {}).get("agents", []))
-                    if a["role"] == "lead" and a.get("answer")
-                ),
-                None,
-            ),
+            **self.previous,
             recent_seconds=feedback.recent_seconds(feedback.rounds(r.data, r.lab.records)),
             elapsed_seconds=max(0, int(time.time() - r.data["created"])),
             tokens=sum(u.get("input_tokens", 0) + u.get("output_tokens", 0) for u in usage),

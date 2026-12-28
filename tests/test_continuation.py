@@ -656,6 +656,10 @@ def test_two_passes_deliver_one_then_recheck_other_without_development(tmp_path)
                         await handle(dict(kind="dispatch", goal=goal))
                 else:
                     assert [a["id"] for a in info["unfinished"]] == ["d2"]
+                    assert info["previous_lead_note"] == "wait"
+                    assert "已交付 d3 " in info["previous_conclusion"]
+                    assert "r3 pass。未完成目标 d2" in info["previous_conclusion"]
+                    assert "wait" not in info["previous_conclusion"]
                     assert info["unfinished"][0]["review"]["verdict"] == "pass"
                     assert info["recent_seconds"]["integrated_review"]
                     assert "error" in await handle(dict(kind="integrate", tasks=["d2"]))

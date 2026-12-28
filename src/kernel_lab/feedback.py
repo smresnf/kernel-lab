@@ -89,6 +89,35 @@ def unfinished(rounds):
     return {k: v for k, v in pending.items() if k not in related}
 
 
+def previous_status(record, records):
+    """The lead can finish its turn before the final review finishes."""
+    if not record:
+        return {}
+    rows = record["agents"]
+    note = next(
+        (a["answer"][-1000:] for a in reversed(rows) if a["role"] == "lead" and a.get("answer")),
+        None,
+    )
+    task = record.get("integration")
+    review = next(
+        (a for a in reversed(rows) if a.get("integrated") and (not task or a["candidate_of"] == task)),
+        None,
+    )
+    if not task and not review:
+        return dict(previous_conclusion=note)
+    conclusion = "上轮未交付"
+    if task:
+        sha = next((a["candidate"]["sha"] for a in rows if a["id"] == task), None)
+        conclusion = f"上轮已交付 {task} {sha}"
+        if not review or review.get("sha") != sha or review.get("verdict") != "pass":
+            conclusion = f"交付记录 {task} 与整体验收回执不一致，请核对"
+    if review:
+        conclusion += f"，整体验收 {review['id']} {review.get('verdict') or review['state']}"
+    pending = unfinished(rounds(record, records))
+    conclusion += "。未完成目标 " + ("、".join(pending) or "无")
+    return dict(previous_conclusion=conclusion, previous_lead_note=note)
+
+
 def related_versions(versions):
     """Group older inputs for display only. They stay inspectable and recoverable."""
     related = {}
