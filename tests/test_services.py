@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 
-from kernel_lab import pods, repo, sandbox, verification
+from kernel_lab import pods, repo, sandbox, timings, verification
 from kernel_lab.config import PodCheck, Settings
 from kernel_lab.inputs import Projection
 from kernel_lab.runtime import payload_files
@@ -98,6 +98,31 @@ def test_release_and_cache_ownership(inputs, tmp_path, monkeypatch, code):
         assert log[-1] == "release"
 
     asyncio.run(run())
+
+
+def test_parallel_results_change_test_order_only_next_round(inputs, tmp_path):
+    _, pr, volumes = inputs
+    check = PodCheck(image="review", command="test", test_timings=True)
+    project = pr.project.model_copy(update={"pod_check": check})
+    folder = timings.scope(pr, check)
+
+    def publish(seconds):
+        timings.publish(folder, "suite", [dict(name="slow", seconds=seconds, status="passed")])
+
+    def material(projection):
+        path, _, hashes = verification.stage(projection, volumes, check, {}, b"patch", None, None)
+        return hashes, list(json.loads((path / "costs.json").read_bytes()).values())
+
+    publish(30)
+    with closing(Projection(project, tmp_path / "one", pr.base, {})) as first:
+        publish(40)
+        initial, costs = material(first)
+        assert costs == [30]
+        publish(50)
+        assert material(first) == (initial, costs)
+    with closing(Projection(project, tmp_path / "two", pr.base, {})) as second:
+        updated, costs = material(second)
+        assert costs == [50] and updated["/tests/costs.json"] != initial["/tests/costs.json"]
 
 
 def test_operator_verifier_receives_only_the_intended_diff_and_pins(inputs, tmp_path):

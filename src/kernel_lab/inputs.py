@@ -8,7 +8,7 @@ import shutil
 from collections import Counter
 from pathlib import Path
 
-from . import repo, sources
+from . import repo, sources, timings
 from .config import CacheRelease
 
 
@@ -51,6 +51,9 @@ class Projection:
             project = sources.pin(project, directory)
         self.project = project
         self.inputs = project.inputs
+        self._costs = {}
+        if not layout_only and project.pod_check and project.pod_check.test_timings:
+            self.test_costs(project.pod_check)
         self.direct = {}
         for key, path in project.resources.items():
             if key in project.revisions or (key in project.mounts and project.mounts[key].ref):
@@ -129,6 +132,13 @@ class Projection:
 
     def close(self):
         shutil.rmtree(self.root)
+
+    def test_costs(self, check):
+        """Keep test ordering stable while parallel checks publish timings for future rounds."""
+        key = timings.scope(self, check)
+        if key not in self._costs:
+            self._costs[key] = json.dumps(timings.history(key), sort_keys=True).encode()
+        return self._costs[key]
 
     def freeze_refs(self, directory):
         """Read each operator file once. Both local mounts and OCI layers use these bytes."""

@@ -132,7 +132,7 @@ def materials(root, project, projection, check, changes, patch, baseline, attach
     if check and check.verifier:
         files["verify.py"] = check.verifier.read_bytes()
     if check and check.test_timings:
-        files["costs.json"] = json.dumps(timings.history(timings.scope(projection, check))).encode()
+        files["costs.json"] = projection.test_costs(check)
     hashes = projection.pinned_paths() if projection else {}
     for name, data in files.items():
         (root / name).write_bytes(data)
