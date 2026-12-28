@@ -9,7 +9,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from kernel_lab import agent, appserver, feedback, repo, reviews, sandbox, verification
+from kernel_lab import agent, appserver, feedback, repo, reviews, samples, sandbox, verification
 from kernel_lab.config import Executor, Launch, PodCheck, PodInputs, Pool, Settings
 from kernel_lab.runtime import Lab, Run, payload_files, write
 from kernel_lab.web import create_app
@@ -543,8 +543,10 @@ def test_review_probe_download_checks_peer_and_content(configuration, tmp_path):
         receipt = feedback.archive_receipt(folder, "bash /out/repro.sh and /out/probe.cpp")
         assert receipt["missing"] == ["probe.cpp"]
         peer = dict(index=1, id="r1-p1", verdict="pass", archive=receipt)
-        row = dict(id="r1", role="review", peers=[peer])
+        manifest = [dict(resource="cases", path="sample", purpose="对照", sha256="0" * 64)]
+        row = dict(id="r1", role="review", peers=[peer], samples=manifest)
         app.state.lab.records[key] = dict(agents=[row])
+        assert api.get(f"/api/runs/{key}/r1/samples").content == samples.encode(manifest)
         url = f"/api/runs/{key}/r1/probes/repro.sh"
         assert api.get(url).status_code == 404
         assert api.get(url + "?peer=r1-p2").status_code == 404

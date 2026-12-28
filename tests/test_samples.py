@@ -58,6 +58,7 @@ def data(tmp_path):
     (shared / "pointer").symlink_to("model")
     with zipfile.ZipFile(shared / "models.zip", "w") as archive:
         archive.writestr("part/模型", b"zipped")
+        archive.writestr("part/another", b"second")
         bad = zipfile.ZipInfo("link")
         bad.external_attr = stat.S_IFLNK << 16
         archive.writestr(bad, "model")
@@ -68,6 +69,8 @@ def test_share_regular_and_zip_samples_through_readonly_materials(data, tmp_path
     selected = [
         dict(path="model", purpose="control"),
         dict(path="models.zip", member="part/模型", purpose="边界", options={"load": True}),
+        dict(path="models.zip", member="part/another", purpose="second"),
+        dict(path="models.zip", member="part/模型", purpose="边界", options={"load": False}),
     ]
     (tmp_path / "out/samples.json").write_text(json.dumps(selected))
     command = samples.command(data)
@@ -76,7 +79,7 @@ def test_share_regular_and_zip_samples_through_readonly_materials(data, tmp_path
     assert result.returncode == 0, result.stderr
     manifest = json.loads(result.stdout)
     assert [s["sha256"] for s in manifest] == [
-        hashlib.sha256(b).hexdigest() for b in (b"sample", b"zipped")
+        hashlib.sha256(b).hexdigest() for b in (b"sample", b"zipped", b"second", b"zipped")
     ]
     assert manifest[1]["resource"] == "my_data" and manifest[1]["options"] == {"load": True}
     root = tmp_path / "tests"
@@ -86,7 +89,7 @@ def test_share_regular_and_zip_samples_through_readonly_materials(data, tmp_path
     assert hashes["/tests/samples.json"] == hashlib.sha256(result.stdout).hexdigest()
     assert invoke(tmp_path, samples.command()).returncode == 0
     assert samples.combine(manifest, manifest) == manifest
-    assert len(samples.combine(manifest, [dict(manifest[1], options={"load": False})])) == 3
+    assert samples.combine(manifest, [dict(manifest[1], options={"load": False})]) == manifest
     (tmp_path / "shared/model").write_bytes(b"drift")
     assert invoke(tmp_path, samples.command()).returncode
     with pytest.raises(ValueError, match="摘要"):

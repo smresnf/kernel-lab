@@ -82,15 +82,23 @@ def digest(stream, size):
     return sha.hexdigest()
 
 
-def fingerprint(stream, member):
-    if member is None:
-        return digest(stream, os.fstat(stream.fileno()).st_size)
+def fingerprints(stream, members):
+    """Read a large remote ZIP directory once, even for samples using different options."""
+    if None in members:
+        yield None, digest(stream, os.fstat(stream.fileno()).st_size)
+    if not members - {None}:
+        return
     with zipfile.ZipFile(stream) as archive:
-        matches = [m for m in archive.infolist() if m.orig_filename == member]
-        if len(matches) != 1 or stat.S_IFMT(matches[0].external_attr >> 16) not in (0, stat.S_IFREG):
+        matches = [m for m in archive.infolist() if m.orig_filename in members]
+        if len(matches) != len(members - {None}) or {m.orig_filename for m in matches} != members - {
+            None
+        }:
             raise ValueError("ZIP 样本必须唯一且为普通文件")
-        with archive.open(matches[0]) as data:
-            return digest(data, matches[0].file_size)
+        for info in matches:
+            if stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG):
+                raise ValueError("ZIP 样本必须为普通文件")
+            with archive.open(info) as data:
+                yield info.orig_filename, digest(data, info.file_size)
 
 
 def pin(items, mounts):
@@ -99,7 +107,7 @@ def pin(items, mounts):
     shared = [k for k, v in mounts.items() if "subpath" in v]
     defaults = shared or list(mounts)
     result = []
-    known = {}
+    files = {}
     for item in items:
         if not isinstance(item, dict) or item.keys() - {
             "path",
@@ -119,16 +127,17 @@ def pin(items, mounts):
         options = item.get("options", {})
         if not isinstance(purpose, str) or not purpose.strip() or not isinstance(options, dict):
             raise ValueError("需要样本用途和 JSON 对象形式的选项")
-        key = resource, name, member
-        if key not in known:
-            with regular(mounts[resource]["target"], name) as stream:
-                if not os.fstatvfs(stream.fileno()).f_flag & os.ST_RDONLY:
-                    raise ValueError("样本必须来自只读挂载")
-                known[key] = fingerprint(stream, member)
-        sha = known[key]
-        if item.get("sha256", sha) != sha:
-            raise ValueError(f"样本内容与提交时不一致 {resource}/{name}")
-        result.append(dict(item, resource=resource, options=options, sha256=sha))
+        entry = dict(item, resource=resource, options=options)
+        files.setdefault((resource, name), {}).setdefault(member, []).append(entry)
+        result.append(entry)
+    for (resource, name), members in files.items():
+        with regular(mounts[resource]["target"], name) as stream:
+            if not os.fstatvfs(stream.fileno()).f_flag & os.ST_RDONLY:
+                raise ValueError("样本必须来自只读挂载")
+            for member, sha in fingerprints(stream, set(members)):
+                for entry in members[member]:
+                    if entry.setdefault("sha256", sha) != sha:
+                        raise ValueError(f"样本内容与提交时不一致 {resource}/{name}")
     return combine(result)
 
 

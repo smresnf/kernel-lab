@@ -18,7 +18,18 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, TypeAdapter
 
-from . import context, feedback, local_inputs, models, repo, sources, storage, volume_policy, workspaces
+from . import (
+    context,
+    feedback,
+    local_inputs,
+    models,
+    repo,
+    samples,
+    sources,
+    storage,
+    volume_policy,
+    workspaces,
+)
 from .config import Goal, Harness, Launch, Minutes, Settings, Strict, state_dir, valid_id
 from .nodes import Monitor
 from .projects import NewProject, Projects, Selection
@@ -389,8 +400,10 @@ def create_app(settings, root, **options):
         manifest = find_agent(run, agent).get("samples")
         if not manifest:
             raise HTTPException(404, "本次没有样本清单")
-        return JSONResponse(
-            manifest, headers={"Content-Disposition": 'attachment; filename="samples.json"'}
+        return Response(
+            samples.encode(manifest),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="samples.json"'},
         )
 
     @app.get("/api/runs/{run}/{agent}/probes/{name}")
