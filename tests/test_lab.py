@@ -1165,6 +1165,8 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
         peers[pod] = name
         group = name.split("-")[0]
         assert "/tests/results.json" in prompt
+        assert "/tests/samples.json" in prompt
+        assert json.loads((active[pod] / "samples.json").read_bytes()) == manifest
         if group == "r2" and not changed:
             if replayed:
                 assert sum(f in prompt for f in agent.REVIEW_FOCUS) == 1
@@ -1194,11 +1196,14 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
     async def connect(directory):
         yield SimpleNamespace(process=SimpleNamespace(pid=1), develop=judge)
 
+    manifest = [dict(resource="data", path="sample", purpose="trigger", options={}, sha256="a" * 64)]
+
     async def develop(run, row):
         directory = run.directory / row["id"]
         work = directory / "work"
         repo.branch(run.parents[row["id"]], work)
         if row["attempt"] == 2:
+            assert row["samples"] == manifest
             assert row["resume"] == "dev-thread"
             assert len(row["feedback"]) == 1 and len(peers) == 2 and not active
             history = run.history[row["lane"]]
@@ -1207,7 +1212,7 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
                 assert feedback.attachments(history)[f"review1-p{i}-repro.cpp"] == f"r1-p{i}".encode()
         (work / "version").write_text(row["id"])
         candidate = repo.freeze(work, row["base"], directory / "change.patch", "change")
-        row.update(candidate=candidate, thread="dev-thread")
+        row.update(candidate=candidate, thread="dev-thread", samples=manifest)
 
     async def lead(settings, directory, prompt, review, handle, event, **kw):
         event("thread", "lead")
@@ -1262,6 +1267,7 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
         for key, n in counts.items():
             row = agents[key]
             assert len(row["peers"]) == n and row["usage"]["input_tokens"] == n * 2
+            assert all(peer["samples_rechecked"] for peer in row["peers"])
             for peer in row["peers"]:
                 folder = lab.root / record["id"] / key / f"p{peer['index']}" / "out"
                 assert (folder / "repro.cpp").read_text() == peer["id"]

@@ -16,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from . import ccache, feedback, local_inputs, pods, repo, sandbox, timings
+from . import ccache, feedback, local_inputs, pods, repo, samples, sandbox, timings
 from .baseline import restore_command
 from .oci import ImageInputs
 
@@ -119,12 +119,14 @@ def snapshot_receipt(workspace, key, output):
     return dict(key=key, mode=marker.lower(), sha256=matches[0])
 
 
-def materials(root, project, projection, check, changes, patch, baseline, attachments):
+def materials(root, project, projection, check, changes, patch, baseline, attachments, manifest=None):
     files = {
         "changes.json": json.dumps(changes or {}).encode(),
         "change.patch": patch,
         "mounts.json": json.dumps(project.mount_manifest()).encode(),
     }
+    if manifest:
+        files["samples.json"] = samples.encode(manifest)
     if projection and (shared := projection.shared_manifest()):
         files["shared.json"] = json.dumps(shared).encode()
     if check and check.verifier:
@@ -159,11 +161,11 @@ def materials(root, project, projection, check, changes, patch, baseline, attach
     return hashes
 
 
-def stage(projection, volumes, check, changes, patch, baseline, attachments):
+def stage(projection, volumes, check, changes, patch, baseline, attachments, manifest=None):
     root = projection.root / ("tests-" + uuid4().hex)
     root.mkdir()
     hashes = materials(
-        root, projection.project, projection, check, changes, patch, baseline, attachments
+        root, projection.project, projection, check, changes, patch, baseline, attachments, manifest
     )
     entries = [(f"inputs/{projection.root.name}/{root.name}", "/tests")]
     if not projection.git_cache:
@@ -177,13 +179,15 @@ def stage(projection, volumes, check, changes, patch, baseline, attachments):
 
 
 @asynccontextmanager
-async def temporary_inputs(executor, project, source, base, volumes, changes, patch, attachments):
+async def temporary_inputs(
+    executor, project, source, base, volumes, changes, patch, attachments, manifest=None
+):
     """Plain Git without a staging share. Mount only the snapshot made by the finished Job."""
     with tempfile.TemporaryDirectory(dir=source.parent) as temp:
         folder = Path(temp)
         root = folder / "tests"
         root.mkdir()
-        hashes = materials(root, project, None, None, changes, patch, None, attachments)
+        hashes = materials(root, project, None, None, changes, patch, None, attachments, manifest)
         bundle = folder / "snapshot.tar.gz"
         entries = [("work", source), ("tests", root)]
         if source != base:
@@ -396,7 +400,7 @@ if hashlib.sha256(json.dumps(actual, sort_keys=True).encode()).hexdigest() != {e
     sys.exit('Attachment mismatch')
 PY
 test -w /out
-"""
+""" + (samples.command() if "/tests/samples.json" in hashes else "")
 
 
 async def run(
@@ -412,6 +416,7 @@ async def run(
     patch=b"",
     baseline=None,
     attachments=None,
+    manifest=None,
     cache_dir=None,
     report_dir=None,
     on_start=None,
@@ -436,7 +441,7 @@ async def run(
         owner = live if team is not None else stack
         if projection:
             root, volumes, hashes = stage(
-                projection, volumes, check, changes, patch, baseline, attachments
+                projection, volumes, check, changes, patch, baseline, attachments, manifest
             )
             owner.callback(shutil.rmtree, root, ignore_errors=True)
             base_sha = projection.revisions["baseline"]
@@ -447,7 +452,9 @@ async def run(
                 raise ValueError("验收源码版本不符")
             await asyncio.to_thread(repo.verify_inputs, source, {})
             root, volumes, hashes = await owner.enter_async_context(
-                temporary_inputs(executor, project, source, base, volumes, changes, patch, attachments)
+                temporary_inputs(
+                    executor, project, source, base, volumes, changes, patch, attachments, manifest
+                )
             )
         revision = revision or base_sha
         if getattr(volumes, "revision", "") and volumes.revision != revision:

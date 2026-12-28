@@ -57,8 +57,12 @@ def session_title(record):
 def session_actor(row):
     # Large per-file manifests stay in the original record and the on-demand context endpoint.
     result = {
-        k: v for k, v in row.items() if k not in ("attachment_sha256", "probe_hashes", "local_inputs")
+        k: v
+        for k, v in row.items()
+        if k not in ("attachment_sha256", "probe_hashes", "local_inputs", "samples")
     }
+    if row.get("samples"):
+        result["sample_count"] = len(row["samples"])
     if executor := row.get("executor"):
         result["executor"] = {
             k: v for k, v in executor.items() if k not in ("input_sha256", "attachment_sha256")
@@ -379,6 +383,15 @@ def create_app(settings, root, **options):
         if not actor or row["role"] == "integration" or (row.get("peers") and actor is row):
             raise HTTPException(404, "请选择实际的 Agent 会话")
         return context.describe(root.resolve(), find(run), row, actor)
+
+    @app.get("/api/runs/{run}/{agent}/samples")
+    def sample_list(run: str, agent: str):
+        manifest = find_agent(run, agent).get("samples")
+        if not manifest:
+            raise HTTPException(404, "本次没有样本清单")
+        return JSONResponse(
+            manifest, headers={"Content-Disposition": 'attachment; filename="samples.json"'}
+        )
 
     @app.get("/api/runs/{run}/{agent}/probes/{name}")
     def probe(run: str, agent: str, name: str, peer: str | None = None):

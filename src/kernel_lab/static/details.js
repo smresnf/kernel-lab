@@ -361,6 +361,7 @@ function agentDetail(id) {
    ${a.port ? kv("原任务提交", mono(a.port.original.slice(0, 12))) + kv("合并至交付基线", mono(a.port.baseline.slice(0, 12))) + (a.port.conflicts.length ? kv("需解决的冲突", esc(a.port.conflicts.join("、"))) : "") : ""}
    ${a.base ? kv(rev ? "验收基线" : "起始提交", mono(a.base.slice(0, 12))) : ""}
    ${hash ? kv("候选版本", mono(hash.slice(0, 12))) : ""}
+   ${a.sample_count || a.samples?.length ? kv("只读样本", `<a class="link" download href="/api/${url()}/${id}/samples">下载清单 · ${a.sample_count || a.samples.length} 条</a>`) : ""}
    ${linked ? kv("关联会话", action("agent", linked.id, esc(linked.name) + " ↗")) : ""}
    ${a.thread ? kv("Codex 会话", mono(a.thread)) : ""}
    ${a.continued_task ? kv("接续任务", action("open", a.continued_task.run, "会话 #" + a.continued_task.run.slice(0, 7) + " · " + esc(a.continued_task.task))) : ""}

@@ -23,6 +23,7 @@ from . import (
     pods,
     repo,
     reviews,
+    samples,
     sandbox,
     sources,
     storage,
@@ -436,6 +437,8 @@ class Run:
                 key += f"x{count + 1}"
                 item.update(id=key, name=f"{item['name']} · 复验 {count}")
             source = next(c for c in self.candidates if c["id"] == of)
+            if source.get("samples"):
+                item["samples"] = source["samples"]
             if source.get("goal"):
                 item["goal"] = source["goal"]
                 # The assigned goal names these approved patches for both participants.
@@ -652,6 +655,13 @@ class Run:
         # Pick up the original probes along with the selected patches, including
         # older handoffs that only stored the report in the goal.
         source = dev or row
+        inherited = [source.get("samples", [])]
+        if source.get("sources") and not dev:
+            inherited.extend(
+                a.get("samples", []) for a in self.candidates if a["id"] in source["sources"]
+            )
+        if manifest := samples.combine(*inherited):
+            row["samples"] = manifest
         if source.get("sources") and not any(item.get("integrated") for item, _ in history):
             record = (
                 self.lab.records[source["sources_run"]]
@@ -1080,6 +1090,8 @@ test -z "$(git status --porcelain)" """,
                     if self.draining:
                         return
                 attachments = self.attachments(row, history)
+                if row.get("samples"):
+                    attachments["prior-samples.json"] = samples.encode(row["samples"])
                 if attachments:
                     info["attachment_sha256"] = await pods.install_attachments(box, attachments)
                 if "merge-preview.patch" in attachments:
@@ -1108,6 +1120,16 @@ test -z "$(git status --porcelain)" """,
                 row["turn_ended"] = now()
             if not any(c.get("exit") == 0 for c in row["commands"][previous:]):
                 raise RuntimeError("远程会话未产生成功的命令回执")
+            if mounts := self.project.mount_manifest():
+                chosen = await verification.execute(
+                    settings.executor,
+                    info["pod"],
+                    samples.command(mounts),
+                    120,
+                    binary_limit=samples.LIMIT,
+                )
+                if manifest := samples.combine(row.get("samples", []), json.loads(chosen)):
+                    row["samples"] = manifest
             patch, tree = await pods.collect(
                 box,
                 info,
@@ -1249,6 +1271,10 @@ test -z "$(git status --porcelain)" """,
         except Exception as exc:
             actor["attachment_error"] = self.error(exc)
         actor["archive"] = feedback.archive_receipt(output / "out", reproduction)
+        if row.get("samples"):
+            # The backing share can change even while a Pod has a read-only mount.
+            await verification.checked(executor, pod, samples.command(), seconds=120)
+            actor["samples_rechecked"] = now()
         return answer
 
     def check_pod(self, info):
@@ -1377,6 +1403,8 @@ test -z "$(git status --porcelain)" """,
                 binary=True,
             )
             inputs["attachments"] = self.attachments(row, self.history[row["lane"]])
+            if row.get("samples"):
+                inputs["manifest"] = row["samples"]
         lanes = row.get("source_lanes") or [row["lane"]]
         numbered = check and self.spec.check_suite in check.lane_suites
         candidate = lanes[0] if not is_base or numbered else "base"

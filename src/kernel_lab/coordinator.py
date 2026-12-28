@@ -5,7 +5,7 @@ import json
 import time
 from pathlib import Path
 
-from . import context, feedback, repo
+from . import context, feedback, repo, samples
 
 DELIVERY_SKILL = (Path(__file__).parent / "skills/delivery-decision/SKILL.md").read_text()
 
@@ -404,6 +404,8 @@ class Coordinator:
         row.update(sources=ids, state="running", started=time.time())
         r.save()
         try:
+            if manifest := samples.combine(*(a.get("samples", []) for a in selected)):
+                row["samples"] = manifest
             candidate = await asyncio.to_thread(
                 repo.integrate,
                 r.base,

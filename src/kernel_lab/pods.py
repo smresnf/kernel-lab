@@ -359,7 +359,7 @@ test -d .git && test ! -L .git || exit 1
 test "$(cat .git/lab-id)" = {owner}
 test "$(cat /out/.lab-id)" = {owner}
 python3 -I -c 'import shutil; shutil.rmtree(".git")'
-rm -f -- /out/.lab-id /out/commit-message"""
+rm -f -- /out/.lab-id /out/commit-message /out/samples.json /out/prior-samples.json"""
     actual = await run(
         box,
         f"""set -eu
