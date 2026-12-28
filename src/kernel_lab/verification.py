@@ -307,7 +307,7 @@ async def export_library(box, executor, path, target):
 class ReviewTeam:
     """A read-only snapshot for one submission. No agent runs in the builder."""
 
-    async def publish(self, settings, check, box, volumes, root, result):
+    async def publish(self, settings, check, box, volumes, root, result, *, report_dir=None):
         self.settings, self.check = settings, check
         self.root = root
         self.volumes = replace(volumes, build=None) if isinstance(volumes, ImageInputs) else volumes
@@ -322,17 +322,40 @@ class ReviewTeam:
                 raise RuntimeError("整体验收的候选库与原始受控构建不一致")
             self.hashes["/tests/artifacts/" + path] = library["sha256"]
         data = json.dumps(result, ensure_ascii=False).encode()
+        if report_dir:
+            # Keep the exact bytes read by the peers. The command log later adds Pod release metadata.
+            report_dir.mkdir(parents=True, exist_ok=True)
+            (report_dir / "results.json").write_bytes(data)
         (root / "results.json").write_bytes(data)
         (root / "results.json").chmod(0o444)
         self.hashes["/tests/results.json"] = result["results_sha256"] = hashlib.sha256(data).hexdigest()
 
-    def add_coverage(self, coverage):
+    def add_coverage(self, coverage, directory):
         """Extra evidence for the independent full reviewer, never a compiler or check input."""
-        data = json.dumps(coverage, ensure_ascii=False).encode()
-        path = self.root / "coverage.json"
-        path.write_bytes(data)
-        path.chmod(0o444)
-        self.hashes["/tests/coverage.json"] = hashlib.sha256(data).hexdigest()
+        prior = directory / coverage["review"] / f"cmd-{coverage['command']}-tests"
+
+        def stage(name, data, expected=None):
+            digest = hashlib.sha256(data).hexdigest()
+            if expected is not None and digest != expected:
+                raise ValueError(f"单项受控回执摘要不符 {name}")
+            path = self.root / name
+            path.write_bytes(data)
+            path.chmod(0o444)
+            self.hashes["/tests/" + name] = digest
+
+        coverage = coverage.copy()
+        digest = coverage.pop("results_sha256")
+        stage("targeted-results.json", (prior / "results.json").read_bytes(), digest)
+        coverage["receipts"] = {
+            "targeted": dict(path="/tests/targeted-results.json", sha256=digest),
+            "full": dict(path="/tests/results.json", sha256=self.hashes["/tests/results.json"]),
+        }
+        for name in {pair["report"] for pair in coverage["comparisons"]}:
+            match = re.fullmatch(r"comparison-([0-9a-f]{64})\.xml", name)
+            if not match:
+                raise ValueError("无效的受控对照报告名")
+            stage(name, (prior / name).read_bytes(), match[1])
+        stage("coverage.json", json.dumps(coverage, ensure_ascii=False).encode())
 
     @asynccontextmanager
     async def member(self, ttl, on_start):
@@ -559,7 +582,7 @@ async def run(
                 result["ccache_error"] = str(exc)[:300]
         if live is not None and result["exit"] == 0:
             if team is not None:
-                await team.publish(settings, check, box, volumes, root, result)
+                await team.publish(settings, check, box, volumes, root, result, report_dir=report_dir)
                 if workspace:
                     workspace.result = dict(
                         pod=pod,

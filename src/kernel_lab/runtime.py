@@ -1287,7 +1287,7 @@ test -z "$(git status --porcelain)" """,
         focuses = agent.REVIEW_FOCUS if row.get("integrated") else agent.REVIEW_FOCUS[:2]
         if prior := reviews.reusable(self.data, row):
             row["reused_review"] = prior["id"]
-            team.add_coverage(reviews.coverage(prior))
+            team.add_coverage(reviews.coverage(prior), self.directory)
             focuses = (agent.SINGLE_SOURCE_FOCUS,)
         peers = row["peers"] = [
             dict(

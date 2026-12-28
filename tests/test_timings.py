@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from kernel_lab import timings
+from kernel_lab import timings, verification
 
 CTEST = b"""<testsuite>
   <testcase name="valid case" time="12.5" status="run"/>
@@ -45,6 +45,36 @@ def test_paired_failures_do_not_contaminate_timings_or_match_ambiguous_cases(tmp
     reports[report] = CATCH
     with pytest.raises(ValueError, match="摘要"):
         collect()
+
+
+@pytest.mark.parametrize("damage", [None, "results.json", "xml"])
+def test_full_review_gets_exact_targeted_bytes_and_xml(tmp_path, damage):
+    prior = tmp_path / "r1/cmd-2-tests"
+    prior.mkdir(parents=True)
+    report = "comparison-" + hashlib.sha256(CATCH).hexdigest() + ".xml"
+    (prior / report).write_bytes(CATCH if damage != "xml" else CTEST)
+    raw = b'{"scope":"targeted"}'
+    (prior / "results.json").write_bytes(raw if damage != "results.json" else b"{}")
+    coverage = dict(
+        review="r1",
+        command=2,
+        results_sha256=hashlib.sha256(raw).hexdigest(),
+        comparisons=[dict(report=report)],
+    )
+    team = verification.ReviewTeam()
+    team.root = tmp_path / "full"
+    team.root.mkdir()
+    team.hashes = {"/tests/results.json": "b" * 64}
+    if damage:
+        with pytest.raises(ValueError, match="摘要"):
+            team.add_coverage(coverage, tmp_path)
+        assert not (team.root / "coverage.json").exists()
+        return
+    team.add_coverage(coverage, tmp_path)
+    assert (team.root / report).read_bytes() == CATCH
+    assert (team.root / "targeted-results.json").read_bytes() == raw
+    for key in ("targeted-results.json", report, "coverage.json"):
+        assert hashlib.sha256((team.root / key).read_bytes()).hexdigest() == team.hashes["/tests/" + key]
 
 
 def test_archive_both_engines_and_exclude_skips(tmp_path):

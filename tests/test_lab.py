@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import secrets
 import time
@@ -1173,6 +1174,11 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
         if group == "r2" and not changed and not replayed:
             assert "/tests/coverage.json" in prompt
             data = json.loads(coverage.read_bytes())
+            assert set(data["receipts"]) == {"targeted", "full"}
+            for scope, receipt in data["receipts"].items():
+                raw = (active[pod] / receipt["path"].removeprefix("/tests/")).read_bytes()
+                assert hashlib.sha256(raw).hexdigest() == receipt["sha256"]
+                assert json.loads(raw)["scope"] == scope
             assert len(data["probes"]) == 2
             assert data["probes"][0]["scenarios"] == ["boundary"]
             assert data["probes"][0]["files"] == ["repro.cpp"]
