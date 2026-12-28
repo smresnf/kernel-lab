@@ -103,8 +103,6 @@ def previous_status(record, records):
         (a for a in reversed(rows) if a.get("integrated") and (not task or a["candidate_of"] == task)),
         None,
     )
-    if not task and not review:
-        return dict(previous_conclusion=note)
     conclusion = "上轮未交付"
     if task:
         sha = next((a["candidate"]["sha"] for a in rows if a["id"] == task), None)
@@ -444,6 +442,15 @@ def probes(output):
             if len(files) >= MAX_PROBES:
                 break
     return files
+
+
+def archive_receipt(output, reproduction):
+    """A per-reviewer inventory, separate from the rejected evidence sent back to development."""
+    files = probes(output)
+    return dict(
+        files={name: hashlib.sha256(data).hexdigest() for name, data in files.items()},
+        missing=sorted(set(PROBE.findall(reproduction)) - files.keys()),
+    )
 
 
 def combine(peers, *, bounded=False):

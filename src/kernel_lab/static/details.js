@@ -340,6 +340,18 @@ function agentDetail(id) {
   const linked =
     rev && !run.replay ? byId(a.candidate_of) : run.agents.findLast((r) => r.candidate_of === id);
   const text = (k, v) => (v ? `<h3>${k}</h3><p>${esc(v)}</p>` : "");
+  function probes(actor) {
+    if (!actor.archive) {
+      return actor.verdict === "pass" && actor.reproduction?.includes("/out/")
+        ? '<p class="note">旧回执未归档 Pod 内的复现文件。</p>' : "";
+    }
+    const peer = actor === a ? "" : "?peer=" + encodeURIComponent(actor.id);
+    const links = Object.entries(actor.archive.files)
+      .map(([name, digest]) =>
+        `<a class="link" download title="SHA-256 ${esc(digest)}" href="/api/${url()}/${id}/probes/${encodeURIComponent(name)}${peer}">${esc(name)}</a>`)
+      .join(" · ");
+    return (links ? kv("复现材料", links) : "") + text("Pod 内文件未归档", actor.archive.missing.join("、"));
+  }
   panel(
     a.name + " · 会话详情",
     `<div class="line">${badge(a.verdict || a.state)}
@@ -435,10 +447,11 @@ function agentDetail(id) {
      ${p.thread ? kv("Codex 会话", mono(p.thread)) : ""}
      ${p.executor ? kv("独立 Pod", mono(p.executor.pod)) + kv("所在节点", mono(p.executor.node)) + kv("Pod UID", mono(p.executor.uid)) : ""}
      ${p.usage ? kv("输入 / 输出 Token", mono(fmt(p.usage.input_tokens) + " / " + fmt(p.usage.output_tokens))) : ""}
-     ${text("结论", p.answer)}${text("复现方法", p.reproduction)}${text("异常信息", p.error || p.attachment_error)}</details>`,
+     ${text("结论", p.answer)}${text("复现方法", p.reproduction)}${probes(p)}${text("异常信息", p.error || p.attachment_error)}</details>`,
      )
      .join("")}
    ${text(rev ? "独立验收报告" : a.role === "lead" ? "协调说明" : "开发报告", a.answer)}${text("复现方法", a.reproduction)}
+   ${rev && !a.peers ? probes(a) + text("归档异常", a.attachment_error) : ""}
    <h3>作业记录 · ${a.commands.length}</h3>
    ${a.commands
      .map(

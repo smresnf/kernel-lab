@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import fcntl
+import hashlib
 import hmac
 import json
 import os
@@ -13,7 +14,7 @@ from uuid import UUID
 
 import uvicorn
 from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import Field, TypeAdapter
 
@@ -378,6 +379,29 @@ def create_app(settings, root, **options):
         if not actor or row["role"] == "integration" or (row.get("peers") and actor is row):
             raise HTTPException(404, "请选择实际的 Agent 会话")
         return context.describe(root.resolve(), find(run), row, actor)
+
+    @app.get("/api/runs/{run}/{agent}/probes/{name}")
+    def probe(run: str, agent: str, name: str, peer: str | None = None):
+        row = find_agent(run, agent)
+        folder = root / run / agent
+        actor = row
+        if peer is not None:
+            actor = next((p for p in row.get("peers", []) if p["id"] == peer), {})
+            if actor:
+                folder /= f"p{actor['index']}"
+        digest = actor.get("archive", {}).get("files", {}).get(name)
+        if row["role"] != "review" or not digest or not feedback.PROBE.fullmatch(name):
+            raise HTTPException(404, "未归档该复现文件")
+        if folder.resolve() != folder.absolute():
+            raise HTTPException(409, "归档路径已变更")
+        data = feedback.probes(folder / "out").get(name)
+        if not data or hashlib.sha256(data).hexdigest() != digest:
+            raise HTTPException(409, "归档文件缺失或摘要不符")
+        return Response(
+            data,
+            media_type="application/octet-stream",
+            headers={"Content-Disposition": f'attachment; filename="{name}"'},
+        )
 
     @app.get("/api/runs/{run}/{agent}/commands/{index}")
     async def output(run: str, agent: str, index: int):

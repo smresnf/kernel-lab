@@ -870,7 +870,10 @@ def test_lead_can_switch_developer_with_evidence_but_no_old_solution(tmp_path, j
                 else:
                     assert dev["last_decision"] == dict(task="d1v3", **plan)
                 return "pause this approach"
-            assert status["previous_conclusion"] == "pause this approach"
+            assert status["previous_lead_note"] == "pause this approach"
+            assert "未交付" in status["previous_conclusion"]
+            assert old in status["previous_conclusion"]
+            assert ("r2 reject" in status["previous_conclusion"]) == joint
             if not tasks or tasks[-1].get("redispatchable"):
                 assert status["unfinished"][0]["id"] == old
                 for invalid in (dict(goal="new"), dict(sources=[old])):

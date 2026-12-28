@@ -1243,13 +1243,12 @@ test -z "$(git status --porcelain)" """,
             actor["turn_ended"] = now()
         (output / "answer.txt").write_text(report)
         answer = json.loads(report)
-        if answer.get("verdict") == "reject":
-            try:
-                await verification.collect(
-                    executor, pod, output / "out", answer.get("reproduction") or ""
-                )
-            except Exception as exc:
-                actor["attachment_error"] = self.error(exc)
+        reproduction = answer.get("reproduction") or ""
+        try:
+            await verification.collect(executor, pod, output / "out", reproduction)
+        except Exception as exc:
+            actor["attachment_error"] = self.error(exc)
+        actor["archive"] = feedback.archive_receipt(output / "out", reproduction)
         return answer
 
     def check_pod(self, info):

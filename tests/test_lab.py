@@ -530,6 +530,32 @@ def test_pod_run_uses_service_capacity_unless_explicit(configuration, tmp_path, 
     asyncio.run(start())
 
 
+def test_review_probe_download_checks_peer_and_content(configuration, tmp_path):
+    root = tmp_path / "runs"
+    app = create_app(configuration, root, execute=exercise)
+    with TestClient(app, base_url="http://127.0.0.1") as api:
+        key = uuid4().hex
+        folder = root / key / "r1/p1/out"
+        folder.mkdir(parents=True)
+        script = folder / "repro.sh"
+        script.write_text("echo probe")
+        (folder / "probe.cpp").symlink_to(script)
+        receipt = feedback.archive_receipt(folder, "bash /out/repro.sh and /out/probe.cpp")
+        assert receipt["missing"] == ["probe.cpp"]
+        peer = dict(index=1, id="r1-p1", verdict="pass", archive=receipt)
+        row = dict(id="r1", role="review", peers=[peer])
+        app.state.lab.records[key] = dict(agents=[row])
+        url = f"/api/runs/{key}/r1/probes/repro.sh"
+        assert api.get(url).status_code == 404
+        assert api.get(url + "?peer=r1-p2").status_code == 404
+        url += "?peer=r1-p1"
+        response = api.get(url)
+        assert response.content == b"echo probe"
+        assert response.headers["content-disposition"].startswith("attachment")
+        script.write_text("changed")
+        assert api.get(url).status_code == 409
+
+
 def test_api(configuration, tmp_path):
     app = create_app(configuration, tmp_path / "runs", execute=exercise)
     with TestClient(app, base_url="http://127.0.0.1") as api:
@@ -1236,6 +1262,12 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
         for key, n in counts.items():
             row = agents[key]
             assert len(row["peers"]) == n and row["usage"]["input_tokens"] == n * 2
+            for peer in row["peers"]:
+                folder = lab.root / record["id"] / key / f"p{peer['index']}" / "out"
+                assert (folder / "repro.cpp").read_text() == peer["id"]
+                assert peer["archive"]["files"].keys() == {"repro.cpp"}
+            if row["verdict"] == "pass":
+                assert not feedback.evidence(lab.root / record["id"], row)[1]
             checks = [c for c in row["commands"] if c["kind"] == "verify"]
             digest = checks[-1]["results_sha256"]
             assert all(
