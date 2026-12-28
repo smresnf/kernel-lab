@@ -5,9 +5,11 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -174,7 +176,104 @@ def changed_cases(cases, name, ranges):
     return expected
 
 
-def owners(build, tests, changes=None):
+def compare_catch(name, group, cases, library, build, source, base, directory):
+    """Compile the changed test TU against old headers. Do not load an older ABI into a new binary."""
+    binary = directory / "baseline-test"
+    report = directory / "baseline.xml"
+    flags = [
+        flag
+        for part in group.get("compileCommandFragments", [])
+        for flag in shlex.split(part["fragment"])
+    ]
+    flags.extend("-D" + d["define"] for d in group.get("defines", []))
+    for entry in group["includes"]:
+        path = Path(entry["path"])
+        if path.is_relative_to(source):
+            path = base / path.relative_to(source)
+        flags.extend(["-isystem" if entry.get("isSystem") else "-I", str(path)])
+    lib = build / "bin/Release"
+    command = [
+        os.environ.get("CXX", "c++"),
+        *flags,
+        str(source / name),
+        str(lib / "libCatch2Main.a"),
+        str(library),
+        str(lib / "libCatch2.a"),
+        "-o",
+        str(binary),
+    ]
+    env = dict(os.environ, LD_LIBRARY_PATH=str(library.parent), TMPDIR=str(directory))
+
+    def execute(args, **kwargs):
+        return subprocess.run(args, cwd=directory, env=env, timeout=60, stderr=subprocess.PIPE, **kwargs)
+
+    compile_test = execute(command, stdout=subprocess.DEVNULL)
+    if compile_test.returncode:
+        raise ValueError("baseline compile: " + compile_test.stderr.decode(errors="replace")[:400])
+    linked = execute(["ldd", binary], stdout=subprocess.PIPE, check=True).stdout.decode()
+    if not any(line.split()[:3] == [library.name, "=>", str(library)] for line in linked.splitlines()):
+        raise ValueError("baseline library binding not confirmed")
+    selection = ",".join(map(catch_argument, cases))
+    run = execute(
+        [binary, selection, "--reporter", "xml", "--durations", "yes", "--out", report],
+        stdout=subprocess.DEVNULL,
+    )
+    root = ET.parse(report)
+    actual = root.findall("TestCase")
+    if run.returncode < 0 or len(actual) != len(cases) or {t.get("name") for t in actual} != set(cases):
+        raise ValueError("incomplete baseline case selection")
+    outcomes = {}
+    for test in actual:
+        result = test.find("OverallResult")
+        if result is None or result.get("success") not in ("true", "false"):
+            raise ValueError("incomplete baseline XML")
+        outcomes[test.get("name")] = (
+            "skipped"
+            if int(result.get("skips", "0"))
+            else "passed"
+            if result.get("success") == "true"
+            else "failed"
+        )
+    failures = int(root.find("OverallResults").attrib["failures"])
+    if bool(run.returncode) != bool(failures):
+        raise ValueError("inconsistent baseline XML and exit code")
+    digest = hashlib.sha256(report.read_bytes()).hexdigest()
+    archived = build.parent / f"comparison-{digest}.xml"
+    report.replace(archived)
+    return dict(
+        report=archived.name,
+        baseline=outcomes,
+        exit=run.returncode,
+        failed_assertions=failures,
+    )
+
+
+def comparisons(plans, library, build, source=SOURCE, base=Path("/base")):
+    """Only called after CTest has proved every changed case actually passed on this candidate."""
+    records = []
+    for name, group, cases in plans:
+        item = dict(source=name, candidate_passed=cases)
+        try:
+            with tempfile.TemporaryDirectory(dir=build.parent) as folder:
+                item.update(
+                    compare_catch(name, group, cases, library, build, source, base, Path(folder))
+                )
+        except (
+            ValueError,
+            OSError,
+            subprocess.SubprocessError,
+            ET.ParseError,
+            KeyError,
+            AttributeError,
+        ) as exc:
+            # A new API or a fixture-dependent test may not be portable to the old checkout.
+            # This is never evidence of a failing baseline.
+            item["unavailable"] = str(exc)[:480]
+        records.append(item)
+    return records
+
+
+def owners(build, tests, changes=None, comparisons=None):
     """Use the configured target graph, including GLOBs and multi-source executables."""
     reply = build / ".cmake/api/v1/reply"
     model = json.loads(next(reply.glob("codemodel-v2-*.json")).read_bytes())
@@ -195,6 +294,12 @@ def owners(build, tests, changes=None):
             expected = changed_cases(cases, name, ranges)
             if catch and not expected:
                 raise ValueError(f"No Catch2 cases discovered in changed file: {name}")
+            if comparisons is not None and any(expected.values()):
+                entry = next(s for s in t["sources"] if s["path"] == name and "compileGroupIndex" in s)
+                group = t["compileGroups"][entry["compileGroupIndex"]]
+                comparisons.append(
+                    (name, group, sorted(n for n, changed in expected.items() if changed))
+                )
             result[name][binary] = expected
     for name, binaries in result.items():
         if not binaries:
@@ -397,7 +502,8 @@ def main():
         if cache:
             receipt = snapshot(BUILD, Path(cache))
             print("KL_SNAPSHOT", time.time())
-    binaries = owners(BUILD, tests, changes)
+    plans = []
+    binaries = owners(BUILD, tests, changes, plans)
     # Use the project's four cores for two concurrent CTest processes. Keep
     # explicit thread counts in tests intact and avoid spinning between regions.
     os.environ.update(OMP_NUM_THREADS="2", OMP_WAIT_POLICY="PASSIVE")
@@ -435,6 +541,11 @@ def main():
     if missing:
         raise ValueError(f"Changed tests not executed by CTest: {missing}")
     print("KL_TESTED", time.time())
+    library = Path("/out/base/libzmkernel.so")
+    if plans and not expected and library.is_file():
+        pairs = comparisons(plans, library, BUILD)
+        print("KL_COMPARISON", json.dumps(pairs, ensure_ascii=False))
+        print("KL_COMPARED", time.time())
     if receipt:
         print(receipt)
 

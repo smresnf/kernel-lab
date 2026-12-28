@@ -111,6 +111,27 @@ def reusable(record, review):
     return prior
 
 
+def coverage(prior):
+    """Only facts from a matching controlled run and a small index of scenario names."""
+    command = _controlled(prior, "targeted")
+    return dict(
+        review=prior["id"],
+        revision=prior["sha"],
+        baseline=prior["base"],
+        command=command["id"],
+        results_sha256=command["results_sha256"],
+        comparisons=command.get("comparisons", []),
+        probes=[
+            dict(
+                peer=p["id"],
+                scenarios=p.get("scenarios", []),
+                files=sorted(p.get("archive", {}).get("files", {})),
+            )
+            for p in prior["peers"]
+        ],
+    )
+
+
 def valid_team(record, review):
     peers = review.get("peers", [])
     if "reused_review" in review:

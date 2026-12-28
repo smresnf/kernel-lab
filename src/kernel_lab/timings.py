@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from uuid import uuid4
 
-REPORT = re.compile(r"(ctest|catch)-([a-zA-Z0-9_.-]{1,140})\.(xml|log)")
+REPORT = re.compile(r"(ctest|catch|comparison)-([a-zA-Z0-9_.-]{1,140})\.(xml|log)")
 PROGRESS = re.compile(
     r"^\s*\d+/\d+ Test\s+#\d+: (.+?)\s+\.+\s+\S+\s+(\d{1,7}(?:\.\d{1,9})?) sec\s*$", re.M
 )
@@ -80,6 +80,7 @@ def publish(folder, suite, rows):
 async def collect(files, manifest, destination, folder, result):
     rows = result["test_timings"] = []
     pending = {}
+    comparisons = []
     available = LIMIT
     entries = manifest.splitlines()
     for entry in entries:
@@ -105,6 +106,11 @@ async def collect(files, manifest, destination, folder, result):
             for label, duration in PROGRESS.findall(data.decode(errors="replace")):
                 rows.append(dict(suite=suite, name=label, seconds=float(duration), status="partial"))
             continue
+        if kind == "comparison":
+            if suite != digest:
+                raise ValueError("基线对照报告摘要不符")
+            comparisons.extend(dict(report=name, **t) for t in cases(data, "catch", suite))
+            continue
         tests = list(cases(data, kind, suite))
         rows.extend(tests)
         if kind == "ctest" and tests and all(r["status"] != "failed" for r in tests):
@@ -112,6 +118,22 @@ async def collect(files, manifest, destination, folder, result):
     if result.get("exit") == 0:
         if not rows:
             raise ValueError("受控测试没有生成逐项耗时")
+        # Match by exact, unambiguous case name. Old failures are never candidate timing rows.
+        if comparisons:
+            pairs = []
+            for test in comparisons:
+                matches = [t for t in rows if t["name"] == test["name"]]
+                if len(matches) == 1 and matches[0]["status"] == "passed":
+                    pairs.append(
+                        dict(
+                            name=test["name"],
+                            baseline=test["status"],
+                            candidate="passed",
+                            suite=matches[0]["suite"],
+                            report=test["report"],
+                        )
+                    )
+            result["comparisons"] = pairs
         if folder is not None:
             for suite, tests in pending.items():
                 publish(folder, suite, tests)

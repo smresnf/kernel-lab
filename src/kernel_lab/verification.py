@@ -271,7 +271,7 @@ async def archive_timings(box, executor, folder, destination, result):
             manifest = await checked(
                 executor,
                 box.info["pod"],
-                rf"find /out -maxdepth 1 -type f -links 1 \( -name 'ctest-*.xml' -o -name 'catch-*.xml'{logs} \) "
+                rf"find /out -maxdepth 1 -type f -links 1 \( -name 'ctest-*.xml' -o -name 'catch-*.xml' -o -name 'comparison-*.xml'{logs} \) "
                 f"-size -{timings.LIMIT + 1}c -exec sha256sum -- {{}} +",
             )
             await timings.collect(box.files, manifest, destination, folder, result)
@@ -309,6 +309,7 @@ class ReviewTeam:
 
     async def publish(self, settings, check, box, volumes, root, result):
         self.settings, self.check = settings, check
+        self.root = root
         self.volumes = replace(volumes, build=None) if isinstance(volumes, ImageInputs) else volumes
         info = result["executor"]
         self.revision, self.baseline = info["revision"], info["baseline"]
@@ -324,6 +325,14 @@ class ReviewTeam:
         (root / "results.json").write_bytes(data)
         (root / "results.json").chmod(0o444)
         self.hashes["/tests/results.json"] = result["results_sha256"] = hashlib.sha256(data).hexdigest()
+
+    def add_coverage(self, coverage):
+        """Extra evidence for the independent full reviewer, never a compiler or check input."""
+        data = json.dumps(coverage, ensure_ascii=False).encode()
+        path = self.root / "coverage.json"
+        path.write_bytes(data)
+        path.chmod(0o444)
+        self.hashes["/tests/coverage.json"] = hashlib.sha256(data).hexdigest()
 
     @asynccontextmanager
     async def member(self, ttl, on_start):

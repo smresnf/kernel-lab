@@ -1287,6 +1287,7 @@ test -z "$(git status --porcelain)" """,
         focuses = agent.REVIEW_FOCUS if row.get("integrated") else agent.REVIEW_FOCUS[:2]
         if prior := reviews.reusable(self.data, row):
             row["reused_review"] = prior["id"]
+            team.add_coverage(reviews.coverage(prior))
             focuses = (agent.SINGLE_SOURCE_FOCUS,)
         peers = row["peers"] = [
             dict(
@@ -1330,6 +1331,9 @@ test -z "$(git status --porcelain)" """,
                         member.update(
                             state="completed",
                             verdict=verdict,
+                            scenarios=[
+                                s[:160] for s in report.get("scenarios", [])[:12] if isinstance(s, str)
+                            ],
                             answer=report["summary"],
                             reproduction=report["reproduction"],
                         )
@@ -1653,6 +1657,7 @@ test -z "$(git status --porcelain)" """,
                         "artifact",
                         "build_snapshot",
                         "results_sha256",
+                        "comparisons",
                         "stages",
                         "scope",
                     ):

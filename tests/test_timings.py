@@ -20,6 +20,33 @@ CATCH = b"""<Catch2TestRun><TestCase name="case with sections">
 </TestCase></Catch2TestRun>"""
 
 
+def test_paired_failures_do_not_contaminate_timings_or_match_ambiguous_cases(tmp_path):
+    old = CATCH.replace(b"case with sections", b"valid case").replace(b"true", b"false")
+    report = "comparison-" + hashlib.sha256(old).hexdigest() + ".xml"
+    reports = {report: old, "ctest-module.xml": CTEST}
+
+    async def read(path, *, range_header):
+        return reports[Path(path).name]
+
+    def collect():
+        manifest = "\n".join(hashlib.sha256(b).hexdigest() + "  /out/" + n for n, b in reports.items())
+        result = dict(exit=0)
+        asyncio.run(timings.collect(SimpleNamespace(read_bytes=read), manifest, tmp_path, None, result))
+        return result
+
+    result = collect()
+    assert result["comparisons"] == [
+        dict(name="valid case", baseline="failed", candidate="passed", suite="module", report=report)
+    ]
+    assert (tmp_path / report).read_bytes() == old
+    assert [t["status"] for t in result["test_timings"]] == ["passed", "skipped"]
+    reports["ctest-second.xml"] = CTEST
+    assert collect()["comparisons"] == []
+    reports[report] = CATCH
+    with pytest.raises(ValueError, match="摘要"):
+        collect()
+
+
 def test_archive_both_engines_and_exclude_skips(tmp_path):
     destination = tmp_path / "cmd-3-tests"
     folder = tmp_path / "costs"

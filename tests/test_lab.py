@@ -1167,6 +1167,16 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
         assert "/tests/results.json" in prompt
         assert "/tests/samples.json" in prompt
         assert json.loads((active[pod] / "samples.json").read_bytes()) == manifest
+        coverage = active[pod] / "coverage.json"
+        if group == "r2" and not changed and not replayed:
+            assert "/tests/coverage.json" in prompt
+            data = json.loads(coverage.read_bytes())
+            assert len(data["probes"]) == 2
+            assert data["probes"][0]["scenarios"] == ["boundary"]
+            assert data["probes"][0]["files"] == ["repro.cpp"]
+            assert not any(k in coverage.read_text() for k in ("verdict", "summary", "run-r1-"))
+        else:
+            assert not coverage.exists()
         if group == "r2" and not changed:
             if replayed:
                 assert sum(f in prompt for f in agent.REVIEW_FOCUS) == 1
@@ -1189,6 +1199,7 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
                 verdict="reject" if repair and group == "r1" else "pass",
                 summary=name,
                 reproduction="run-" + name,
+                scenarios=["boundary"],
             )
         )
 
