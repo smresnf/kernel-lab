@@ -16,7 +16,18 @@ from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
-from . import ccache, feedback, local_inputs, pods, repo, samples, sandbox, timings
+from . import (
+    ccache,
+    check_cache,
+    feedback,
+    local_inputs,
+    node_ccache,
+    pods,
+    repo,
+    samples,
+    sandbox,
+    timings,
+)
 from .baseline import restore_command
 from .oci import ImageInputs
 
@@ -43,7 +54,18 @@ def script(steps):
 
 
 async def run_checks(
-    executor, pod, check, steps, candidate, suite_lanes, scope, workspace, *, build_key=None
+    executor,
+    pod,
+    check,
+    steps,
+    candidate,
+    suite_lanes,
+    scope,
+    workspace,
+    *,
+    build_key=None,
+    deadline=None,
+    compiler=False,
 ):
     """One isolated Bash per check in the same prepared Pod, with one shared deadline."""
     steps = steps or (("main", check.command),)
@@ -54,7 +76,10 @@ async def run_checks(
     if workspace:
         digest = workspace.prior["sha256"] if workspace.prior else ""
         export = f"export KL_BUILD_CACHE=/kl-build KL_BUILD_RESTORE={shlex.quote(digest)}\n"
-    deadline = time.monotonic() + check.seconds
+    if compiler:
+        export += f"export CCACHE_REMOTE_STORAGE={shlex.quote(node_ccache.STORAGE)}\n"
+    if deadline is None:
+        deadline = time.monotonic() + check.seconds
     for name, command in steps:
         lanes = suite_lanes if name.startswith("suite/") and suite_lanes else (candidate,)
         for lane in lanes:
@@ -72,14 +97,7 @@ async def run_checks(
                 result = await execute(executor, pod, cmd, remaining)
             except TimeoutError:
                 result = dict(exit=124, timeout=True, output=f"受控测试超过 {check.seconds} 秒")
-            receipts.append(
-                dict(
-                    name=name,
-                    lane=lane,
-                    command_sha256=hashlib.sha256(command.encode()).hexdigest(),
-                    exit=result["exit"],
-                )
-            )
+            receipts.append(dict(name=name, lane=lane, exit=result["exit"]))
             if len(steps) > 1:
                 output.append(f"\n[{name} · {lane}]\n")
             output.append(result["output"])
@@ -88,27 +106,43 @@ async def run_checks(
             if name == "main" and workspace:
                 # Later suites may fill the log buffer. Only the builder emits this receipt.
                 snapshot["build_snapshot"] = snapshot_receipt(workspace, build_key, result["output"])
+            if name == "main":
+                if reuse := re.search(
+                    r"^KL_REUSED_TESTS ([1-9][0-9]*)$", result["output"], re.MULTILINE
+                ):
+                    snapshot["reuse_count"] = int(reuse[1])
     return dict(result, output="".join(output)[-sandbox.MAX_OUTPUT :], stages=receipts, **snapshot)
 
 
-def build_key(check, volumes, hashes, base_sha, revision):
-    # A verifier opting in must build the same targets in both scopes. Test
-    # ordering and reviewer attachments are not compiler inputs.
-    inputs = {
-        k: v
-        for k, v in hashes.items()
-        if k not in ("/tests/costs.json", "/tests/prior.zip") and not k.startswith("/tests/prior/")
-    }
-    spec = [
-        base_sha,
-        revision,
-        volumes.reference,
-        volumes.layout_id,
-        volumes.build.reference if volumes.build else None,
-        check.model_dump(mode="json"),
-        inputs,
-    ]
-    return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
+async def run_live_checks(
+    executor, info, check, candidate, ordinary, team, report_dir, *, deadline=None
+):
+    """Keep each attempt's live verdict out of the reusable test receipt."""
+    steps = tuple(check.live_checks.items())
+    start = time.monotonic()
+    fresh = await run_checks(
+        executor, info["pod"], check, steps, candidate, (), ordinary["scope"], None, deadline=deadline
+    )
+    fresh.update(seconds=round(time.monotonic() - start, 3), pod=info["pod"], uid=info["uid"])
+    data = json.dumps(fresh, ensure_ascii=False).encode()
+    if report_dir:
+        report_dir.mkdir(parents=True, exist_ok=True)
+        (report_dir / "live-results.json").write_bytes(data)
+    if team:
+        path = team.root / "live-results.json"
+        path.write_bytes(data)
+        path.chmod(0o444)
+        team.hashes["/tests/live-results.json"] = hashlib.sha256(data).hexdigest()
+    names = ", ".join(stage["name"] for stage in fresh["stages"])
+    prior = "" if ordinary.get("reused_check") else ordinary["output"] + "\n"
+    output = f"{prior}[实时测试 · {names}]\n{fresh.pop('output')}"
+    return dict(
+        ordinary,
+        live_checks=fresh,
+        exit=fresh["exit"],
+        timeout=fresh.get("timeout", False),
+        output=output[-sandbox.MAX_OUTPUT :],
+    )
 
 
 def snapshot_receipt(workspace, key, output):
@@ -117,6 +151,18 @@ def snapshot_receipt(workspace, key, output):
     if len(matches) != 1 or (workspace.prior and matches[0] != workspace.prior["sha256"]):
         raise RuntimeError("受控构建快照回执缺失或摘要不一致")
     return dict(key=key, mode=marker.lower(), sha256=matches[0])
+
+
+async def snapshot_size(executor, pod, workspace):
+    """K3s local-path claims do not enforce requested PVC sizes."""
+    if workspace.prior:
+        return workspace.prior["bytes"]
+    try:
+        usage = await checked(executor, pod, "du -sx -B1 -- /kl-build", seconds=10)
+        return int(usage.split()[0])
+    except (RuntimeError, OSError, TimeoutError, ValueError, IndexError):
+        # A missing size prevents retention, never publication of the test receipt.
+        return None
 
 
 def materials(root, project, projection, check, changes, patch, baseline, attachments, manifest=None):
@@ -260,7 +306,7 @@ async def read(executor, pod, path, limit):
     )
 
 
-async def archive_timings(box, executor, folder, destination, result):
+async def archive_timings(box, executor, folder, destination, result, passed=None):
     # The Pod disappears on stack exit. Keep completed reports even on cancellation.
     interrupted = "exit" not in result or result.get("timeout")
     logs = " -o -name 'ctest-*.log'" if interrupted else ""
@@ -274,11 +320,13 @@ async def archive_timings(box, executor, folder, destination, result):
                 rf"find /out -maxdepth 1 -type f -links 1 \( -name 'ctest-*.xml' -o -name 'catch-*.xml' -o -name 'comparison-*.xml'{logs} \) "
                 f"-size -{timings.LIMIT + 1}c -exec sha256sum -- {{}} +",
             )
-            await timings.collect(box.files, manifest, destination, folder, result)
+            await timings.collect(box.files, manifest, destination, folder, result, passed=passed)
     except Exception as exc:
         result["timing_error"] = (result.get("timing_error", "") + (str(exc) or type(exc).__name__))[
             :300
         ]
+        if (passed or result.get("reuse_count")) and result.get("exit") == 0:
+            result.update(exit=125, error="整体验收的用例证据不完整 " + result["timing_error"])
     if "exit" not in result:
         with suppress(OSError):
             destination.mkdir(parents=True, exist_ok=True)
@@ -307,32 +355,54 @@ async def export_library(box, executor, path, target):
 class ReviewTeam:
     """A read-only snapshot for one submission. No agent runs in the builder."""
 
-    async def publish(self, settings, check, box, volumes, root, result, *, report_dir=None):
+    flow = None
+
+    def prepare(self, settings, check, volumes, root, revision, baseline, hashes):
+        self.revision, self.baseline = revision, baseline
+        self.hashes = hashes.copy()
         self.settings, self.check = settings, check
         self.root = root
-        self.volumes = replace(volumes, build=None) if isinstance(volumes, ImageInputs) else volumes
+        self.volumes = (
+            replace(volumes, build=None, compiler=None) if isinstance(volumes, ImageInputs) else volumes
+        )
+
+    def stage_result(self, settings, check, volumes, root, result, data, *, hashes=None):
         info = result["executor"]
-        self.revision, self.baseline = info["revision"], info["baseline"]
-        self.hashes = info["input_sha256"].copy()
-        if path := check.baseline_library:
+        self.prepare(
+            settings,
+            check,
+            volumes,
+            root,
+            info["revision"],
+            info["baseline"],
+            hashes if hashes is not None else info["input_sha256"],
+        )
+        # The ordinary receipt describes the original job. Reviewers always
+        # receive today's samples and attachments, including on a cache hit.
+        if hashes is not None and hashes != info["input_sha256"]:
+            result["review_inputs_changed"] = True
+        if artifact := result.get("artifact"):
+            self.hashes["/tests/artifacts/" + artifact["path"]] = artifact["sha256"]
+        (root / "results.json").write_bytes(data)
+        (root / "results.json").chmod(0o444)
+        self.hashes["/tests/results.json"] = result["results_sha256"]
+
+    async def publish(self, settings, check, box, volumes, root, result, *, report_dir=None):
+        if (path := check.baseline_library) and not result.get("artifact"):
             library = await export_library(box, settings.executor, path, root / "artifacts" / path)
             result["artifact"] = dict(path=path, **library)
-            prior = info.get("workspace", {}).get("previous")
-            if prior and prior["artifact"] != library["sha256"]:
-                raise RuntimeError("整体验收的候选库与原始受控构建不一致")
-            self.hashes["/tests/artifacts/" + path] = library["sha256"]
         data = json.dumps(result, ensure_ascii=False).encode()
+        result["results_sha256"] = hashlib.sha256(data).hexdigest()
         if report_dir:
             # Keep the exact bytes read by the peers. The command log later adds Pod release metadata.
             report_dir.mkdir(parents=True, exist_ok=True)
             (report_dir / "results.json").write_bytes(data)
-        (root / "results.json").write_bytes(data)
-        (root / "results.json").chmod(0o444)
-        self.hashes["/tests/results.json"] = result["results_sha256"] = hashlib.sha256(data).hexdigest()
+        self.stage_result(settings, check, volumes, root, result, data)
 
     def add_coverage(self, coverage, directory):
         """Extra evidence for the independent full reviewer, never a compiler or check input."""
-        prior = directory / coverage["review"] / f"cmd-{coverage['command']}-tests"
+        source = coverage.get("reused_check", coverage)
+        prior = directory / source["review"] / f"cmd-{source['command']}-tests"
 
         def stage(name, data, expected=None):
             digest = hashlib.sha256(data).hexdigest()
@@ -358,12 +428,20 @@ class ReviewTeam:
         stage("coverage.json", json.dumps(coverage, ensure_ascii=False).encode())
 
     @asynccontextmanager
-    async def member(self, ttl, on_start):
+    async def member(self, ttl, on_start, *, live_only=False):
         async with pods.allocate(self.settings, ttl, self.volumes, role="review") as box:
             info = box.info
             info.update(created=round(time.time(), 3), revision=self.revision, baseline=self.baseline)
-            on_start(info)
-            await prepare_inputs(self.settings.executor, info, self.volumes, self.check, self.hashes)
+            if on_start:
+                on_start(info)
+            # Only the live command can opt out. Reviewers always get both
+            # verified private copies, including after a live-only retry.
+            hashes = self.hashes.copy()
+            if live_only:
+                for name, prefix in (("baseline", "/tests/base/"), ("candidate", "/tests/artifacts/")):
+                    if name not in self.check.live_libraries:
+                        hashes = {k: v for k, v in hashes.items() if not k.startswith(prefix)}
+            await prepare_inputs(self.settings.executor, info, self.volumes, self.check, hashes)
             yield info
 
 
@@ -371,7 +449,11 @@ async def prepare_inputs(executor, info, volumes, check, hashes):
     # The normal command check has a 60s deadline. This step also transfers
     # binaries, so use the artifact-read deadline.
     try:
-        await checked(executor, info["pod"], validate(info, volumes, check, hashes), seconds=120)
+        inputs = hashes
+        if digest := info.get("passed_tests_sha256"):
+            # This is evidence from a previous command, not a new source input.
+            inputs = hashes | {"/tests/passed-tests.json": digest}
+        await checked(executor, info["pod"], validate(info, volumes, check, inputs), seconds=120)
     except TimeoutError as exc:
         raise RuntimeError("验收 Pod 读取并校验只读输入超时") from exc
     info.update(readonly=True, input_sha256=hashes, validated=round(time.time(), 3))
@@ -432,7 +514,7 @@ if hashlib.sha256(json.dumps(actual, sort_keys=True).encode()).hexdigest() != {e
     sys.exit('Attachment mismatch')
 PY
 test -w /out
-""" + (samples.command() if "/tests/samples.json" in hashes else "")
+"""
 
 
 async def run(
@@ -451,6 +533,7 @@ async def run(
     manifest=None,
     cache_dir=None,
     report_dir=None,
+    origin=None,
     on_start=None,
     revision=None,
     team=None,
@@ -469,7 +552,7 @@ async def run(
         executor.image, executor.cpu, executor.memory_mb = check.image, check.cpu, check.memory_mb
     elif live is None or team or not revision:
         raise ValueError("自主验收需要独立的候选 Pod")
-    async with AsyncExitStack() as stack:
+    async with AsyncExitStack() as producers, AsyncExitStack() as stack:
         owner = live if team is not None else stack
         if projection:
             root, volumes, hashes = stage(
@@ -492,22 +575,48 @@ async def run(
         if getattr(volumes, "revision", "") and volumes.revision != revision:
             raise RuntimeError("验收源码版本不符")
         workspace = None
+        passed = None
         options = {}
+        identity = None
+        scope = "full" if integrated or revision == base_sha else "targeted"
         if (
             team is not None
-            and check.build_snapshot
-            and workspaces
-            and isinstance(volumes, ImageInputs)
             and revision != base_sha
+            and isinstance(volumes, ImageInputs)
+            and check_cache.immutable_images(check, volumes)
         ):
-            key = build_key(check, volumes, hashes, base_sha, revision)
-            workspace = await stack.enter_async_context(
-                workspaces.lease("build", key, restore=integrated, create=not integrated)
-            )
-            if workspace:
-                options["workspace"] = workspace
+            if check.reuse_test_results and check.test_timings and origin and report_dir:
+                identity = check_cache.key(revision, scope, suite_lanes)
+                cache = projection.results
+                await producers.enter_async_context(cache.producer(identity))
+                cached = await asyncio.to_thread(cache.restore, identity, root)
+                if cached:
+                    data, result = cached
+                    team.stage_result(settings, check, volumes, root, result, data, hashes=hashes)
+                    await producers.aclose()
+                    if not check.live_checks:
+                        return result
+                    # Only live tests need a Pod. The ordinary result and exported
+                    # library are already staged in this submission's private root.
+                    async with team.member(ttl, on_start, live_only=True) as info:
+                        return await run_live_checks(
+                            executor, info, check, candidate, result, team, report_dir
+                        )
+            if check.build_snapshot and workspaces:
+                workspace = await stack.enter_async_context(
+                    workspaces.lease("build", revision, restore=True)
+                )
+                if workspace:
+                    options["workspace"] = workspace
+                    if workspace.prior and identity and scope == "full":
+                        passed = await asyncio.to_thread(
+                            cache.passed, revision, suite_lanes, workspace.prior
+                        )
+                        if passed:
+                            passed_digest = passed.stage(root)
         if isinstance(volumes, ImageInputs) and (not check or (workspace and workspace.prior)):
-            volumes = replace(volumes, build=None)
+            volumes = replace(volumes, build=None, compiler=None)
+        compiler = volumes.compiler if isinstance(volumes, ImageInputs) else None
         try:
             box = await stack.enter_async_context(
                 pods.allocate(settings, ttl, volumes, role="review", **options)
@@ -515,6 +624,8 @@ async def run(
             info = box.info
             pod = info["pod"]
             info.update(created=round(time.time(), 3), revision=revision)
+            if passed:
+                info["passed_tests_sha256"] = passed_digest
             if on_start:
                 on_start(info)
             await prepare_inputs(executor, info, volumes, check, hashes)
@@ -529,20 +640,39 @@ async def run(
             await live.enter_async_context(stack.pop_all())
             return {"executor": info}
         info["test_started"] = round(time.time(), 3)
-        scope = "full" if integrated or revision == base_sha else "targeted"
+        deadline = time.monotonic() + check.seconds
         result = {}
         try:
-            result = await run_checks(
-                executor,
-                pod,
-                check,
-                steps,
-                candidate,
-                suite_lanes,
-                scope,
-                workspace,
-                build_key=key if workspace else None,
-            )
+            if team and team.flow:
+                team.prepare(settings, check, volumes, root, revision, base_sha, hashes)
+                result = await team.flow.controlled(
+                    team,
+                    live,
+                    projection,
+                    volumes,
+                    box,
+                    steps,
+                    candidate,
+                    suite_lanes,
+                    workspace,
+                    compiler,
+                    deadline,
+                    report_dir,
+                )
+            else:
+                result = await run_checks(
+                    executor,
+                    pod,
+                    check,
+                    steps,
+                    candidate,
+                    suite_lanes,
+                    scope,
+                    workspace,
+                    build_key=revision if workspace else None,
+                    deadline=deadline,
+                    compiler=bool(compiler),
+                )
         finally:
             info["test_ended"] = round(time.time(), 3)
             if check.test_timings and report_dir:
@@ -552,9 +682,16 @@ async def run(
                     timings.scope(projection, check) if scope == "full" else None,
                     report_dir,
                     result,
+                    passed,
                 )
+        if team and team.flow and result.get("timing_error") and result.get("exit") == 0:
+            result.update(exit=125, error="分阶段验收的测试证据不完整")
         result["executor"] = info
         result["scope"] = scope
+        # Only the controlled command can populate its own revision. No live
+        # test or reviewer has run in this Pod at this point.
+        if compiler and result["exit"] == 0 and not result.get("timing_error"):
+            await compiler.sync(executor, info, "save")
         if result["exit"] == 0 and revision == base_sha and live is None and check.baseline_library:
             path = check.baseline_library
             target = projection.root / ("lib-" + uuid4().hex) / Path(path).name
@@ -582,15 +719,33 @@ async def run(
                 result["ccache_error"] = str(exc)[:300]
         if live is not None and result["exit"] == 0:
             if team is not None:
-                await team.publish(settings, check, box, volumes, root, result, report_dir=report_dir)
+                if identity:
+                    result["check_key"] = identity
                 if workspace:
+                    size = await snapshot_size(executor, pod, workspace)
+                    info["workspace"]["bytes"] = size
+                await team.publish(settings, check, box, volumes, root, result, report_dir=report_dir)
+                if workspace and size is not None and size > 0:
                     workspace.result = dict(
                         pod=pod,
+                        bytes=size,
                         sha256=result["build_snapshot"]["sha256"],
-                        artifact=result.get("artifact", {}).get("sha256"),
                     )
+            # Freeze the ordinary evidence before a live failure can affect the answer.
+            current = result
+            if check.live_checks:
+                current = await run_live_checks(
+                    executor, info, check, candidate, result, team, report_dir, deadline=deadline
+                )
+            if team is not None:
+                # A failed Pod teardown must not publish a cache entry. Release
+                # the builder and its write lease before another reader can hit.
+                if identity:
+                    await stack.aclose()
+                    await asyncio.to_thread(cache.remember, identity, origin, report_dir, root, result)
             else:
                 await live.enter_async_context(stack.pop_all())
+            return current
         return result
 
 

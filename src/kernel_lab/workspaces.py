@@ -13,6 +13,8 @@ from .oci import ImageInputs
 
 OWNER = "kernel-lab.dev/workspaces"
 MARKER = ".workspace-owner"
+MAX_SNAPSHOTS = 3
+MAX_SNAPSHOT_BYTES = 2 * 1024**3
 
 
 @dataclass
@@ -112,6 +114,21 @@ class Round:
                 self.saved.pop(scope)
                 await self._remove(claim)
 
+    async def _trim_builds(self):
+        # Entries are reinserted on release. Never evict a development
+        # workspace or a claim being reattached to a Pod.
+        count = used = 0
+        for scope in reversed(list(self.saved)):
+            if scope[0] != "build" or self.locks[scope].locked() or scope not in self.saved:
+                continue
+            claim, receipt = self.saved[scope]
+            size = receipt.get("bytes", 0)
+            if count >= MAX_SNAPSHOTS or used + size > MAX_SNAPSHOT_BYTES:
+                await self.discard_build(scope[1], claim)
+            else:
+                count += 1
+                used += size
+
     async def create(self, kind):
         if not self.marker.exists():
             self.marker.write_text(self.owner)
@@ -161,3 +178,5 @@ class Round:
             finally:
                 if scope not in self.saved:
                     await self._remove(mount.claim)
+        if kind == "build":
+            await self._trim_builds()

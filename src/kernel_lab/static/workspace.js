@@ -307,7 +307,7 @@ function sandboxPane() {
         .reverse()
         .map(
           (c) => `<button data-act="output" data-id="${row.id}-${c.id}">
-      <span class="line"><span>${icon("terminal")} #${c.id} · ${jobKind(c.kind)}</span>
+      <span class="line"><span>${icon("terminal")} #${c.id} · ${esc(checkLabel(c))}</span>
         ${badge(c.state, c.exit == null ? null : "退出 " + c.exit)}</span>
       <code>${esc(c.label || c.command?.split("\n")[0])}</code>
       <small>${shortTime(c.queued)} · ${c.started ? dur((c.ended || time()) - c.started) : "—"}</small></button>`,
@@ -350,8 +350,8 @@ async function commandOutput(key) {
       back +
         `<div class="line ${pending(c) ? "jobPending" : ""}"><h3>${esc(byId(id).name)} · #${index}</h3>
       ${badge(c.state, c.exit == null ? null : "退出 " + c.exit)}</div>
-      ${kv("执行环境", jobKind(c.kind))}
-      ${c.executor?.node ? kv("节点", mono(c.executor.node)) : ""}
+      ${checkSource(c) || kv("执行环境", jobKind(c.kind))}
+      ${c.executor?.node ? kv(c.reused_check ? "原执行节点" : "节点", mono(c.executor.node)) : ""}
       ${c.sandbox ? kv("沙盒 ID", mono(c.sandbox)) : ""}
       ${kv(
         "等待 / 执行",

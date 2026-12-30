@@ -1,12 +1,9 @@
 import asyncio
-from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from kernel_lab import git_checkout, local_inputs, oci, pods, verification, workspaces
-from kernel_lab.config import PodCheck
 
 
 def test_round_reuses_only_successfully_released_isolated_workspaces(tmp_path, monkeypatch):
@@ -116,6 +113,25 @@ def test_private_mount_is_the_only_writable_claim_and_only_for_its_owner():
         pods.verify_volumes(spec, [], dev, initialize=True)
 
 
+@pytest.mark.parametrize("restore", [False, True])
+def test_checkout_mount_tracks_the_build_lease_and_cannot_be_widened(restore):
+    claim = workspaces.Mount("build", "build", {"pod": "old"} if restore else None)
+    private = claim.volumes("review")
+    mount = dict(name="build", mountPath="/kl-build", readOnly=restore)
+    init = dict(name=oci.CHECKOUT, volumeMounts=[mount.copy()])
+    spec = dict(
+        volumes=[dict(name="build", persistentVolumeClaim=dict(claimName="build", readOnly=restore))],
+        containers=[dict(name="sandbox", volumeMounts=[mount])],
+        initContainers=[init],
+    )
+    pods.verify_volumes(spec, [], private, snapshot_times=True)
+    with pytest.raises(RuntimeError):
+        pods.verify_volumes(spec, [], private)
+    init["volumeMounts"][0]["readOnly"] = not restore
+    with pytest.raises(RuntimeError):
+        pods.verify_volumes(spec, [], private, snapshot_times=True)
+
+
 def test_initialize_once_before_the_read_only_mounts(tmp_path):
     git_checkout.initialize(tmp_path, ["nested/deps"])
     assert (tmp_path / "work/nested/deps").is_dir()
@@ -128,17 +144,8 @@ def test_initialize_once_before_the_read_only_mounts(tmp_path):
         git_checkout.initialize(root, ["../outside"])
 
 
-def test_snapshot_key_and_receipt_require_the_same_frozen_inputs():
-    check = PodCheck(image="example", command="check", verifier=Path("/check"), build_snapshot=True)
-    image = oci.ImageInputs([], [], "layout", "frozen")
-    files = {"/tests/verify.py": "digest", "/tests/changes.json": "c", "/tests/base/lib": "a"}
-    key = verification.build_key(check, image, files, "base", "head")
-    history = {"/tests/costs.json": "new", "/tests/prior.zip": "x", "/tests/prior/repro": "probe"}
-    assert verification.build_key(check, image, files | history, "base", "head") == key
-    for path in files:
-        assert verification.build_key(check, image, files | {path: "other"}, "base", "head") != key
-    assert verification.build_key(check, image, files, "base", "merge") != key
-    assert verification.build_key(check, replace(image, reference="new"), files, "base", "head") != key
+def test_snapshot_requires_its_own_receipt():
+    key = "commit"
     digest = "f" * 64
     restored = workspaces.Mount("test", "build", dict(sha256=digest))
     output = "KL_BUILD_RESTORED " + digest
@@ -185,5 +192,39 @@ def test_development_places_legacy_source_with_existing_work_volume(tmp_path, mo
         assert observed[0]["checkout"] == (tmp_path, "candidate")
         assert [o["allow_build"] for o in observed] == [True, False, False]
         await owner.close()
+
+    asyncio.run(run())
+
+
+def test_idle_snapshot_bound_protects_active_builds_and_private_workspaces(tmp_path, monkeypatch):
+    executor = SimpleNamespace(workspace_class="local-path")
+    owner = workspaces.Round(executor, tmp_path)
+    deleted = []
+
+    async def kubectl(_, *args, **kwargs):
+        if args[0] == "delete":
+            deleted.append(args[2])
+
+    monkeypatch.setattr(local_inputs, "kubectl", kubectl)
+    monkeypatch.setattr(workspaces, "MAX_SNAPSHOTS", 2)
+
+    async def save(key):
+        async with owner.lease("build", key, restore=True) as build:
+            build.result = {"pod": key}
+            return build.claim
+
+    async def run():
+        async with owner.lease("dev", "worker", restore=True) as dev:
+            dev.result = {"pod": "worker"}
+        first, second = await save("a"), await save("b")
+        async with owner.lease("build", "a", restore=True) as active:
+            assert active.claim == first
+            third = await save("c")
+            await save("d")
+            assert deleted == [second]
+            active.result = {"pod": "again"}
+        assert deleted == [second, third]
+        assert await save("a") == first
+        assert owner.saved["dev", "worker"][0] == dev.claim
 
     asyncio.run(run())

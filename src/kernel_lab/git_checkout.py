@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -10,31 +11,113 @@ import time
 from pathlib import Path
 
 
-def source_times(root, files):
-    """Restore timestamps only on regular files with matching contents and mode."""
+def source_times(root, files, revision, *, git=None, env=None):
+    """Git knows which paths changed since the build. Leave their checkout times alone."""
+    # A fresh review has a private index and no .git under /work. For a
+    # developer, include unstaged changes in the writable checkout too.
+    command = git or ["git", "-C", str(root)]
+    diff = subprocess.check_output(
+        [
+            *command,
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "--name-only",
+            "-z",
+            *(["--cached"] if git else []),
+            revision,
+            "--",
+        ],
+        env=env,
+    )
+    changed = set(diff.split(b"\0"))
     count = 0
-    for name, (digest, mode, stamp) in files.items():
+    for name, (_, mode, stamp) in files.items():
+        if os.fsencode(name) in changed:
+            continue
         path = root / name
         if not path.is_relative_to(root) or path.resolve() != path or not path.is_file():
             continue
         st = path.stat()
         if (st.st_mode & 0o111) != (mode & 0o111):
             continue
-        with path.open("rb") as f:
-            if hashlib.file_digest(f, "sha256").hexdigest() != digest:
-                continue
         os.utime(path, (stamp, stamp), follow_symlinks=False)
         count += 1
     return count
 
 
-def metadata(directory, revision):
+def snapshot_times(work, git, env, volume, revision):
+    """Keep the builder's input times, including files inherited from an older baseline."""
+    index = subprocess.check_output([*git, "ls-files", "--stage", "-z"], env=env)
+    # The same Git tree always supplies the same ordered regular files. Never
+    # take paths from the build volume, or descend into external mounts.
+    files = [
+        work / os.fsdecode(entry.split(b"\t", 1)[1])
+        for entry in index.split(b"\0")
+        if entry.startswith(b"100")
+    ]
+    record = volume / "source-times.json"
+    if not os.statvfs(volume).f_flag & os.ST_RDONLY:
+        with record.open("x") as stream:
+            json.dump([revision, [p.stat().st_mtime_ns for p in files]], stream)
+        return
+    if record.is_symlink() or not record.is_file() or record.stat().st_size > 128 + 24 * len(files):
+        raise RuntimeError("Invalid build input times")
+    saved, stamps = json.loads(record.read_bytes())
+    if saved != revision or len(stamps) != len(files) or any(type(t) is not int for t in stamps):
+        raise RuntimeError("Build input times do not match checkout")
+    for path, stamp in zip(files, stamps, strict=True):
+        os.utime(path, ns=(stamp, stamp), follow_symlinks=False)
+
+
+def metadata(directory, revision, *, target=None):
     if not os.statvfs(directory).f_flag & os.ST_RDONLY:
         raise RuntimeError("Writable build baseline")
     data = json.loads((directory / "baseline.json").read_bytes())
-    if data["revision"] != revision:
+    if not data["revision"] or data["revision"] not in (revision, target):
         raise RuntimeError("Build baseline revision mismatch")
     return data
+
+
+def extract(directory, data, dest):
+    """Check the ordered recipe and all referenced objects before creating a private tree."""
+    version = data.get("format", 1)
+    if version not in (1, 2):
+        raise ValueError("Unsupported build format")
+    archive = directory / ("build.parts" if version == 2 else "build.tar")
+    with archive.open("rb") as f:
+        if hashlib.file_digest(f, "sha256").hexdigest() != data["sha256"]:
+            raise RuntimeError("Build archive checksum mismatch")
+    if version == 2:
+        with archive.open("rb") as stream:
+            if not archive.stat().st_size or any(
+                not re.fullmatch(rb"[a-f0-9]{64}  objects/[a-f0-9]{64}\n", line) for line in stream
+            ):
+                raise ValueError("Invalid build parts")
+        subprocess.run(
+            ["sha256sum", "--strict", "--quiet", "-c", "build.parts"], cwd=directory, check=True
+        )
+        dest.mkdir()
+        subprocess.run(
+            [
+                "bash",
+                "-eo",
+                "pipefail",
+                "-c",
+                'cut -d " " -f3 build.parts | xargs -r cat -- | tar --no-same-owner --same-permissions -xzf - -C "$1"',
+                "restore",
+                dest.resolve(),
+            ],
+            cwd=directory,
+            check=True,
+        )
+    else:
+        dest.mkdir()
+        subprocess.run(
+            ["tar", "--no-same-owner", "--same-permissions", "-xf", archive, "-C", dest], check=True
+        )
 
 
 def restore(directory, revision, profile, developer):
@@ -42,15 +125,8 @@ def restore(directory, revision, profile, developer):
     data = metadata(directory, revision)
     if data["profile"] != profile:
         raise RuntimeError("Incompatible build inputs")
-    tar = directory / "build.tar"
-    with tar.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != data["sha256"]:
-            raise RuntimeError("Build archive checksum mismatch")
-    count = source_times(Path("/work"), data["files"]) if developer else None
-    dest = Path("/out/build")
-    dest.mkdir()
-    # Preserve nanosecond timestamps from the native Ninja dependency database.
-    subprocess.run(["tar", "--no-same-owner", "-xf", tar, "-C", dest], check=True)
+    extract(directory, data, Path("/out/build"))
+    count = source_times(Path("/work"), data["files"], revision) if developer else None
     return dict(
         revision=revision,
         profile=profile,
@@ -112,7 +188,11 @@ def checkout(image, stage, options, revision, baseline=None):
         subprocess.run([*git, "read-tree", "--reset", "-u", head], env=env, check=True)
         seed = Path("/kl-baseline")
         if options.get("build_baseline") and seed.is_mount():
-            source_times(work, metadata(seed, baseline)["files"])
+            artifact = metadata(seed, baseline, target=revision)
+            source_times(work, artifact["files"], artifact["revision"], git=git, env=env)
+        volume = Path("/kl-build")
+        if options.get("snapshot_times") and volume.is_mount():
+            snapshot_times(work, git, env, volume, revision)
         if baseline:
             # Candidate layers inherit the pinned baseline's objects. Never expose the bare repo.
             base = stage / "base"
@@ -141,7 +221,7 @@ def checkout(image, stage, options, revision, baseline=None):
         if dest.resolve() != dest or not dest.is_relative_to(work) or dest.exists():
             raise RuntimeError("Invalid file mount point")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(image / "refs" / key, dest)
+        shutil.copy2(image / "refs" / key, dest)
     return dict(sha=head, tree=tree, seconds=round(time.monotonic() - started, 4))
 
 

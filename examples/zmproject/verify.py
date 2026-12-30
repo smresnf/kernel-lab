@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 SOURCE = Path("/work")
@@ -87,7 +88,8 @@ def configure_costs(build, suites, history):
         directory.mkdir(parents=True, exist_ok=True)
         (directory / "kl-costs.cmake").write_text("")
     include = build / "kl-ctest.cmake"
-    include.write_text(COST_INCLUDE)
+    if not include.is_file() or include.read_text() != COST_INCLUDE:
+        include.write_text(COST_INCLUDE)
     os.environ.update(
         KL_CTEST_INCLUDE=str(include), KL_CTEST_HISTORY=str(history), KL_CTEST_SUITES=";".join(suites)
     )
@@ -356,7 +358,9 @@ def targeted(cases, binaries, changes):
     return selected
 
 
-def run_tests(directory, binaries, log, costs=None, *, changes=None, full=True):
+def run_tests(
+    directory, binaries, log, costs=None, *, changes=None, full=True, previous=(), partition=None
+):
     meta = json.loads(subprocess.check_output(["ctest", "--show-only=json-v1"], cwd=directory))
     registered = meta["tests"]
     cases = {t["name"]: t.get("command", []) for t in registered}
@@ -366,17 +370,35 @@ def run_tests(directory, binaries, log, costs=None, *, changes=None, full=True):
     suite = log.stem.removeprefix("ctest-")
     if costs:
         prioritize(directory, suite, registered, costs)
-    selected = cases.keys()
-    selection = []
     required = changed_registrations(meta, changes or {})
-    if not full:
-        selected = targeted(cases, binaries, changes or {}) | required
+    selected = set(cases) if full else targeted(cases, binaries, changes or {}) | required
+    if not selected:
+        raise ValueError(f"No matching CTest cases: {directory}")
+    # A fixture or a dependency can set up process-local state. Keep such
+    # suites intact instead of assuming a prior execution supplied that state.
+    coupled = coupled_tests(registered)
+    reused = selected.intersection(previous) if full and not coupled else set()
+    remaining = selected - reused
+    print(f"Selected {directory.name}: {len(remaining)} of {len(cases)}, reused {len(reused)}")
+    passed = set(reused)
+    if partition:
+        if not full or coupled or reused:
+            raise ValueError("Cannot split a dependent suite or partial selection")
+        passed.update(merge_partitions(*partition, remaining, report))
+    elif remaining:
+        passed.update(execute_ctest(directory, cases, remaining, log, report))
+    if required - passed:
+        raise ValueError(f"Missing or skipped CTest registrations: {sorted(required - passed)}")
+    require_changed_tests(binaries, cases, passed)
+    return reused
+
+
+def execute_ctest(directory, cases, selected, log, report):
+    selection = []
+    if len(selected) != len(cases):
         # CTest 3.28 uses one-based indices. Names may contain regex metacharacters.
         indices = [str(i) for i, name in enumerate(cases, 1) if name in selected]
-        if not indices:
-            raise ValueError(f"No matching CTest cases: {directory}")
         selection = ["-I", "0,0,0," + ",".join(indices)]
-    print(f"Selected {directory.name}: {len(selected)} of {len(cases)}")
     run(
         [
             "ctest",
@@ -405,9 +427,11 @@ def run_tests(directory, binaries, log, costs=None, *, changes=None, full=True):
     }
     if not passed:
         raise ValueError(f"No tests executed: {directory}")
-    if required - passed:
-        raise ValueError(f"Missing or skipped CTest registrations: {sorted(required - passed)}")
     print(f"CTest {directory.name}: {len(passed)} passed, {len(actual) - len(passed)} skipped")
+    return passed
+
+
+def require_changed_tests(binaries, cases, passed):
     for name, paths in binaries.items():
         for binary, expected in list(paths.items()):
             executed = {n for n in passed if cases[n][0] == binary}
@@ -440,7 +464,7 @@ def run(cmd, cwd, log, failure):
 def snapshot(build, directory, expected=""):
     try:
         return transfer(build, directory, expected)
-    except (OSError, tarfile.TarError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print("Build snapshot unavailable", exc, file=sys.stderr)
         raise SystemExit(125) from exc
 
@@ -452,15 +476,208 @@ def transfer(build, directory, expected):
         if not os.statvfs(directory).f_flag & os.ST_RDONLY:
             raise ValueError("Build snapshot must be read-only")
     else:
-        subprocess.run(["tar", "-C", build, "-cf", archive, "."], check=True)
+        # Ninja compares timestamps at sub-second resolution.
+        subprocess.run(
+            ["tar", "--format=posix", "-C", build, "-I", "gzip -1", "-cf", archive, "."], check=True
+        )
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     if expected:
         if digest != expected:
             raise ValueError("Build snapshot checksum mismatch")
-        with tarfile.open(archive, "r:") as bundle:
-            bundle.extractall(build, filter="data")
+        # GNU tar preserves the exact PAX nanoseconds stored in .ninja_deps.
+        # A floating-point mtime conversion can invalidate every object.
+        build.mkdir()
+        subprocess.run(["tar", "--no-same-owner", "-xf", archive, "-C", build], check=True)
     return f"KL_BUILD_{'RESTORED' if expected else 'SAVED'} {digest}"
+
+
+def compile_objects(mounts, suites):
+    """Build object targets under a pinned operator recipe, before linking or test discovery."""
+    print("KL_COMPILING", time.time())
+    configure_costs(BUILD, suites, HISTORY)
+    query = BUILD / ".cmake/api/v1/query"
+    query.mkdir(parents=True, exist_ok=True)
+    (query / "codemodel-v2").touch()
+    run(["bash", mounts["build"]["target"]], SOURCE, BUILD.parent / "configure.log", 100)
+    # This phase cannot read a candidate's remote cache, or export its entries.
+    cache = BUILD.parent / "compiler-cache"
+    cache.mkdir()
+    archive = Path("/tests/compiler.zip")
+    if archive.is_file():
+        try:
+            with zipfile.ZipFile(archive) as z:
+                if z.testzip() is None:
+                    z.extractall(cache)
+        except (OSError, zipfile.BadZipFile):
+            print("Compiler seed unavailable")
+    os.environ.update(CCACHE_DIR=str(cache), CCACHE_TEMPDIR="/out/tmp", CCACHE_COMPILERCHECK="content")
+    for key in ("LANG", "LANGUAGE", "LC_ALL", "LC_MESSAGES", "LC_CTYPE", "CCACHE_REMOTE_STORAGE"):
+        os.environ.pop(key, None)
+    graph = subprocess.check_output(["ninja", "-t", "targets", "all"], cwd=BUILD, text=True)
+    # These project targets have no generated-code or test-execution prerequisites.
+    # Never invoke a link/discovery target while the exportable cache is writable.
+    targets = []
+    for entry in graph.splitlines():
+        path, _, rule = entry.rpartition(": ")
+        if not rule.startswith("CXX_COMPILER__") or not path.endswith(".o"):
+            continue
+        if path.startswith("zmkernel/CMakeFiles/zmkernel.dir/") or any(
+            path.startswith(suite + "/CMakeFiles/") for suite in suites
+        ):
+            targets.append(path)
+    if not targets:
+        raise ValueError("No eligible object targets")
+    run(["ninja", *targets], BUILD, BUILD.parent / "compile.log", 100)
+    print("KL_COMPILED", time.time())
+    print("KL_COMPILER_READY")
+
+
+def coupled_tests(registered):
+    return any(
+        p["name"].startswith(("FIXTURES_", "RESOURCE_")) or p["name"] in ("DEPENDS", "RUN_SERIAL")
+        for t in registered
+        for p in t.get("properties", [])
+    )
+
+
+def split_tests(registered, costs, count):
+    """Longest processing time first, two independent CTest slots per Pod."""
+    if count < 2 or len(registered) < count or coupled_tests(registered):
+        return []
+    names = [t["name"] for t in registered]
+    if len(set(names)) != len(names):
+        raise ValueError("Ambiguous CTest names")
+    slots = [0.0] * (count * 2)
+    groups = [[] for _ in range(count)]
+    for name in sorted(names, key=lambda n: (-costs.get(n, 0), n)):
+        i = min(range(len(slots)), key=lambda j: slots[j])
+        groups[i % count].append(name)
+        slots[i] += max(0.001, costs.get(name, 0))
+    return groups
+
+
+def plan_shards(suites, costs, count):
+    if count < 2 or not costs or Path("/tests/passed-tests.json").exists():
+        return
+    candidates = []
+    for suite in suites:
+        if suite.endswith("/compile"):
+            continue
+        label = suite.replace("/", ".")
+        folder = BUILD / suite
+        registered = json.loads(subprocess.check_output(["ctest", "--show-only=json-v1"], cwd=folder))[
+            "tests"
+        ]
+        times = {
+            t["name"]: costs.get(hashlib.sha256((label + "\n" + t["name"]).encode()).hexdigest(), 0)
+            for t in registered
+        }
+        # Avoid shipping an entire suite for a single slow, indivisible case.
+        if sum(times.values()) - max(times.values(), default=0) < 60:
+            continue
+        parts = split_tests(registered, times, count)
+        if parts:
+            candidates.append((sum(times.values()), suite, parts, registered))
+    if not candidates:
+        return
+    _, suite, parts, registered = max(candidates, key=lambda x: x[0])
+    prioritize(BUILD / suite, suite.replace("/", "."), registered, costs)
+    plan = BUILD / "kl-plan.json"
+    plan.write_text(json.dumps(dict(suite=suite, parts=parts)))
+    files = {plan, BUILD / "zmkernel/libzmkernel.so"}
+    # A CMake -P test may receive the path of an auxiliary executable as a definition.
+    for case in registered:
+        for arg in case.get("command", []):
+            target = Path(arg.partition("=")[-1] if arg.startswith("-D") else arg)
+            if target.is_relative_to(BUILD) and target.is_file():
+                files.add(target)
+    files.update((BUILD / suite).rglob("*.cmake"))
+    archive = BUILD.parent / "shards.tar.gz"
+    with tarfile.open(archive, "w:gz", compresslevel=1) as tar:
+        for path in sorted(files):
+            if not path.is_file() or path.resolve() != path:
+                raise ValueError(f"Invalid test input {path}")
+            tar.add(path, arcname=str(path.relative_to(BUILD)), recursive=False)
+    with archive.open("rb") as stream:
+        print("KL_SHARDS", hashlib.file_digest(stream, "sha256").hexdigest())
+
+
+def run_partition(index, count, digest):
+    source = Path("/tests/shards.tar.gz")
+    with source.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            raise ValueError("Shard input transfer mismatch")
+        if index:
+            stream.seek(0)
+            BUILD.mkdir()
+            with tarfile.open(fileobj=stream, mode="r:gz") as tar:
+                for entry in tar:
+                    if not entry.isfile():
+                        raise ValueError("Unexpected partition file")
+                    tar.extract(entry, BUILD, filter="data")
+    plan = json.loads((BUILD / "kl-plan.json").read_bytes())
+    directory = BUILD / plan["suite"]
+    meta = json.loads(subprocess.check_output(["ctest", "--show-only=json-v1"], cwd=directory))
+    cases = {t["name"]: t["command"] for t in meta["tests"]}
+    names = [n for group in plan["parts"] for n in group]
+    if (
+        len(plan["parts"]) != count
+        or len(cases) != len(meta["tests"])
+        or len(names) != len(cases)
+        or set(names) != cases.keys()
+        or coupled_tests(meta["tests"])
+    ):
+        raise ValueError("Changed test registration or invalid partition")
+    print("KL_PARTITION", plan["suite"], index, len(plan["parts"][index]))
+    execute_ctest(
+        directory,
+        cases,
+        set(plan["parts"][index]),
+        BUILD.parent / "partition.log",
+        BUILD.parent / "partition.xml",
+    )
+
+
+def merge_partitions(parts, files, selected, report):
+    """Check exact one-to-one membership and status before accepting any shard result."""
+    root = ET.Element("testsuite")
+    rows = {}
+    elapsed = 0
+    for group, (path, digest) in zip(parts, files, strict=True):
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError("Partition checksum mismatch")
+        doc = ET.fromstring(data)
+        cases = doc.findall(".//testcase")
+        if len(cases) != len(group) or {case.attrib["name"] for case in cases} != set(group):
+            raise ValueError("Incomplete partition")
+        elapsed = max(elapsed, float(doc.attrib["time"]))
+        for case in cases:
+            name = case.attrib["name"]
+            if (
+                name in rows
+                or case.find("failure") is not None
+                or case.find("error") is not None
+                or (case.get("status") != "run" and case.find("skipped") is None)
+            ):
+                raise ValueError("Duplicate or unsuccessful partition result")
+            rows[name] = case
+    if rows.keys() != selected:
+        raise ValueError("Missing or unexpected tests across partitions")
+    passed = {n for n, r in rows.items() if r.get("status") == "run" and r.find("skipped") is None}
+    if not passed:
+        raise ValueError("No executed tests")
+    root.extend(rows.values())
+    root.attrib.update(
+        tests=str(len(rows)),
+        skipped=str(len(rows) - len(passed)),
+        failures="0",
+        errors="0",
+        time=str(elapsed),
+    )
+    ET.ElementTree(root).write(report, encoding="utf-8", xml_declaration=True)
+    return passed
 
 
 def main():
@@ -482,36 +699,83 @@ def main():
     targets = list(CORE)
     for suite in suites:
         targets.append("zmkernel_header_compile_test" if suite.endswith("/compile") else suite + "/all")
-    print("KL_START", time.time())
-    # CPython may inject LC_CTYPE=C.UTF-8. Match the direct shell build's ccache key.
-    os.environ.pop("LC_CTYPE", None)
-    cache = os.environ.get("KL_BUILD_CACHE")
+    phase = os.getenv("KL_TEST_PHASE", "all")
     expected = os.environ.get("KL_BUILD_RESTORE")
+    cache = os.environ.get("KL_BUILD_CACHE")
+    build_log = BUILD.parent / "build-test.log"
     receipt = None
-    if expected:
-        receipt = snapshot(BUILD, Path(cache), expected)
+    os.environ.pop("LC_CTYPE", None)
+    if phase == "compile":
+        compile_objects(mounts, suites)
+        return
+    if phase == "shard":
+        os.environ.update(OMP_NUM_THREADS="2", OMP_WAIT_POLICY="PASSIVE")
+        run_partition(
+            int(os.environ["KL_SHARD_INDEX"]),
+            int(os.environ["KL_TEST_SHARDS"]),
+            os.environ["KL_SHARD_DIGEST"],
+        )
+        return
+    if phase not in ("build", "test", "all"):
+        raise ValueError("Unknown verification phase")
+    if phase != "test":
+        print("KL_START", time.time())
+        # CPython may inject LC_CTYPE=C.UTF-8. Match the direct shell build's ccache key.
+        receipt = None
+        if expected:
+            receipt = snapshot(BUILD, Path(cache), expected)
+            # Reuse the configured tree and its compiler launchers. Let Ninja
+            # decide whether any target still needs work.
+            build = ["cmake", "--build", BUILD, "--target", *targets]
+        else:
+            query = BUILD / ".cmake/api/v1/query"
+            query.mkdir(parents=True, exist_ok=True)
+            (query / "codemodel-v2").touch()
+            build = ["bash", mounts["build"]["target"], *targets]
+        costs = configure_costs(BUILD, suites, HISTORY)
+        run(build, SOURCE, build_log, 100)
         print("KL_BUILT", time.time())
-    else:
-        query = BUILD / ".cmake/api/v1/query"
-        query.mkdir(parents=True, exist_ok=True)
-        (query / "codemodel-v2").touch()
-    costs = configure_costs(BUILD, suites, HISTORY)
-    if not expected:
-        run(["bash", mounts["build"]["target"], *targets], SOURCE, BUILD.parent / "build-test.log", 100)
-        print("KL_BUILT", time.time())
-        if cache:
+        if cache and not expected:
             receipt = snapshot(BUILD, Path(cache))
             print("KL_SNAPSHOT", time.time())
+        if phase == "build":
+            if receipt:
+                print(receipt)
+            plan_shards(suites, costs, int(os.environ["KL_TEST_SHARDS"]))
+            print("KL_BUILD_READY")
+            print("KL_TESTING", time.time())
+            return
+    else:
+        costs = json.loads(HISTORY.read_bytes()) if HISTORY.is_file() else {}
+    partitions = {}
+    if digests := json.loads(os.environ.get("KL_SHARD_REPORTS", "[]")):
+        plan = json.loads((BUILD / "kl-plan.json").read_bytes())
+        reports = [(Path(f"/tests/partition-{i}.xml"), d) for i, d in enumerate(digests)]
+        partitions[plan["suite"]] = (plan["parts"], reports)
     plans = []
     binaries = owners(BUILD, tests, changes, plans)
+    previous = {}
+    reused = []
+    evidence = Path("/tests/passed-tests.json")
+    if mode == "full" and expected and evidence.is_file():
+        # Fall back to the complete selection after any actual rebuild.
+        if build_log.read_bytes().rstrip().endswith(b"ninja: no work to do."):
+            for suite, name in json.loads(evidence.read_bytes()):
+                previous.setdefault(suite, set()).add(name)
     # Use the project's four cores for two concurrent CTest processes. Keep
     # explicit thread counts in tests intact and avoid spinning between regions.
     os.environ.update(OMP_NUM_THREADS="2", OMP_WAIT_POLICY="PASSIVE")
-    print("KL_TESTING", time.time())
+    if phase == "all":
+        print("KL_TESTING", time.time())
     for target in CORE:
         folder = "zmkernel/test/" + ("diagnostic" if target.startswith("diagnostic") else "simple")
         if folder in suites:
             continue
+        if target in previous:
+            names = [case for _, _, case in catch_cases(BUILD / "bin/Release" / target)]
+            if len(names) == len(previous[target]) and set(names) == previous[target]:
+                reused.extend((target, name) for name in names)
+                continue
         print("Running", target)
         log = BUILD.parent / (target + ".log")
         xml = BUILD.parent / f"catch-{target}.xml"
@@ -535,19 +799,37 @@ def main():
         print(summary[-1])
     for suite in suites:
         if not suite.endswith("/compile"):
-            log = BUILD.parent / ("ctest-" + suite.replace("/", ".") + ".log")
-            run_tests(BUILD / suite, binaries, log, costs, changes=changes, full=mode == "full")
+            label = suite.replace("/", ".")
+            log = BUILD.parent / ("ctest-" + label + ".log")
+            reused_cases = run_tests(
+                BUILD / suite,
+                binaries,
+                log,
+                costs,
+                changes=changes,
+                full=mode == "full",
+                previous=previous.get(label, ()),
+                partition=partitions.pop(suite, None),
+            )
+            reused.extend((label, name) for name in sorted(reused_cases))
     missing = [name for name, paths in binaries.items() if paths]
     if missing:
         raise ValueError(f"Changed tests not executed by CTest: {missing}")
+    if partitions:
+        raise ValueError("Unused partition evidence")
     print("KL_TESTED", time.time())
+    if reused:
+        (BUILD.parent / "reused-tests.json").write_text(json.dumps(reused))
+        print("KL_REUSED_TESTS", len(reused))
     library = Path("/out/base/libzmkernel.so")
-    if plans and not expected and library.is_file():
+    if plans and (not expected or mode == "targeted") and library.is_file():
         pairs = comparisons(plans, library, BUILD)
         print("KL_COMPARISON", json.dumps(pairs, ensure_ascii=False))
         print("KL_COMPARED", time.time())
     if receipt:
         print(receipt)
+    if phase == "test":
+        print("KL_TESTS_COMPLETE")
 
 
 if __name__ == "__main__":

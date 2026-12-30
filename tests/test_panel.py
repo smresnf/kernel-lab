@@ -261,6 +261,13 @@ def test_chat_and_sandbox_in_chrome(tmp_path, config):
 
             page.route(LOCAL + "/**", serve)
             page.goto(LOCAL)
+            timings = page.evaluate(
+                """() => testTimings({test_timings: [
+                    {suite: "prior", name: "old", seconds: 90, status: "passed", reused: true},
+                    {suite: "current", name: "new", seconds: 2, status: "passed"}
+                ], reused_tests: {review: "r1", command: 2}})"""
+            )
+            assert "实跑 1 项，最长 2.00 秒，复用 1 项" in timings and "单项测试来源" in timings
             page.click("#mode")
             page.click('input[value="solo"]')
             page.click('#panel button[type="submit"]')
@@ -331,3 +338,59 @@ def test_chat_and_sandbox_in_chrome(tmp_path, config):
             page.wait_for_selector("#history button", state="attached")
             browser.close()
             assert not errors
+
+
+def test_project_build_reports_are_bounded_read_only_and_project_scoped(config, tmp_path):
+    root = tmp_path / "runs"
+    folder = root / "insights/one"
+    folder.mkdir(parents=True)
+    sample = dict(
+        project="one",
+        base="f" * 40,
+        revision="e" * 40,
+        profile="abc",
+        compile_ms=1234,
+        saved_ms=None,
+        selected=False,
+        objects=100,
+        new=0,
+        rebuilt=50,
+        unknown=0,
+        reused=50,
+        same_ms=900,
+        missing_deps=0,
+        same=[f"{i}.o" for i in range(42)],
+        changes=[dict(file="api.h", dependent=50, rebuilt=50)],
+        fanout=[],
+    )
+    for name, details in [
+        ("1", sample),
+        ("2", dict(sample, revision="a" * 40, same=["8.o"])),
+        ("wrong", dict(sample, revision="c" * 40, project="two")),
+        ("broken", dict(sample, objects="<img>")),
+    ]:
+        (folder / f"{name}.json").write_text(json.dumps(details))
+    with TestClient(create_app(config, root), base_url=LOCAL) as client:
+        assert client.get("/api/projects/other/builds").status_code == 404
+        assert client.get("/api/projects/two/builds").json() == []
+        result = client.get("/api/projects/one/builds").json()
+        assert len(result) == 2
+        assert all(r["same"][0] == dict(file="8.o", builds=2) for r in result)
+        assert max(len(r["same"]) for r in result) == 30
+        assert max(r["identical"] for r in result) == 42
+        variants = [
+            dict(sample, selected=True, targets_sha256="a" * 64),
+            dict(sample, selected=True, targets_sha256="b" * 64),
+            dict(sample, selected=True, targets_sha256="a" * 64),
+            dict(sample, selected=True, targets_sha256="b" * 64, revision="c" * 40),
+            dict(sample, selected=True),
+            dict(sample, selected=True),
+        ]
+        for i, item in enumerate(variants):
+            (folder / f"selection-{i}.json").write_text(json.dumps(item))
+        selected = [r for r in client.get("/api/projects/one/builds").json() if r["selected"]]
+        assert len(selected) == 5
+        assert sum(r["targets_sha256"] is None for r in selected) == 2
+        for item in selected:
+            builds = 2 if item["targets_sha256"] == "b" * 64 else 1
+            assert all(row["builds"] == builds for row in item["same"])

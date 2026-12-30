@@ -102,11 +102,18 @@ def lead_tools():
 
     @mcp.tool()
     async def verify(task: str) -> dict:
-        """Verify an integration, or independently recheck an exact unfinished dev commit
+        """Check an integration in the background without publishing, or recheck a dev commit
         with missing or uncertain review, or an accepted historical source of a rejected integration.
         Never reroll a rejected development version or a pass from this round.
         """
         return await call(kind="verify", task=task)
+
+    @mcp.tool()
+    async def deliver(task: str) -> dict:
+        """Publish one exact integration ID from list().deliverable and end the round.
+        Only this call advances the private delivery branch. It stops any remaining work.
+        """
+        return await call(kind="deliver", task=task)
 
 
 if __name__ == "__main__":

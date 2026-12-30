@@ -63,19 +63,17 @@ class Coordinator:
                 turn += 1
                 row = r.new("lead", turn)
                 await r.run_one(row)
+                if r.data.get("integration"):
+                    # Only an explicit delivery ends the round, even if another check is running.
+                    for job in self.jobs.values():
+                        job.cancel()
+                    break
                 if row["state"] != "completed" or r.draining or not self.jobs:
                     break
                 # Only the workers use slots during this wait. Resume on a completion,
                 # including one that arrived while Codex was still deciding.
-                if final := self.verifying():
-                    await final
-                else:
-                    await asyncio.wait(self.jobs.values(), return_when=asyncio.FIRST_COMPLETED)
+                await asyncio.wait(self.jobs.values(), return_when=asyncio.FIRST_COMPLETED)
                 self.jobs = {k: t for k, t in self.jobs.items() if not t.done()}
-                if r.data.get("integration"):
-                    for job in self.jobs.values():
-                        job.cancel()
-                    self.jobs.clear()
 
     def verifying(self):
         for a in self.rows():
@@ -221,6 +219,7 @@ class Coordinator:
                 for a in self.rows()
             ),
             tasks=[self.describe(a) for a in latest.values()],
+            deliverable=[a["id"] for a in latest.values() if r.delivery.approved(r.data, a)],
             unfinished=[
                 self.describe(dev, record=old)
                 for key, (old, dev, _) in pending.items()
@@ -472,23 +471,15 @@ class Coordinator:
             prior["state"] in ("waiting", "running") or prior.get("verdict") in ("pass", "reject")
         ):
             return self.describe(a)
+        if self.verifying():
+            raise ValueError("已有整体验收在进行，可继续协调开发或交付已通过的版本")
         lane = a["lane"]
         r.history[lane] = []
         review = r.new("review", int(lane[1:]), a["id"])
         if prior:
             review["recheck"] = True
 
-        async def verify_combination():
-            await r.run_one(review)
-            if (
-                review["state"] == "completed"
-                and review.get("verdict") == "pass"
-                and review["sha"] == a["candidate"]["sha"]
-                and not r.draining
-            ):
-                await r.accept_delivery(a["id"])
-
-        self.jobs[lane] = self.group.create_task(verify_combination())
+        self.jobs[lane] = self.group.create_task(r.run_one(review))
         return dict(task=lane, review=review["id"], sha=a["candidate"]["sha"])
 
     async def handle(self, row, data):
@@ -512,8 +503,8 @@ class Coordinator:
         r, kind = self.lab_run, data["kind"]
         if r.draining:
             return {"error": "正在排空，请结束回合"}
-        if r.data.get("integration") or self.verifying():
-            return {"error": "已提交整体验收，请结束本回合"}
+        if r.data.get("integration"):
+            return {"error": "本轮已交付，请结束本回合"}
         try:
             if kind in ("dispatch", "retry"):
                 self.require_slot()
@@ -530,6 +521,11 @@ class Coordinator:
                 result = await self.integrate(data["tasks"])
             elif kind == "verify":
                 result = await self.verify(data["task"])
+            elif kind == "deliver":
+                await r.accept_delivery(data["task"])
+                if not r.data.get("integration"):
+                    return {"error": "正在排空，未交付"}
+                result = dict(task=r.data["integration"], sha=r.data["publication"]["sha"])
             else:
                 raise ValueError("主 Agent 工具未授权")
         except (ValueError, RuntimeError) as exc:
@@ -556,14 +552,15 @@ unfinished 是历史未完成任务。先看目标和退回证据，自主选择
 若开发中断，用 unfinished 的编号接续，未提交文件不会恢复。仅当 redispatchable 为真时可原样重新派发。验收中断或未确定时可用 verify(完整开发或整合编号) 复验，基线前移时先合并再验新提交，有冲突时改用 retry。明确退回的版本及本轮已通过的版本不能重复验收。单项已通过但未交付的历史版本可用 verify 在新一轮独立复验，以便单独交付。
 related_versions 是同一目标的其他方案，无需重复派工。它们也能按编号 inspect，并按同样规则接续或单独复验。review.peers 分别列出每位验收人的结论和反例摘要，完整意见见 inspect。
 dispatch 的 sources 仅供参考，不会关闭原任务。若本次还须一并交付其中某些目标，将相应精确版本列入 covers，开发和验收都会收到这些目标。
-remaining_seconds 是整轮共享的剩余秒数，null 表示用户没有设置总时限。你自行安排开发、返工、整合和验收。recent_seconds 列出最近三次完成开发、单项验收、整合和整体验收各自的实际秒数，新到旧，样本不足时沿接续链回看。结合后续还需的验收时间判断是否再修，已有通过项时可以先整合可交付的子集，不必等齐所有任务。整体验收通过后其余工作会停止。
-需要等待时直接简述分工或决策后结束本回合。任务结束会自动恢复本线程，不要轮询、sleep 或重复派发。
-有结果后根据证据继续派发、取舍或整合。用 integrate(tasks) 合并选定的已通过编号，再在同一回合用 verify(task) 提交整合结果的编号，按本次交付范围和用户明确要求重新独立验收。遇到冲突或整体退回，可用 dispatch(goal,sources) 让开发者参考指定已通过的补丁交付协调后的完整改动，再整合验收。不要推送。无法达成时如实报告缺口。
+remaining_seconds 是整轮共享的剩余秒数，null 表示用户没有设置总时限。你自行安排开发、返工、整合和验收。recent_seconds 列出最近三次完成开发、单项验收、整合和整体验收各自的实际秒数，新到旧，样本不足时沿接续链回看。结合后续还需的验收时间判断是否再修，已有通过项时可以先整合可交付的子集，不必等齐所有任务。
+有在途任务时可简述决策后结束本回合，下一项开发或验收结束会自动恢复本线程。不要轮询或 sleep。没有在途工作时结束本回合即结束本轮。
+有结果后根据证据继续派发、取舍或整合。用 integrate(tasks) 合并选定的已通过编号，再在同一回合用 verify(task) 提交整合结果的编号，按本次交付范围和用户明确要求重新独立验收。整体验收在后台进行，同一时间最多验一个组合，期间可以继续协调开发。遇到冲突或整体退回，可用 dispatch(goal,sources) 让开发者参考指定已通过的补丁交付协调后的完整改动，再整合验收。不要推送。无法达成时如实报告缺口。
+list 的 deliverable 列出本轮通过整体验收的整合编号。verify 不发布、不停止其他工作。只有调用 deliver(整合编号) 成功才会交付该精确版本并结束本轮，剩余工作会停止。未调用、超时或排空都不会自动发布。
 previous_conclusion 是上轮主 Agent 的结论。last_decision 是派发该版本时的判断，与本次 review 和 integration_rejections 对照。dispatch 和 retry 都可填 reason 和 stop_when，只供主 Agent 回顾，给开发者的建议另放 direction。
 repair_history 汇总同一开发任务跨轮的开发、单项验收及单来源整体验收投入。tokens 含缓存，noncached_tokens 为非缓存输入加输出。最近七次退回列出各人的原因摘要，inspect 最多看三十次。changes 按文件路径估算测试 tests 与其余改动 other，含文档，按各轮基线统计。只把报告当作证据。
 交付决策 Skill
 {DELIVERY_SKILL}
-进度中 elapsed_seconds 是本轮已用秒数，tokens 含缓存输入，rework_count 是本轮返工次数，ready_seconds 是单项通过后等待的秒数。integration_rejections 表示该版本参与的整合曾退回，单项通过仍然有效。可先选择未受影响的版本交付，其余保留在后续轮次。需要修复时用 retry 指定相关版本。
+进度中 elapsed_seconds 是本轮已用秒数，tokens 含缓存输入，rework_count 是本轮返工次数，ready_seconds 是单项通过后等待的秒数。integration_rejections 表示该版本参与的整合曾退回，单项通过仍然有效。可先整合未受影响的部分再验收，其余保留在后续轮次。需要修复时用 retry 指定相关版本。
 当前实际进度
 {json.dumps(self.status(), ensure_ascii=False)}"""
         directory = r.directory / row["id"]

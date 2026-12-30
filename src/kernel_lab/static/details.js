@@ -10,8 +10,22 @@ function peak(rows) {
 }
 const jobKind = (kind) =>
   ({ pod: "Pod 命令", pool: "OpenSandbox", verify: "受控测试", harbor: "历史验收" })[kind] || "本地";
+function checkLabel(c) {
+  if (!c.reused_check) return c.peer || jobKind(c.kind);
+  return c.live_checks ? "复用常规测试，重跑实时测试" : "复用受控结果";
+}
+function checkSource(c) {
+  const ref = c.reused_check;
+  const original = ref
+    ? kv(c.live_checks ? "复用常规测试" : "复用受控结果", action("cmd", ref.review + "-" + ref.command, ref.review + " · #" + ref.command + " ↗"))
+    : "";
+  const live = c.live_checks;
+  if (!live) return original;
+  const checks = live.stages.map((s) => s.name + " 退出 " + s.exit).join(" · ");
+  return original + kv("本次实时测试", mono(checks + " · " + live.seconds + " s")) + kv("实时测试 Pod", mono(live.pod));
+}
 function stats(d) {
-  const jobs = d.agents.flatMap((a) => a.commands),
+  const jobs = d.agents.flatMap((a) => a.commands).filter((c) => !c.reused_check || c.live_checks),
     sandboxes = [
       ...jobs.filter(
         (c) => c.kind !== "pod" && !(c.kind === "verify" && c.label?.endsWith(" · candidate") && c.executor),
@@ -50,6 +64,40 @@ function stats(d) {
   ${metric("activity", "会话并发峰值", peak(sessions) + "<small>个</small>", rounds)}
   ${metric("layers", "沙箱并发峰值", peak(sandboxes) + "<small>/ " + d.spec.slots + "</small>", jobs.length + " 个作业 · " + jobs.filter((c) => ["pool", "verify", "pod"].includes(c.kind)).length + " 个远端")}
   ${metric("coins", "Token 用量", usage.length ? fmt(tokens) : "—", sessions.some((a) => a.started && !a.usage) ? "用量尚不完整" : "含缓存输入 " + fmt(total("cached_input_tokens")))}</div>`;
+}
+function buildReports(reports, fromProject) {
+  const list = reports.map((r, i) => {
+    const changes = r.changes.map((item) =>
+      `<tr><td>${mono(item.file)}</td><td>${fmt(item.dependent)}</td><td>${fmt(item.rebuilt)}</td></tr>`,
+    ).join("");
+    const deps = r.fanout.map((item) =>
+      `<tr><td>${mono(item.file)}</td><td>${fmt(item.dependent)}</td></tr>`,
+    ).join("");
+    const delta = r.saved_ms == null ? "没有同节点、同版本的冷构建对照"
+      : `比冷构建${r.saved_ms >= 0 ? "快" : "慢"} ${dur(Math.abs(r.saved_ms) / 1000)}`;
+    const figures = [
+      ["目标文件", r.objects], ["沿用", r.reused], ["重编", r.rebuilt],
+      ["内容相同", r.identical], ["新增", r.new], ["待核实", r.unknown],
+    ].map(([name, count]) => '<span>' + name + '<b>' + fmt(count) + '</b></span>').join("");
+    const scope = r.selected
+      ? "指定目标 " + (r.targets_sha256 ? mono(r.targets_sha256.slice(0, 10)) : "（旧报告，范围未知）")
+      : "全部目标";
+    return `<details class="box buildCard" ${i ? "" : "open"}><summary>
+      ${mono(r.base.slice(0, 9))} → ${mono(r.revision.slice(0, 9))} · ${scope} · ${fmt(r.objects)} 项</summary>
+      ${r.artifacts_sha256 ? "" : '<p class="note">旧报告缺少产物核验记录。</p>'}
+      <p class="buildFigures">${figures}</p>
+      <p class="note">整个构建耗时 ${dur(r.compile_ms / 1000)} · ${delta}。缺少依赖记录 ${fmt(r.missing_deps)} 项。</p>
+      ${table(["改动文件", "关联目标", "其中重编"], changes)}
+      <p class="note">多处改动可能影响同一目标。关联数不能直接相加。</p>
+      <details><summary>重编后内容相同的目标 · ${fmt(r.identical)}</summary>
+        <p class="note">编译命令累计 ${dur(r.same_ms / 1000)}，含并行重叠时间。按近期同配置、同目标范围的重复次数排序，最多显示 30 项。</p>
+        ${r.same.map((item) => `<div>${fmt(item.builds)} 次 · ${mono(item.file)}</div>`).join("")}</details>
+      <details><summary>影响范围最大的依赖</summary>${table(["文件", "关联目标"], deps)}</details></details>`;
+  });
+  const back = fromProject ? action("preferences", "projects", "← 返回项目管理") : action("report", "", "← 返回会话详情");
+  panel("项目构建分析", back +
+    (list.join("") || '<p class="note">该项目还没有构建报告。可用 kernel-lab-insights builds 导入历史构建对照。</p>'));
+  $panel.classList.add("report");
 }
 function timeline(d) {
   const seconds = Math.max(1, (d.ended || time()) - d.created);
@@ -125,9 +173,12 @@ function tabs(d) {
       versions
         .map(({ a, review: r, hash }) => {
           const cases = checks(r);
+          const label = !d.replay && a.role === "integration" && r?.state === "completed" &&
+            r.verdict === "pass" && r.sha === hash
+            ? (d.integration === a.id ? "已交付" : "验收通过 · 未交付") : null;
           return `<tr><td>${mono(hash?.slice(0, 9) || "…")}</td><td>${d.replay ? esc(a.integrated ? "整合版本" : a.candidate_of) : esc(a.name)}</td>
       <td>${cases.length ? `${cases.filter((c) => c.candidate === 0).length} / ${cases.length} 通过` : "—"}</td>
-      <td>${badge(r?.verdict || (r?.state === "completed" ? "uncertain" : r?.state) || "unreviewed")}</td>
+      <td>${badge(r?.verdict || (r?.state === "completed" ? "uncertain" : r?.state) || "unreviewed", label)}</td>
       <td>${action("agent", r?.id || a.id, "详情")} ${!d.replay && !active(d) ? action("replay", a.id, "复测") : ""}
       ${!d.replay ? `<a class="link" href="/api/${url()}/${a.id}/patch" download>补丁</a>` : ""}</td></tr>`;
         })
@@ -183,7 +234,7 @@ function coordination(d) {
     }
     ${
       final
-        ? `<div class="line delivery"><span>${icon("check")} 整体验收通过　${action("agent", final.id, final.candidate.sha.slice(0, 10))}</span>
+        ? `<div class="line delivery"><span>${icon("check")} 已交付　${action("agent", final.id, final.candidate.sha.slice(0, 10))}</span>
       <div class="row">${!active(d) ? action("replay", "delivery", "一起复测") : ""}
       <a class="btn" download href="/api/${url()}/${final.id}/patch">${icon("download")}整合补丁</a></div></div>`
         : ""
@@ -315,7 +366,7 @@ async function showContext(key) {
 
 function decisionInfo({ request: req, result }) {
   const target = result.next || result.task || result.id || req.task;
-  const kind = { dispatch: "派发", retry: "返工", integrate: "整合", verify: "提交验收" }[req.kind];
+  const kind = { dispatch: "派发", retry: "返工", integrate: "整合", verify: "提交验收", deliver: "交付" }[req.kind];
   const source = req.redesign_from || (req.kind === "retry" && result.next ? req.task : "");
   const title = [
     req.redesign_from ? "换人" : kind,
@@ -458,7 +509,7 @@ function agentDetail(id) {
      .map(
        (
          c,
-       ) => `<button class="cmd" data-act="cmd" data-id="${id}-${c.id}"><span class="small">#${c.id}</span><code>${esc(c.label || c.command.split("\n")[0])}</code><small>${esc(c.peer || jobKind(c.kind))}</small>
+       ) => `<button class="cmd" data-act="cmd" data-id="${id}-${c.id}"><span class="small">#${c.id}</span><code>${esc(c.label || c.command.split("\n")[0])}</code><small>${esc(checkLabel(c))}</small>
    ${badge(c.state, c.exit == null ? null : "退出 " + c.exit)}${icon("more")}</button>`,
      )
      .join("")}`,
@@ -470,13 +521,22 @@ function testTimings(data) {
   const error = data.timing_error ? kv("耗时记录不完整", esc(data.timing_error)) : "";
   if (!rows.length) return error;
   const labels = { passed: "通过", failed: "失败", skipped: "跳过", partial: "日志" };
-  const sorted = [...rows].sort((a, b) => b.seconds - a.seconds);
+  const reused = (r) => data.reused_check || data.meta?.reused_check || r.reused;
+  const sorted = [...rows].sort((a, b) => Number(!!reused(a)) - Number(!!reused(b)) || b.seconds - a.seconds);
+  const fresh = rows.filter((r) => !reused(r)).length;
+  const origin = data.reused_tests;
+  const source = origin
+    ? kv("单项测试来源", action("cmd", origin.review + "-" + origin.command, origin.review + " · #" + origin.command + " ↗"))
+    : "";
   const details = sorted.map(
-    (r) => `${r.seconds.toFixed(3).padStart(9)} s  ${labels[r.status] || r.status}  ${r.suite}  ${r.name}`,
+    (r) => `${r.seconds.toFixed(3).padStart(9)} s  ${reused(r) ? "复用原记录" : labels[r.status] || r.status}  ${r.suite}  ${r.name}`,
   );
+  const summary = [`实跑 ${fresh} 项`];
+  if (fresh) summary.push(`最长 ${sorted[0].seconds.toFixed(2)} 秒`);
+  if (fresh < rows.length) summary.push(`复用 ${rows.length - fresh} 项`);
   return (
-    error +
-    `<details><summary>逐项测试耗时 · ${rows.length} 项，最长 ${sorted[0].seconds.toFixed(2)} 秒</summary><pre>${esc(details.join("\n"))}</pre></details>`
+    error + source +
+    `<details><summary>逐项测试耗时 · ${summary.join("，")}</summary><pre>${esc(details.join("\n"))}</pre></details>`
   );
 }
 async function commandDetail(id) {
@@ -486,7 +546,7 @@ async function commandDetail(id) {
   panel(
     byId(agent).name + " · 作业 #" + i,
     `<div class="line">${action("agent", agent, icon("back") + " 会话详情")}${badge(c.state, c.exit == null ? null : "退出码 " + c.exit)}</div>
- ${kv("执行环境", mono(c.kind === "pod" ? "K8s · exec-server" : jobKind(c.kind)))}
+ ${checkSource(c) || kv("执行环境", mono(c.kind === "pod" ? "K8s · exec-server" : jobKind(c.kind)))}
  ${c.job ? kv("历史作业", mono(c.job)) + (c.rollout ? kv("执行 ID", mono(c.rollout)) : "") : c.sandbox ? kv("沙箱 ID", mono(c.sandbox)) : ""}
  ${kv("等待时间", mono(((c.started || c.ended || time()) - c.queued).toFixed(2) + " s"))}
  ${kv("执行时间", mono(c.started ? ((c.ended || time()) - c.started).toFixed(2) + " s" : "—"))}

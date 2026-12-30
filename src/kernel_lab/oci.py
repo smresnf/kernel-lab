@@ -9,6 +9,8 @@ import time
 from dataclasses import dataclass
 from uuid import uuid4
 
+from . import node_ccache
+
 VOLUME = "kernel-lab-snapshot"
 CHECKOUT = "kernel-lab-checkout"
 BUILD = "oci-build-baseline"
@@ -61,6 +63,9 @@ class ImageInputs:
     node: str | None = None
     baseline: str = ""
     build: BuildArtifact | None = None
+    # Development unpacks a private delta on top of the pinned source image.
+    checkout_revision: str = ""
+    compiler: node_ccache.Cache | None = None
 
     def labels(self):
         digest = self.reference.split("@sha256:")[1]
@@ -72,6 +77,8 @@ class ImageInputs:
             labels.update({"kl-base-a": self.baseline[:32], "kl-base-b": self.baseline[32:]})
         if self.node:
             labels["kl-node"] = self.node
+        if self.compiler:
+            labels["kl-compiler"] = self.compiler.role
         if self.build:
             digest = self.build.reference.split("@sha256:")[1]
             labels.update({"kl-build-a": digest[:32], "kl-build-b": digest[32:]})
@@ -80,10 +87,18 @@ class ImageInputs:
     def verify(self, spec, private=()):
         from .pods import verify_volumes
 
-        verify_volumes(spec, self.shared, private, initialize=bool(self.revision and not self.baseline))
+        verify_volumes(
+            spec,
+            self.shared,
+            private,
+            initialize=bool(self.revision and not self.baseline),
+            snapshot_times=bool(self.revision and self.baseline),
+        )
+        node_ccache.verify(spec, bool(self.compiler))
         images = {VOLUME: self.reference}
         if self.build:
-            if self.build.revision != (self.baseline or self.revision):
+            target = self.revision if self.baseline else (self.checkout_revision or self.revision)
+            if self.build.revision not in (self.baseline or self.revision, target):
                 raise RuntimeError("构建基线与源码基线不符")
             images[BUILD] = self.build.reference
         expected = [

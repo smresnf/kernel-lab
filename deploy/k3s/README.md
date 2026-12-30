@@ -86,6 +86,16 @@ release="$conf/${KERNEL_LAB_PROJECT}-cache-$(date +%Y%m%d-%H%M%S).json"
 
 每个 Pod 在自己的 `/out/ccache` 编译。控制端仅允许与指定分支头一致的基线在 Pod 固定检查成功后，通过验收产物提交新增的 ccache 清单和编译结果。开发者、候选和整合提交都不能写入共享目录。控制端检查归档大小、文件名与格式，对同一目录加锁后合并并原子替换 `entries.zip`，条目总大小最多 96 MiB，优先保留新条目。发布失败在原作业记录中显示，测试退出码仍取自验收进程。运行记录中的 `ccache_entries` 统计本次提交的条目数，编译命中率见固定命令输出中的 `ccache --show-log-stats`。
 
+## 节点编译缓存
+
+在 K3s 上使用 Git 镜像输入、`ccache_ref` 和相同的摘要固定开发与验收镜像时，默认同时开启节点缓存。镜像需要 Python 3、支持 [文件存储的 ccache](https://ccache.dev/manual/4.9.1.html#_file_storage_backend) 和 `ccache --trim-dir`。升级后一起更新开发和验收的挂载规则。只需要跨节点的可信基线归档时，在项目的 `inputs` 中设置 `node_ccache = false`。
+
+K3s 先为工作 Pod 分配节点，再通过 `local-path` 临时卷在本机交换编译结果。构建命令应保留 `CCACHE_REMOTE_STORAGE`。短时复制 Pod 仅挂载临时卷与同节点、同项目、同工具链、同角色的长期 PVC。读取时长期卷只读，保存时临时卷只读。工作 Pod 不接触长期 PVC、宿主目录或缓存服务。复制过程不经过控制端。每个长期卷用 `ccache --trim-dir` 清理到 256 MiB 以内。
+
+开发 Pod 正常退出时保存开发缓存。受控验收的缓存按提交分目录，只有固定命令正常通过才保存，保存发生在实时测试和独立评审之前。完整 OCI 产物、轮内构建快照和单纯的评审不申请验收编译缓存。独立评审人不能向长期卷写入结果。节点缓存不更新 `/kl-ccache/entries.zip`，也不会发布 OCI。
+
+运行记录的 `executor.node_ccache` 列出角色、PVC、装入和保存的条目数、字节数、秒数或错误。编译命中以 `ccache --show-log-stats` 为准。可用 `kubectl -n opensandbox get pvc -l kernel-lab.dev/compiler -o wide` 查看长期卷。迁移或删除项目后，可在排空工作 Pod 后按名称释放已弃用的卷。
+
 ## 跨节点验收
 
 只启用 `image_inputs` 时，开发 Pod 继续使用每节点的 local-path 卷。验收时，控制端把授权的固定资料打成 OCI 依赖层，每个版本的只读源码追加为独立层。Pod 对相同输入复用已发布的摘要。调度前不选择节点，也不等待解包 Job。K3s 在分配节点之后通过 [image 卷](https://kubernetes.io/docs/tasks/configure-pod-container/image-volumes/) 挂载该摘要，containerd 按需拉取本地缺少的层。已有模型库继续使用 SMB 只读子路径。开发 Pod、验收 Pod 都无需仓库凭据。

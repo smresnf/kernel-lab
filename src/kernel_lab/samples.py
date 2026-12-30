@@ -82,10 +82,10 @@ def digest(stream, size):
     return sha.hexdigest()
 
 
-def fingerprints(stream, members):
+def contents(stream, members):
     """Read a large remote ZIP directory once, even for samples using different options."""
     if None in members:
-        yield None, digest(stream, os.fstat(stream.fileno()).st_size)
+        yield None, stream, os.fstat(stream.fileno()).st_size
     if not members - {None}:
         return
     with zipfile.ZipFile(stream) as archive:
@@ -98,7 +98,12 @@ def fingerprints(stream, members):
             if stat.S_IFMT(info.external_attr >> 16) not in (0, stat.S_IFREG):
                 raise ValueError("ZIP 样本必须为普通文件")
             with archive.open(info) as data:
-                yield info.orig_filename, digest(data, info.file_size)
+                yield info.orig_filename, data, info.file_size
+
+
+def fingerprints(stream, members):
+    for member, data, size in contents(stream, members):
+        yield member, digest(data, size)
 
 
 def pin(items, mounts):

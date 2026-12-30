@@ -1177,6 +1177,44 @@ dialog.preferences {
   max-width: 70%;
   text-align: right;
 }
+.report .buildSummary,
+.report .buildCard {
+  padding: 14px 18px;
+  overflow-wrap: anywhere;
+}
+.report .buildSummary h2 {
+  margin: 0;
+}
+.report .buildCard summary {
+  cursor: pointer;
+  padding: 4px 0;
+  font-weight: 550;
+}
+.buildCard > summary code {
+  color: var(--teal);
+}
+.buildCard > details {
+  border-top: 1px solid var(--line);
+  margin-top: 12px;
+  padding-top: 8px;
+}
+.buildCard > details > div:not(.scroll) {
+  color: var(--sub);
+  padding: 3px 0;
+}
+.buildCard .buildFigures {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+  padding: 12px 14px;
+  border-radius: 9px;
+  background: var(--gray);
+  font-size: 13px;
+}
+.buildFigures b {
+  margin-left: 6px;
+  font-variant-numeric: tabular-nums;
+}
 .report .stats {
   margin-top: 10px;
 }

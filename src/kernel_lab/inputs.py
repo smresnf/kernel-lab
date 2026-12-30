@@ -8,7 +8,7 @@ import shutil
 from collections import Counter
 from pathlib import Path
 
-from . import repo, sources, timings
+from . import check_cache, repo, sources, timings
 from .config import CacheRelease
 
 
@@ -70,6 +70,7 @@ class Projection:
                     str(relative) if relative.parts else "",
                 )
         self.root = self.inputs.staging / directory.name
+        self.results = check_cache.Results(self.root)
         self.base = base
         self.git_history = project.repo
         self.mounts = {Path(rel): Path(src) for rel, src in mounts.items()}

@@ -58,6 +58,10 @@ def test_selective_resume_after_delivery_and_defer_across_rounds(tmp_path):
 
         if lead:
             status = await call("list")
+            if ready := status["deliverable"]:
+                result = await handle(dict(kind="deliver", task=ready[0]))
+                assert result["task"] == ready[0]
+                return "wait"
             old = {t["id"] for t in status["unfinished"]}
             if not resume:
                 seen.append((number, old))
@@ -397,6 +401,10 @@ def test_recheck_exact_unfinished_commit(tmp_path, historical, rejected):
         event("thread", resume or uuid4().hex)
         if lead:
             info = await handle(dict(kind="list"))
+            if ready := info["deliverable"]:
+                result = await handle(dict(kind="deliver", task=ready[0]))
+                assert result["task"] == ready[0]
+                return "wait"
             if initial is None and not resume:
                 await handle(dict(kind="dispatch", goal="original goal"))
                 return "launch"
@@ -650,6 +658,10 @@ def test_two_passes_deliver_one_then_recheck_other_without_development(tmp_path)
         key = directory.name
         if lead:
             info = await handle(dict(kind="list"))
+            if ready := info["deliverable"]:
+                result = await handle(dict(kind="deliver", task=ready[0]))
+                assert result["task"] == ready[0]
+                return "wait"
             if not info["tasks"]:
                 if not info["previous_delivery"]:
                     for goal in ("left", "right"):
@@ -849,6 +861,10 @@ def test_lead_can_switch_developer_with_evidence_but_no_old_solution(tmp_path, j
 
         if lead:
             status = await call("list")
+            if ready := status["deliverable"]:
+                result = await handle(dict(kind="deliver", task=ready[0]))
+                assert result["task"] == ready[0]
+                return "wait"
             tasks = status["tasks"]
             if not status["unfinished"] and not status["related_versions"]:
                 if not tasks:

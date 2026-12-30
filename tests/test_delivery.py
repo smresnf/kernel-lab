@@ -44,6 +44,10 @@ def test_inherited_conflict_returns_to_owner_on_new_delivery(tmp_path, resolve):
 
         if lead:
             status = await handle(dict(kind="list"))
+            if ready := status["deliverable"]:
+                result = await handle(dict(kind="deliver", task=ready[0]))
+                assert result["task"] == ready[0]
+                return "wait"
             if any(t["running"] for t in status["tasks"]):
                 return "wait"
             if not status["tasks"]:
@@ -267,6 +271,10 @@ def test_patch_reference_only_closes_a_goal_if_reviewed_and_shipped(tmp_path, in
         event("thread", resume or uuid4().hex)
         key = directory.name
         if lead:
+            if ready := (await handle(dict(kind="list")))["deliverable"]:
+                result = await handle(dict(kind="deliver", task=ready[0]))
+                assert result["task"] == ready[0]
+                return "wait"
             if key == "l1":
                 return str(await handle(dict(kind="dispatch", goal="create file A")))
             if key == "l2":

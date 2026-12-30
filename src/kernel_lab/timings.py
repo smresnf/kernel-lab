@@ -77,7 +77,7 @@ def publish(folder, suite, rows):
     temp.replace(folder / (suite + ".json"))
 
 
-async def collect(files, manifest, destination, folder, result):
+async def collect(files, manifest, destination, folder, result, *, passed=None):
     rows = result["test_timings"] = []
     pending = {}
     comparisons = []
@@ -102,6 +102,8 @@ async def collect(files, manifest, destination, folder, result):
         available -= len(data)
         destination.mkdir(parents=True, exist_ok=True)
         (destination / name).write_bytes(data)
+        if extension == "xml":
+            result.setdefault("report_sha256", {})[name] = digest
         if extension == "log":
             for label, duration in PROGRESS.findall(data.decode(errors="replace")):
                 rows.append(dict(suite=suite, name=label, seconds=float(duration), status="partial"))
@@ -116,6 +118,22 @@ async def collect(files, manifest, destination, folder, result):
         if kind == "ctest" and tests and all(r["status"] != "failed" for r in tests):
             pending[suite] = tests
     if result.get("exit") == 0:
+        if count := result.get("reuse_count"):
+            data = await files.read_bytes("/out/reused-tests.json", range_header=f"bytes=0-{available}")
+            selected = json.loads(data)
+            if (
+                not passed
+                or len(data) > available
+                or not isinstance(selected, list)
+                or len(selected) != count
+            ):
+                raise ValueError("复用用例清单不完整")
+            destination.mkdir(parents=True, exist_ok=True)
+            passed.include(selected, destination, result)
+            (destination / "reused-tests.json").write_bytes(data)
+            for row in rows:
+                if row.get("reused") and row["suite"] in pending:
+                    pending[row["suite"]].append(row)
         if not rows:
             raise ValueError("受控测试没有生成逐项耗时")
         # Match by exact, unambiguous case name. Old failures are never candidate timing rows.

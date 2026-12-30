@@ -15,6 +15,7 @@ from pydantic import TypeAdapter
 from . import (
     agent,
     appserver,
+    check_cache,
     context,
     delivery,
     feedback,
@@ -22,6 +23,7 @@ from . import (
     models,
     pods,
     repo,
+    review_flow,
     reviews,
     samples,
     sandbox,
@@ -71,8 +73,8 @@ def finish_record(record, state):
 def receipt(row):
     executor = row.get("executor")
     busy = sum(c["state"] == "running" for c in row["commands"])
-    if executor:
-        busy = int(row["state"] == "running" and not executor.get("released"))
+    if executor or row.get("peers"):
+        busy = int(bool(executor) and row["state"] == "running" and not executor.get("released"))
         busy += sum(
             bool(p.get("executor")) and not p["executor"].get("released")
             for p in row.get("peers", [])
@@ -1176,13 +1178,9 @@ test -z "$(git status --porcelain)" """,
         finally:
             if row.get("executor"):
                 row["executor"].setdefault("released", now())
-                for command in row["commands"]:
-                    if row.get("verdict") != "pass" and (snapshot := command.get("build_snapshot")):
-                        await self.workspaces.discard_build(
-                            snapshot["key"], command["executor"]["workspace"]["claim"]
-                        )
-                    if command["state"] in PENDING:
-                        command.update(state="interrupted", ended=now())
+            for command in row["commands"]:
+                if command["state"] in PENDING:
+                    command.update(state="interrupted", ended=now())
             # Reviewers only ever see this disposable checkout read-only. Evidence lives in /out.
             if self.projection:
                 staged = self.projection.root / row["id"]
@@ -1198,7 +1196,14 @@ test -z "$(git status --porcelain)" """,
             else None
         )
         key = (kind, name, cmd, lane)
-        if key in self.baselines:
+        share = kind != "verify" or self.project.pod_check.reuse_test_results
+        cached = self.baselines.get(key) if share else None
+        if cached and cached[1].done() and (library := cached[1].result().get("library")):
+            path = self.projection.root / library["path"]
+            if not await asyncio.to_thread(check_cache.matches, path, library["sha256"]):
+                if self.baselines.get(key) is cached:
+                    self.baselines.pop(key)
+        if share and key in self.baselines:
             origin, result = self.baselines[key]
             row.setdefault("baseline_sources", {})[name] = origin
             self.save()
@@ -1206,7 +1211,8 @@ test -z "$(git status --porcelain)" """,
 
         result = asyncio.get_running_loop().create_future()
         source = {"agent": row["id"], "command": len(row["commands"]) + 1}
-        self.baselines[key] = source, result
+        if share:
+            self.baselines[key] = source, result
         try:
             for _ in range(2):
                 source["command"] = len(row["commands"]) + 1
@@ -1226,7 +1232,12 @@ test -z "$(git status --porcelain)" """,
             if not result.done():
                 result.set_result({"error": "基线检查中断"})
             # Concurrent waiters share both attempts. Never cache a missing Pod result.
-            if kind == "verify" and (incomplete_check(result.result()) or result.result()["exit"] != 0):
+            value = result.result()
+            if (
+                share
+                and kind == "verify"
+                and (incomplete_check(value) or value["exit"] != 0 or value.get("timing_error"))
+            ):
                 self.baselines.pop(key, None)
 
     async def pod_review(self, row, result, member=None):
@@ -1238,7 +1249,12 @@ test -z "$(git status --porcelain)" """,
             output.mkdir()
         executor = self.lab.settings.executor
         pod = actor["executor"]["pod"]
-        instruction = agent.pod_review_prompt(self.project, self.spec, row, result, member)
+        flow = result if isinstance(result, review_flow.Flow) else None
+        instruction = (
+            agent.prepare_review(self.project, self.spec, row, member)
+            if flow
+            else agent.pod_review_prompt(self.project, self.spec, row, result, member)
+        )
         instruction += feedback.message(self.history[row["lane"]], review=True) + self.time_hint()
         await asyncio.to_thread(
             context.capture,
@@ -1250,17 +1266,26 @@ test -z "$(git status --porcelain)" """,
             actor=actor,
         )
         async with verification.reviewer(executor, pod) as (url, forward, token):
-            report = await pods.watch_forward(
-                forward,
-                self.server.develop(
-                    actor["id"],
-                    url,
-                    token,
-                    self.choice(row),
-                    instruction,
-                    self.pod_events(row, directory, member),
-                    schema=agent.REVIEW_SCHEMA,
-                ),
+
+            async def turn(text, *, final):
+                resume = actor.get("thread")
+                return await pods.watch_forward(
+                    forward,
+                    self.server.develop(
+                        actor["id"],
+                        url,
+                        token,
+                        self.choice(row),
+                        text,
+                        self.pod_events(row, directory, member),
+                        # Keep the model's output format stable. Only the final reply is judged.
+                        schema=agent.REVIEW_SCHEMA,
+                        **(dict(resume=resume, existing=True) if resume else {}),
+                    ),
+                )
+
+            report = (
+                await flow.judge(actor, output, turn) if flow else await turn(instruction, final=True)
             )
             actor["turn_ended"] = now()
         (output / "answer.txt").write_text(report)
@@ -1303,7 +1328,10 @@ test -z "$(git status --porcelain)" """,
 
         async def review(member):
             def started(info):
-                self.check_pod(info)
+                if isinstance(result, review_flow.Flow):
+                    result.register(info)
+                else:
+                    self.check_pod(info)
                 member["executor"] = info
                 self.save()
 
@@ -1324,6 +1352,9 @@ test -z "$(git status --porcelain)" """,
                         ):
                             raise ValueError("验收结论格式不完整")
                         commands = [c for c in row["commands"] if c.get("peer") == member["id"]]
+                        if isinstance(result, review_flow.Flow):
+                            first = member["phases"][1]["first_command"]
+                            commands = [c for c in commands if c["id"] >= first]
                         if not commands or (
                             verdict == "pass" and not any(c.get("exit") == 0 for c in commands)
                         ):
@@ -1409,11 +1440,17 @@ test -z "$(git status --porcelain)" """,
             inputs["attachments"] = self.attachments(row, self.history[row["lane"]])
             if row.get("samples"):
                 inputs["manifest"] = row["samples"]
+            if (
+                team
+                and row["checks"][-1]["base"] == 0
+                and not row["checks"][-1].get("baseline_timing_error")
+            ):
+                inputs["origin"] = dict(review=row["id"], command=meta["id"])
         lanes = row.get("source_lanes") or [row["lane"]]
         numbered = check and self.spec.check_suite in check.lane_suites
         candidate = lanes[0] if not is_base or numbered else "base"
         if check:
-            meta["test_lanes"] = lanes if numbered else [candidate]
+            meta["test_lanes"] = lanes if numbered else []
             inputs["steps"] = self.check_steps
             inputs["suite_lanes"] = lanes if numbered else ()
         return await verification.run(
@@ -1442,11 +1479,15 @@ test -z "$(git status --porcelain)" """,
             tasks = [("Pod · 受控测试", self.project.pod_check.command, "verify")]
             if self.project.pod_check.parallel_review:
                 team = verification.ReviewTeam()
+                if self.project.pod_check.phased_review and len(row.get("source_lanes", [])) > 1:
+                    team.flow = review_flow.Flow(self, row)
         for name, cmd, kind in tasks:
             if self.draining:
                 return
             base = await self.baseline(row, name, cmd, kind)
             check = {"name": name, "base": base.get("exit"), "candidate": None}
+            if base.get("timing_error"):
+                check["baseline_timing_error"] = True
             row["checks"].append(check)
             if self.draining:
                 return
@@ -1479,15 +1520,22 @@ test -z "$(git status --porcelain)" """,
                 return
             if kind == "verify" and (check.get("incomplete") or result["exit"] != 0):
                 detail = result.get("error") or result.get("output", "")
+                failed = "候选受控测试"
+                if fresh := result.get("live_checks"):
+                    name = fresh["stages"][-1]["name"]
+                    failed = f"实时测试 {name}"
+                    cmd = self.project.pod_check.live_checks[name]
                 row.update(
                     verdict="uncertain" if check.get("incomplete") else "reject",
-                    answer=f"候选受控测试未通过，退出码 {check['candidate']}。{detail[-2000:]}",
+                    answer=f"{failed}未通过，退出码 {check['candidate']}。{detail[-2000:]}",
                     reproduction=cmd,
                 )
                 return
         if self.draining:
             return
-        if team:
+        if team and team.flow and "pipeline" in row:
+            answer = await team.flow.finish(result, team)
+        elif team:
             answer = await self.review_team(row, result, team)
         elif self.project.pod_check:
             answer = await self.pod_review(row, result)
@@ -1646,8 +1694,13 @@ test -z "$(git status --porcelain)" """,
                         library=library,
                         team=team,
                     )
+                    if result.get("reused_check"):
+                        # The original job supplies the ordinary test receipt only.
+                        meta["reused_check"] = result["reused_check"]
+                        meta["executor"] = result["executor"]
                     if team:
-                        row["executor"]["released"] = now()
+                        if row.get("executor"):
+                            row["executor"]["released"] = now()
                     elif keep is not None and result["exit"] == 0:
                         await keep.enter_async_context(stack.pop_all())
                     for key in (
@@ -1656,6 +1709,9 @@ test -z "$(git status --porcelain)" """,
                         "library",
                         "artifact",
                         "build_snapshot",
+                        "check_key",
+                        "review_inputs_changed",
+                        "live_checks",
                         "results_sha256",
                         "comparisons",
                         "stages",
@@ -1663,6 +1719,12 @@ test -z "$(git status --porcelain)" """,
                     ):
                         if key in result:
                             meta[key] = result[key]
+                    if fresh := result.get("live_checks"):
+                        live = self.project.pod_check.live_checks
+                        executed = [(s["name"], live[s["name"]]) for s in fresh["stages"]]
+                        if not result.get("reused_check"):
+                            executed.insert(0, ("main", cmd))
+                        cmd = verification.script(executed)
                 elif kind == "pool":
 
                     def on_start(sid):

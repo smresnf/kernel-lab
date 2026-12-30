@@ -14,6 +14,7 @@ dev = ["pytest>=8", "httpx2", "ruff", "build", "bcrypt>=4,<6"]
 
 [project.scripts]
 kernel-lab = "kernel_lab.web:main"
+kernel-lab-insights = "kernel_lab.insights.__main__:main"
 
 [tool.setuptools.package-data]
 kernel_lab = ["static/*", "skills/*/SKILL.md"]

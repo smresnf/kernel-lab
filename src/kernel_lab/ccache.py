@@ -1,4 +1,4 @@
-"""Publish ccache entries from successful, operator-trusted baseline checks only."""
+"""Publish ccache entries from operator-controlled compilation only."""
 
 import fcntl
 import io
@@ -16,12 +16,12 @@ ENTRY = r"(?:[0-9a-z]/){2,4}[0-9a-z]{24,40}[MR]"
 
 # Runs as the unprivileged build user. Keep config, statistics, raw files and
 # symlinks out of the archive. Results are already compressed by ccache.
-def export(seed_path):
+def export(seed_path, *, root="/out/ccache", published="/kl-ccache/entries.zip"):
     return f"""
 import filecmp, pathlib, re, sys, zipfile, zlib
-root = pathlib.Path('/out/ccache')
+root = pathlib.Path({root!r})
 seed = pathlib.Path({seed_path!r}) if {seed_path is not None} else None
-published = pathlib.Path('/kl-ccache/entries.zip')
+published = pathlib.Path({published!r})
 prior = {{}}
 if published.is_file():
     with zipfile.ZipFile(published) as previous:

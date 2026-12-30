@@ -49,6 +49,19 @@ class PodCheck(Strict):
     parallel_review: bool = False
     # Operator verifier can export a pre-test build for an identical integration.
     build_snapshot: bool = False
+    # Explicit operator protocol. Older one-shot checks keep their current behavior.
+    phased_review: bool = False
+    test_shards: int = Field(default=1, ge=1, le=8)
+    compiler_inputs: list[str] = []
+    # Ordinary checks depend on the commit and scope. Candidate checks using
+    # live data run once on every request, even after an ordinary cache hit.
+    live_checks: dict[
+        Slug, Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=65536)]
+    ] = {}
+    # Inputs to a live-only Pod. Existing commands may compare both libraries.
+    live_libraries: set[Literal["baseline", "candidate"]] = {"baseline", "candidate"}
+    # Opt out when the main command still mixes ordinary and live tests.
+    reuse_test_results: bool = True
     suites: dict[
         Slug, Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16384)]
     ] = {}
@@ -57,6 +70,15 @@ class PodCheck(Strict):
 
     @model_validator(mode="after")
     def source_mode(self):
+        if self.phased_review and not (self.verifier and self.test_timings and self.baseline_library):
+            raise ValueError("分阶段验收需要受控脚本、逐项测试记录和候选库")
+        if (self.test_shards > 1 or self.compiler_inputs) and not self.phased_review:
+            raise ValueError("测试分片和可信编译需要分阶段验收")
+        for pattern in self.compiler_inputs:
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ValueError("无效的编译输入路径表达式") from exc
         if self.build_snapshot and not self.verifier:
             raise ValueError("复用受控构建需要支持快照的验收脚本")
         if self.verifier and not self.verifier.is_absolute():
@@ -120,6 +142,7 @@ class PodInputs(Strict):
     frozen_refs: list[Slug] = []
     node_cache: Path | None = None
     ccache_ref: str | None = Field(default=None, pattern=r"^refs/heads/[a-zA-Z0-9_./-]+$")
+    node_ccache: bool = True
     image_inputs: ImageCache | None = None
     claim: Claim
     staging: Path

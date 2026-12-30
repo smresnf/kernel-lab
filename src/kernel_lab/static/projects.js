@@ -12,6 +12,7 @@ function projectList() {
     return `<article class="projectEntry">
       <div class="line"><b>${icon("folder")}${esc(p.name)} ${here ? badge("pass", "当前") : ""}</b>
       <div class="row">${here ? "" : `<button type="button" class="ghost" data-act="project-switch" data-id="${p.id}">切换</button>`}
+      <button type="button" class="ghost" data-act="project-builds" data-id="${p.id}">构建分析</button>
       <button type="button" data-act="project-edit" data-id="${p.id}">编辑</button></div></div>
       <p>${mono(p.id)} · ${esc(p.repo)}</p>
       <div class="projectFacts"><span>${environmentNames[env]}</span>

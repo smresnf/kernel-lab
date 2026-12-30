@@ -325,8 +325,13 @@ def test_round_timeout_during_input_staging_removes_projection(configuration, tm
 
 
 @pytest.mark.parametrize("suite", [None, "common", "distinct"])
-def test_verification_baseline_shares_only_equal_inputs(configuration, tmp_path, monkeypatch, suite):
+@pytest.mark.parametrize("mutable", [False, True])
+def test_verification_baseline_shares_only_equal_inputs(
+    configuration, tmp_path, monkeypatch, suite, mutable
+):
     p = configuration.projects["x"]
+    if not mutable:
+        p.resources = {}
     fake_pods(configuration, tmp_path, monkeypatch)
     p.pod_check = PodCheck(
         command="build",
@@ -370,7 +375,10 @@ def test_verification_baseline_shares_only_equal_inputs(configuration, tmp_path,
         assert all(a["verdict"] == "pass" for a in rec["agents"] if a["role"] == "review")
         assert not alive and rec["state"] == "completed", rec
         actual = sorted(k for version, k in calls if version == b"original")
-        assert actual == (["d1", "d2"] if suite == "distinct" else ["base"])
+        if suite == "distinct":
+            assert actual == ["d1", "d2"]
+        else:
+            assert actual == ["base"]
         assert sorted(k for version, k in calls if version == b"fixed") == ["d1", "d2"]
 
     asyncio.run(verify())
@@ -1235,6 +1243,10 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
 
     async def lead(settings, directory, prompt, review, handle, event, **kw):
         event("thread", "lead")
+        if ready := (await handle(dict(kind="list")))["deliverable"]:
+            result = await handle(dict(kind="deliver", task=ready[0]))
+            assert result["task"] == ready[0]
+            return "wait"
         if directory.name == "l1":
             await handle(dict(kind="dispatch", goal="fix"))
         else:

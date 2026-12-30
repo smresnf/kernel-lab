@@ -202,9 +202,17 @@ def job(config, name, source, parent):
         volumes.append(image("previous", config["reader"] + "@" + parent["digest"]))
         mounts.append(dict(name="previous", mountPath="/previous", readOnly=True))
         restore = """cd /previous
-sha256sum -c build.sha256
+sha256sum --strict -c build.sha256
 mkdir /out/build
-tar -xf build.tar -C /out/build
+if test -f build.parts; then
+  set -o pipefail
+  test -s build.parts
+  if LC_ALL=C grep -qEv '^[a-f0-9]{64}  objects/[a-f0-9]{64}$' build.parts; then exit 1; fi
+  sha256sum --strict --quiet -c build.parts
+  cut -d ' ' -f3 build.parts | xargs -r cat -- | tar --no-same-owner --same-permissions -xzf - -C /out/build
+else
+  tar --no-same-owner --same-permissions -xf build.tar -C /out/build
+fi
 """
     script = (
         restore
@@ -377,8 +385,7 @@ sha256sum /tmp/build.tgz"""
             )
             with packed.open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() == expected.split()[0].decode():
-                    with gzip.open(packed, "rb") as src, (folder / "build.tar").open("xb") as dst:
-                        shutil.copyfileobj(src, dst)
+                    packed.replace(folder / "build.tar")
                     return
             log(reader=name, checksum_mismatch=attempt + 1)
         raise ValueError("Incomplete build transfer")
@@ -390,33 +397,33 @@ sha256sum /tmp/build.tgz"""
             folder = Path(tmp)
             source = folder / "source.tgz"
             records = checkout(repo, revision, c["plan"], files, source, parent)
+            build_parent = parent
             if parent and not incremental(records, parent["files"], c.get("new_sources", [])):
-                parent = None
+                build_parent = None
             src = self.upload(source, "src-" + tag, c["plan"]["dependencies"])
+            source.unlink()
             staged = time.monotonic()
-            stats = self.build(folder, src, parent)
+            stats = self.build(folder, src, build_parent)
             exported = time.monotonic()
             tar = folder / "build.tar"
-            checksum = validate(tar)
-            metadata = dict(revision=revision, profile=key, sha256=checksum, files=records)
             bundle = folder / "artifact.tar.gz"
-            with (
-                bundle.open("wb") as out,
-                gzip.GzipFile(fileobj=out, mode="wb", compresslevel=1) as stream,
-            ):
-                with tarfile.open(mode="w|", fileobj=stream) as layer:
-                    add(layer, "baseline.json", json.dumps(metadata).encode(), 0)
-                    add(layer, "build.sha256", (checksum + "  build.tar\n").encode(), 0)
-                    layer.add(tar, arcname="build.tar", filter=readable)
-            digest = self.upload(bundle, tag)
+            metadata = dict(revision=revision, profile=key, files=records)
+            # A clean build can still produce byte-identical files. Only pack
+            # decides whether the prior OCI layer is compatible and shallow enough.
+            layer = pack(tar, bundle, metadata, parent)
+            digest = self.upload(bundle, tag, layer["base"])
             info = dict(
                 **stats,
                 digest=digest,
                 revision=revision,
                 profile=key,
                 source=src,
-                previous=parent["revision"] if parent else None,
+                previous=build_parent["revision"] if build_parent else None,
+                storage_parent=layer["base"],
                 bytes=bundle.stat().st_size,
+                depth=layer["depth"],
+                reused_bytes=layer["reused_bytes"],
+                raw_bytes=layer["raw_bytes"],
                 stage_seconds=round(staged - start, 3),
                 export_seconds=round(exported - staged - stats["job_seconds"], 3),
                 publish_seconds=round(time.monotonic() - exported, 3),
@@ -424,7 +431,16 @@ sha256sum /tmp/build.tgz"""
             )
             target = self.state / (tag + ".json")
             temp = folder / "published"
-            temp.write_text(json.dumps(dict(**info, files=records)))
+            temp.write_text(
+                json.dumps(
+                    dict(
+                        **info,
+                        files=records,
+                        objects=layer["objects"],
+                        output_sha256=layer["output_sha256"],
+                    )
+                )
+            )
             os.replace(temp, target)
             log(**info)
             return info
@@ -455,10 +471,10 @@ sha256sum /tmp/build.tgz"""
                         continue
                     if not revision or not re.fullmatch("[0-9a-f]{40,64}", revision):
                         raise ValueError("Missing Git tip")
-                    prefix = "baseline-v1-" + key + "-"
+                    prefix = "baseline-v2-" + key + "-"
                     tag = prefix + revision
                     path = retries / tag
-                    if tag in tags:
+                    if tag in tags or tag.replace("baseline-v2-", "baseline-v1-") in tags:
                         path.unlink(missing_ok=True)
                         continue
                     if tag in attempted:
@@ -500,11 +516,106 @@ sha256sum /tmp/build.tgz"""
             .splitlines()[1:]
         ):
             tag = prefix + candidate
+            if tag not in tags:
+                tag = tag.replace("baseline-v2-", "baseline-v1-")
             path = self.state / (tag + ".json")
             if tag in tags and path.exists():
                 parent = json.loads(path.read_bytes())
                 if parent["digest"] == self.crane("digest", self.c["publisher"] + ":" + tag):
                     return parent
+
+
+def pack(path, bundle, metadata, parent=None):
+    """Each file payload forms one gzip member; keep the intervening POSIX records verbatim.
+
+    Concatenating the members reconstructs a normal gzip tar. Layer ancestry
+    is independent of incremental compilation. Periodically cut a new root.
+    """
+    ranges = []
+    validate(path, ranges)
+    inherit = (
+        parent
+        and parent.get("objects")
+        and parent.get("depth", 0) < 8
+        and parent["profile"] == metadata["profile"]
+    )
+    objects = dict(parent["objects"]) if inherit else {}
+    base = parent["digest"] if inherit else None
+    depth = parent["depth"] + 1 if inherit else 1
+    parts = []
+    output_sha256 = {}
+    raw_bytes = reused_bytes = 0
+    with path.open("rb") as f:
+        opener = gzip.open if f.peek(2).startswith(b"\x1f\x8b") else open
+    with opener(path, "rb") as source, tarfile.open(bundle, "w:gz", compresslevel=1) as layer:
+
+        def emit(stream, length, file_data=False):
+            nonlocal raw_bytes, reused_bytes
+            if not length:
+                return
+            with tempfile.SpooledTemporaryFile(max_size=4 * 1024**2) as payload:
+                checksum = hashlib.sha256()
+                left = length
+                while left:
+                    block = stream.read(min(left, 1024**2))
+                    if not block:
+                        raise ValueError("Truncated build tar")
+                    checksum.update(block)
+                    payload.write(block)
+                    left -= len(block)
+                key = checksum.hexdigest()
+                if file_data:
+                    raw_bytes += length
+                    if key in objects:
+                        reused_bytes += length
+                if key not in objects:
+                    payload.seek(0)
+                    with tempfile.SpooledTemporaryFile(max_size=4 * 1024**2) as compressed:
+                        with gzip.GzipFile(
+                            fileobj=compressed, mode="wb", mtime=0, compresslevel=1, filename=""
+                        ) as zipped:
+                            shutil.copyfileobj(payload, zipped)
+                        size = compressed.tell()
+                        compressed.seek(0)
+                        objects[key] = hashlib.file_digest(compressed, "sha256").hexdigest()
+                        entry = readable(tarfile.TarInfo("objects/" + key))
+                        entry.size = size
+                        compressed.seek(0)
+                        layer.addfile(entry, compressed)
+                parts.append(f"{objects[key]}  objects/{key}\n")
+                return key
+
+        for offset, size, name, link in ranges:
+            if name in output_sha256:
+                raise ValueError("Duplicate build output")
+            if link is not None:
+                output_sha256[name] = output_sha256[link]
+                continue
+            if not size:
+                output_sha256[name] = sha(b"")
+                continue
+            if offset < source.tell():
+                raise ValueError("Overlapping build entries")
+            emit(source, offset - source.tell())
+            output_sha256[name] = emit(source, size, True)
+        # All remaining records and padding are part of the archive identity.
+        tail = source.read(64 * 1024**2 + 1)
+        if len(tail) > 64 * 1024**2:
+            raise ValueError("Excessive trailing build metadata")
+        emit(io.BytesIO(tail), len(tail))
+        index = "".join(parts).encode()
+        checksum = sha(index)
+        add(layer, "build.parts", index, 0)
+        add(layer, "build.sha256", (checksum + "  build.parts\n").encode(), 0)
+        add(layer, "baseline.json", json.dumps(dict(metadata, format=2, sha256=checksum)).encode(), 0)
+    return dict(
+        base=base,
+        depth=depth,
+        objects=objects,
+        output_sha256=output_sha256,
+        reused_bytes=reused_bytes,
+        raw_bytes=raw_bytes,
+    )
 
 
 def readable(info):
@@ -514,16 +625,28 @@ def readable(info):
     return info
 
 
-def validate(path):
-    with tarfile.open(path, "r:") as tar:
+def validate(path, ranges=None):
+    with path.open("rb") as packed:
+        compressed = packed.peek(2).startswith(b"\x1f\x8b")
+    opener = gzip.open if compressed else open
+    with opener(path, "rb") as raw, tarfile.open(fileobj=raw, mode="r|") as tar:
         size = 0
         for member in tar:
             if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
                 raise ValueError("Special file in build output")
             tarfile.data_filter(member, "/out/build")
+            if member.mode & 0o6000:
+                raise ValueError("Privileged mode in build output")
+            if ranges is not None and (member.isreg() or member.islnk()):
+                name = str(PurePosixPath(member.name))
+                link = str(PurePosixPath(member.linkname)) if member.islnk() else None
+                ranges.append((member.offset_data, member.size, name, link))
             size += member.size
             if size > 8 * 1024**3:
                 raise ValueError("Build artifact too large")
+        # The tar end marker can precede the gzip trailer. Check the CRC too.
+        while raw.read(1024**2):
+            pass
     with path.open("rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
 

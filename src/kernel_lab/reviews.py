@@ -1,7 +1,7 @@
 """Link two candidate reviews to one fresh full-scope review in the same run."""
 
 
-def _controlled(review, scope):
+def _controlled(review, scope, record=None, *, ordinary_only=False):
     # Only the candidate command carries the digest distributed to the peers.
     checks = review.get("checks", [])
     commands = [
@@ -11,21 +11,76 @@ def _controlled(review, scope):
         return None
     check, command = checks[0], commands[0]
     info = command.get("executor") or {}
-    if (
+    live = command.get("live_checks")
+    # A live failure leaves a completed ordinary receipt. It can supply only
+    # those stages to a later attempt, never a passing verdict.
+    if not (ordinary_only and live) and (
         check.get("incomplete")
-        or check.get("base") != 0
         or check.get("candidate") != 0
-        or command.get("scope") != scope
         or command.get("state") != "completed"
         or command.get("exit") != 0
         or command.get("timeout")
+    ):
+        return None
+    if (
+        live
+        and not ordinary_only
+        and (
+            live.get("exit") != 0
+            or live.get("timeout")
+            or not live.get("stages")
+            or any(step.get("exit") != 0 for step in live["stages"])
+            or not live.get("uid")
+            or live["uid"] != (review.get("executor") or {}).get("uid")
+        )
+    ):
+        return None
+    if (
+        check.get("base") != 0
+        or command.get("scope") != scope
         or any(stage.get("exit") != 0 for stage in command.get("stages", []))
         or not info.get("readonly")
-        or info.get("revision") != review["sha"]
-        or info.get("baseline") != review["base"]
+        or info.get("revision") != review.get("sha")
+        or info.get("baseline") != review.get("base")
         or not info.get("input_sha256", {}).get("/tests/change.patch")
     ):
         return None
+    if record and "reused_check" in command:
+        # A model can have failed after the original controlled command succeeded.
+        # Only that command, never the original team's verdict, is the source.
+        link = command["reused_check"]
+        if not isinstance(link, dict):
+            return None
+        source = next((a for a in record["agents"] if a["id"] == link.get("review")), None)
+        if not source or source.get("role") != "review":
+            return None
+        original = _controlled(source, scope, ordinary_only=True)
+        if (
+            not original
+            or "reused_check" in original
+            or original["id"] != link.get("command")
+            or not link.get("key")
+            or original.get("check_key") != link["key"]
+            or bool(original.get("live_checks")) != bool(live)
+            or (live and live["uid"] == info.get("uid"))
+            or not info.get("uid")
+            or any(
+                original["executor"].get(k) != info.get(k)
+                for k in ("uid", "revision", "baseline", "image", "input_sha256")
+            )
+            or any(
+                original.get(k) != command.get(k)
+                for k in (
+                    "check_key",
+                    "results_sha256",
+                    "stages",
+                    "test_lanes",
+                    "artifact",
+                    "build_snapshot",
+                )
+            )
+        ):
+            return None
     return command
 
 
@@ -51,6 +106,7 @@ def _passed(review, command, count):
             or pod.get("revision") != review["sha"]
             or pod.get("baseline") != review["base"]
             or pod.get("input_sha256", {}).get("/tests/results.json") != command["results_sha256"]
+            or (command.get("live_checks") and not pod["input_sha256"].get("/tests/live-results.json"))
         ):
             return False
     return len({p["id"] for p in peers}) == len({p["executor"]["uid"] for p in peers}) == count
@@ -94,9 +150,11 @@ def reusable(record, review):
         or prior.get("goal") != source.get("goal")
     ):
         return None
-    targeted = _controlled(prior, "targeted")
-    full = _controlled(review, "full")
+    targeted = _controlled(prior, "targeted", record)
+    full = _controlled(review, "full", record)
     if not targeted or not full or not _passed(prior, targeted, 2):
+        return None
+    if targeted.get("review_inputs_changed") or full.get("review_inputs_changed"):
         return None
     if any(targeted.get(k) != full.get(k) for k in ("command", "artifact", "test_lanes", "stages")):
         return None
@@ -119,6 +177,7 @@ def coverage(prior):
         revision=prior["sha"],
         baseline=prior["base"],
         command=command["id"],
+        **({"reused_check": command["reused_check"]} if command.get("reused_check") else {}),
         results_sha256=command["results_sha256"],
         comparisons=command.get("comparisons", []),
         probes=[
@@ -132,6 +191,44 @@ def coverage(prior):
     )
 
 
+def _phased(review, command):
+    """Require each final opinion to refer to the tested library and the completed check."""
+    flow = review["pipeline"]
+    artifact = command.get("artifact") or {}
+    if (
+        not flow.get("checked")
+        or flow.get("aborted")
+        or not artifact.get("sha256")
+        or not artifact.get("path")
+        or flow.get("artifact") != artifact
+    ):
+        return False
+    path = "/tests/artifacts/" + artifact["path"]
+    for peer in review["peers"]:
+        pod = peer["executor"]
+        steps = peer.get("phases", ())
+        if (
+            pod["uid"] == command["executor"]["uid"]
+            or pod["input_sha256"].get(path) != artifact["sha256"]
+            or [item.get("phase") for item in steps] != ["plan", "investigate", "conclude"]
+            or not all(item.get("ended") for item in steps)
+            or steps[1].get("started", 0) < flow.get("built", float("inf"))
+            or steps[2].get("started", 0) < flow["checked"]
+        ):
+            return False
+        if not any(
+            c.get("peer") == peer["id"]
+            and c.get("sandbox") == pod["sandbox"]
+            and c.get("kind") == "pod"
+            and c.get("state") == "completed"
+            and c.get("exit") == 0
+            and c["id"] >= steps[1].get("first_command", float("inf"))
+            for c in review["commands"]
+        ):
+            return False
+    return True
+
+
 def valid_team(record, review):
     peers = review.get("peers", [])
     if "reused_review" in review:
@@ -141,6 +238,15 @@ def valid_team(record, review):
         if not _passed(review, _controlled(review, "full"), 1):
             return False
         return all(p["executor"]["uid"] != peers[0]["executor"]["uid"] for p in original["peers"])
+    if review.get("pipeline") or any(
+        "reused_check" in c or (peers and "live_checks" in c) for c in review.get("commands", [])
+    ):
+        command = _controlled(review, "full", record)
+        return bool(
+            command
+            and _passed(review, command, 3)
+            and ("pipeline" not in review or _phased(review, command))
+        )
     if record.get("settings", {}).get("parallel_review") and len(peers) != 3:
         return False
     return all(p["state"] == "completed" and p["verdict"] == "pass" for p in peers)

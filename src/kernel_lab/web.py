@@ -31,6 +31,7 @@ from . import (
     workspaces,
 )
 from .config import Goal, Harness, Launch, Minutes, Settings, Strict, state_dir, valid_id
+from .insights import compiles
 from .nodes import Monitor
 from .projects import NewProject, Projects, Selection
 from .runtime import Lab, receipt, summary, write
@@ -230,7 +231,12 @@ def create_app(settings, root, **options):
                     "check_resources": (
                         dict(cpu=p.pod_check.cpu, memory=p.pod_check.memory_mb) if p.pod_check else None
                     ),
-                    "checks": list(p.checks) + (["Pod · 受控测试"] if p.pod_check else []),
+                    "checks": list(p.checks)
+                    + (
+                        ["Pod · 受控测试", *(f"实时测试 · {k}" for k in p.pod_check.live_checks)]
+                        if p.pod_check
+                        else []
+                    ),
                     "error": error,
                     "resources": {
                         alias: {
@@ -264,6 +270,12 @@ def create_app(settings, root, **options):
             efforts=models.EFFORTS,
             defaults=models.defaults(settings),
         )
+
+    @app.get("/api/projects/{project}/builds")
+    def builds(project: str):
+        if project not in app.state.lab.settings.projects:
+            raise HTTPException(404, "未知项目")
+        return compiles.panel(root, project)
 
     @app.get("/api/project-options")
     def project_options():

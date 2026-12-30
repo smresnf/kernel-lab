@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import subprocess
 import tarfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -98,14 +99,14 @@ def test_checkout_tracks_git_instead_of_user_working_tree(config, source, tmp_pa
 
 
 def test_sources_retain_timestamps_only_when_unchanged(source):
-    root, _, _ = source
+    root, first, _ = source
     data = hashlib.sha256(b"header").hexdigest()
     (root / "symlink").symlink_to("file.h")
     (root / "bin").write_bytes(b"header")
     (root / "bin").chmod(0o755)
     now = (root / "file.cpp").stat().st_mtime_ns
     files = {name: [data, 0o644, 10203] for name in ("file.cpp", "file.h", "bin", "symlink", "missing")}
-    assert git_checkout.source_times(root, files) == 1
+    assert git_checkout.source_times(root, files, first) == 1
     assert (root / "file.h").stat().st_mtime == 10203
     assert (root / "file.cpp").stat().st_mtime_ns == now
     assert (root / "bin").stat().st_mtime != 10203
@@ -166,6 +167,34 @@ def test_both_trusted_heads_deduplicate_and_failed_build_never_publishes(config,
     assert len(calls) == 4
     meta = next(service.state.glob("baseline-*-" + new + ".json"))
     assert json.loads(meta.read_text())["previous"] == second
+
+
+def test_clean_build_can_still_inherit_oci_payloads(config, source, monkeypatch):
+    root, first, second = source
+    service = publisher.Publisher(config)
+    key, files = publisher.profile(config)
+    built_from, uploaded = [], []
+
+    def build(folder, src, parent):
+        built_from.append(parent)
+        with tarfile.open(folder / "build.tar", "w") as stream:
+            publisher.add(stream, "unchanged.o", b"x" * 8192, 0)
+        return dict(job_seconds=0)
+
+    def upload(path, tag, base=None):
+        uploaded.append((tag, base))
+        return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+    monkeypatch.setattr(service, "build", build)
+    monkeypatch.setattr(service, "upload", upload)
+    service.publish(root, first, files, key, "first", None)
+    parent = json.loads((service.state / "first.json").read_bytes())
+    assert parent["output_sha256"] == {"unchanged.o": publisher.sha(b"x" * 8192)}
+    info = service.publish(root, second, files, key, "second", parent)
+    assert built_from == [None, None] and info["previous"] is None
+    assert uploaded[-1] == ("second", parent["digest"])
+    assert info["storage_parent"] == parent["digest"]
+    assert info["reused_bytes"] == info["raw_bytes"] == 8192 and info["depth"] == 2
 
 
 def test_job_has_only_readonly_inputs_and_private_output(config):
@@ -230,6 +259,10 @@ def test_exact_digest_missing_and_readonly_identity(source, monkeypatch):
     assert asyncio.run(baseline.resolve(pr, "baseline")) is None
 
     async def hit(channel, verb, tag, missing):
+        if not tag.endswith("-" + first):
+            return None
+        if tag == "push:baseline-v2-" + "b" * 64 + "-" + first:
+            return None  # Old artifacts remain readable.
         assert tag == "push:baseline-v1-" + "b" * 64 + "-" + first
         return DEPS
 
@@ -239,6 +272,21 @@ def test_exact_digest_missing_and_readonly_identity(source, monkeypatch):
     (root / "added.h").write_text("shadow")
     shadow = commit(root)
     assert asyncio.run(baseline.resolve(pr, "baseline", checkout=(root, shadow))) is None
+    requests = []
+
+    async def exact(channel, verb, tag, missing):
+        requests.append(tag)
+        assert tag.endswith("-" + shadow)
+        return DEPS if ":baseline-v1-" in tag else None
+
+    # A newly shadowing header rules out an incremental restore, but not a
+    # complete trusted build of this exact tree.
+    monkeypatch.setattr(oci, "crane", exact)
+    pr.revisions["c"] = shadow
+    artifact = asyncio.run(baseline.resolve(pr, "c"))
+    assert artifact.revision == shadow and artifact.profile == pr.build_profile
+    assert asyncio.run(baseline.resolve(pr, "baseline", checkout=(root, shadow))) == artifact
+    assert [t.split("-")[1] for t in requests] == ["v2", "v1", "v2"]
     assert value.revision == first
     assert value.reference == "reg@" + DEPS
     assert "kl-build-a" in oci.ImageInputs([], [], "key", IMAGE, build=value).labels()
@@ -280,7 +328,9 @@ def test_export_checks_for_silent_truncation(config, tmp_path, monkeypatch, reco
     output = tmp_path / "build.tar"
     if recover:
         service.export("reader", tmp_path)
-        assert output.read_bytes() == b"build data"
+        assert output.read_bytes() == data
+        assert gzip.decompress(output.read_bytes()) == b"build data"
+        assert not (tmp_path / "build.tgz").exists()
     else:
         with pytest.raises(ValueError, match="Incomplete"):
             service.export("reader", tmp_path)
@@ -315,3 +365,82 @@ def test_failed_tip_backs_off_across_scans_but_not_new_commits(config, source, m
     with pytest.raises(RuntimeError, match="Unpublished"):
         publisher.Publisher(config).update()
     assert calls[-1] == first
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_published_tar_roundtrip_keeps_ninja_timestamps(tmp_path, compressed):
+    payload = tmp_path / "build.tar"
+    data = b"object" * 8000
+    with tarfile.open(payload, "w:gz" if compressed else "w", format=tarfile.PAX_FORMAT) as tar:
+        info = tarfile.TarInfo("main.o")
+        info.pax_headers["mtime"] = "1730000000.123456789"
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+    assert publisher.validate(payload) == hashlib.sha256(payload.read_bytes()).hexdigest()
+    subprocess.run(["tar", "--no-same-owner", "-xf", payload, "-C", tmp_path], check=True)
+    restored = tmp_path / "main.o"
+    assert restored.read_bytes() == data
+    assert restored.stat().st_mtime_ns == 1730000000123456789
+    if compressed:
+        assert payload.stat().st_size < len(data)
+        payload.write_bytes(payload.read_bytes()[:-3])
+        with pytest.raises((EOFError, gzip.BadGzipFile)):
+            publisher.validate(payload)
+
+
+def test_layer_inherits_payloads_but_not_paths_modes_or_stale_files(tmp_path, config):
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    parent = None
+    for index in (1, 2):
+        path = tmp_path / "input"
+        with tarfile.open(path, "w:gz") as source:
+            entry = tarfile.TarInfo("old" if index == 1 else "new")
+            entry.size = 4
+            entry.mode = 0o640 if index == 1 else 0o755
+            entry.pax_headers = {"mtime": f"1000000000.00000000{index}"}
+            source.addfile(entry, io.BytesIO(b"data"))
+            publisher.add(source, "other", bytes([index]), 1)
+        bundle = tmp_path / f"{index}.tar.gz"
+        meta = dict(revision=str(index), profile="same", files={})
+        info = publisher.pack(path, bundle, meta, parent)
+        assert info["output_sha256"] == {
+            entry.name: publisher.sha(b"data"),
+            "other": publisher.sha(bytes([index])),
+        }
+        with tarfile.open(bundle) as layer:
+            if index == 2:
+                assert info["base"] == DEPS and info["reused_bytes"] == 4
+                assert "objects/" + publisher.sha(b"data") not in layer.getnames()
+            for member in layer:
+                if not member.name.startswith("objects/"):
+                    (volume / member.name).unlink(missing_ok=True)
+                layer.extract(member, volume, filter="data")
+        parent = dict(info, digest=DEPS, **meta)
+        dest = tmp_path / f"out{index}"
+        manifest = json.loads((volume / "baseline.json").read_bytes())
+        git_checkout.extract(volume, manifest, dest)
+        output = dest / entry.name
+        assert output.read_bytes() == b"data" and output.stat().st_mode & 0o777 == entry.mode
+        assert output.stat().st_mtime_ns == 1000000000000000000 + index
+        assert (dest / "other").read_bytes() == bytes([index])
+    assert not (dest / "old").exists()
+    job = publisher.job(config, "test", "example", parent)
+    command = job["spec"]["template"]["spec"]["containers"][0]["command"][2]
+    restore = (
+        command.split("cd /work")[0]
+        .replace("/previous", str(volume))
+        .replace("/out/build", str(tmp_path / "builder"))
+    )
+    subprocess.run(["bash", "-ec", restore], check=True)
+    assert (tmp_path / "builder/new").read_bytes() == b"data"
+    assert publisher.pack(path, bundle, meta, dict(parent, depth=8))["base"] is None
+    assert publisher.pack(path, bundle, meta, dict(parent, profile="changed"))["base"] is None
+    (volume / "objects" / publisher.sha(b"data")).unlink()
+    with pytest.raises(subprocess.CalledProcessError):
+        git_checkout.extract(volume, manifest, tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+    (volume / "build.parts").unlink()
+    (volume / "build.parts").write_bytes(b"oops\n")
+    with pytest.raises(RuntimeError, match="checksum"):
+        git_checkout.extract(volume, manifest, tmp_path / "bad")

@@ -7,18 +7,34 @@ import tempfile
 import time
 from pathlib import Path, PurePosixPath
 
-from . import baseline, oci, repo
+from . import baseline, node_ccache, oci, repo
 
 # Compact occasionally, before the storage driver's layer limit is approached.
 MAX_LAYERS = 48
+
+
+def cache_enabled(projection):
+    inputs = projection.inputs
+    return bool(
+        inputs.ccache_ref
+        and inputs.node_ccache
+        and inputs.image == projection.project.pod_check.image
+        and inputs.image
+        and oci.DIGEST.fullmatch(inputs.image.partition("@")[2])
+    )
 
 
 def layout(projection, developer):
     name, mounts = oci.layout(projection)
     mounts = [m for m in mounts if m["mountPath"] != "/work"]
     options = dict(developer=developer, files={}, directories=[])
+    if not developer and projection.project.pod_check.build_snapshot:
+        options["snapshot_times"] = True
     if projection.inputs.baseline:
-        options["build_baseline"] = True
+        # v2 also restores input times from a published build of the target.
+        options["build_baseline"] = 2
+    if cache_enabled(projection):
+        options["node_ccache"] = True
     for key, dest in projection.inputs.aliases.items():
         if dest.startswith("/work/"):
             path = dest.removeprefix("/work/")
@@ -184,7 +200,7 @@ async def snapshot(
 ):
     start = time.monotonic()
     channel = projection.inputs.image_inputs
-    name, mounts, _ = layout(projection, developer=not label)
+    name, mounts, options = layout(projection, developer=not label)
     label = label or "baseline"
     if projection.snapshot_roots[label] != projection.roots:
         raise ValueError("验收挂载目录已变化，请重新发布依赖")
@@ -206,6 +222,20 @@ async def snapshot(
         )
         if projection.inputs.baseline:
             receipt["local_inputs"]["build_image"] = build.reference if build else None
+            receipt["local_inputs"]["build_revision"] = build.revision if build else None
+    compiler = None
+    if options.get("node_ccache"):
+        developer = options["developer"]
+        target = projection.revisions[label]
+        # Development can edit immediately. The controlled builder needs the
+        # compiler fallback only when there is no complete published build.
+        if developer or (not build or build.revision != target):
+            compiler = node_ccache.Cache(
+                projection.ccache.name,
+                "developer" if developer else "review",
+                projection.project.pod_check.run_uid,
+                "" if developer else target,
+            )
     return oci.ImageInputs(
         oci.shared_volumes(projection, volumes),
         mounts,
@@ -214,6 +244,8 @@ async def snapshot(
         projection.revisions[label],
         node,
         build=build,
+        compiler=compiler,
+        checkout_revision=checkout[1] if checkout else "",
         baseline=projection.revisions["baseline"]
         if any(m["mountPath"] == "/base" for m in mounts)
         else "",

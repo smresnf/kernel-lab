@@ -1,5 +1,6 @@
 """Exercise the project-owned verifier against a native out-of-tree CMake/CTest build."""
 
+import os
 import runpy
 import subprocess
 from pathlib import Path
@@ -13,6 +14,8 @@ def test_build_snapshot_does_not_carry_test_writes(tmp_path):
     build = tmp_path / "build"
     build.mkdir()
     (build / "binary").write_text("original")
+    stamp = 1798477966582787211
+    os.utime(build / "binary", ns=(stamp, stamp))
     archive = tmp_path / "cache"
     archive.mkdir()
     digest = verifier["snapshot"](build, archive).split()[-1]
@@ -47,6 +50,7 @@ def test_build_snapshot_does_not_carry_test_writes(tmp_path):
     assert not restored.exists()
     subprocess.run([*command, digest], check=True)
     assert (restored / "binary").read_text() == "original"
+    assert (restored / "binary").stat().st_mtime_ns == stamp
     assert not (restored / "result.xml").exists()
 
 
@@ -226,6 +230,43 @@ def test_native_targeted_runs_regressions_and_controls_but_full_exposes_unrelate
         verifier["run_tests"](
             tmp_path, {name: {"/bin/true": expected}}, log, changes=changes, full=False
         )
+
+
+def test_full_ctest_excludes_only_proven_cases_and_checks_new_failures(tmp_path):
+    import xml.etree.ElementTree as ET
+
+    module = tmp_path / "CTestTestfile.cmake"
+    module.write_text(
+        'add_test("already, [covered]" "/bin/true" "covered")\n'
+        'add_test("new (test)" "/bin/true" "new")\n'
+    )
+    log = tmp_path / "ctest-sample.log"
+    previous = {"already, [covered]", "no longer registered"}
+    changed = {"test.cpp": {"/bin/true": {"covered": True}}}
+    used = verifier["run_tests"](tmp_path, changed, log, previous=previous)
+    assert used == {"already, [covered]"} and not changed["test.cpp"]
+    xml = ET.parse(log.with_suffix(".xml"))
+    assert [c.get("name") for c in xml.iter("testcase")] == ["new (test)"]
+    with module.open("a") as f:
+        f.write('add_test("fresh failure" "/bin/false")\n')
+    with pytest.raises(SystemExit) as exc:
+        verifier["run_tests"](tmp_path, {}, log, previous=previous)
+    assert exc.value.code == 101
+
+
+def test_full_ctest_keeps_fixtures_and_handles_all_covered(tmp_path):
+    module = tmp_path / "CTestTestfile.cmake"
+    module.write_text('add_test("setup" "/bin/true")\n')
+    log = tmp_path / "ctest-sample.log"
+    run = verifier["run_tests"]
+    assert run(tmp_path, {}, log, previous={"setup"}) == {"setup"}
+    assert not log.exists()
+    with module.open("a") as f:
+        f.write('set_tests_properties("setup" PROPERTIES FIXTURES_SETUP data)\n')
+        f.write('add_test("new" "/bin/true")\n')
+        f.write('set_tests_properties("new" PROPERTIES FIXTURES_REQUIRED data)\n')
+    assert not run(tmp_path, {}, log, previous={"setup"})
+    assert "setup" in log.read_text()
 
 
 def test_all_core_cases_selected_and_new_cmake_registration_required():

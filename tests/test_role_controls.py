@@ -215,6 +215,10 @@ def test_joint_rejection_survives_subset_delivery(tmp_path, defer_all):
         if lead:
             assert DELIVERY_SKILL in prompt and settings.reasoning_effort == "max"
             status = await call("list")
+            if ready := status["deliverable"]:
+                result = await handle(dict(kind="deliver", task=ready[0]))
+                assert result["task"] == ready[0]
+                return "wait"
             items = {a["id"]: a for a in status["tasks"]}
             if any(a["running"] for a in items.values()):
                 return "wait"

@@ -54,18 +54,19 @@ class Delivery:
             self.advance(sha, None)
             return
 
-    def verified(self, record, task):
-        """Verify the same Git and review evidence before publication and during recovery."""
-        candidate = next(a for a in record["agents"] if a["id"] == task)
-        check = next((a for a in reversed(record["agents"]) if a.get("candidate_of") == task), None)
+    def approved(self, record, candidate):
+        """Derive eligibility from this exact combination's latest review, never a newer combination."""
+        if candidate["role"] != "integration" or candidate["state"] != "completed":
+            return False
+        check = next(
+            (a for a in reversed(record["agents"]) if a.get("candidate_of") == candidate["id"]), None
+        )
         sha = (candidate.get("candidate") or {}).get("sha")
         base = record["base"]
-        if not (
+        return bool(
             record["spec"]["project"] == self.key
             and record["spec"].get("coordinated")
             and not record.get("replay")
-            and candidate["role"] == "integration"
-            and candidate["state"] == "completed"
             and candidate.get("sources")
             and sha
             and check
@@ -76,10 +77,16 @@ class Delivery:
             and check["state"] == "completed"
             and check.get("verdict") == "pass"
             and reviews.valid_team(record, check)
-        ):
+        )
+
+    def verified(self, record, task):
+        """Verify the same Git and review evidence before publication and during recovery."""
+        candidate = next((a for a in record["agents"] if a["id"] == task), None)
+        if not candidate or not self.approved(record, candidate):
             raise ValueError("交付版本与独立整体验收回执不一致")
         folder = self.root / record["id"] / task
-        verified_patch(folder, base, sha)
+        sha = candidate["candidate"]["sha"]
+        verified_patch(folder, record["base"], sha)
         return sha
 
     def stage(self, record, task):

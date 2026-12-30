@@ -102,7 +102,9 @@ def test_layer_reconstructs_exact_shallow_tree_without_history(tmp_path, project
     for developer in (False, True):
         stage = tmp_path / str(developer)
         stage.mkdir()
-        opts = dict(developer=developer, directories=[], files={"tool": "tools/extra"})
+        opts = dict(
+            developer=developer, directories=[], files={"tool": "tools/extra"}, snapshot_times=True
+        )
         command = [
             "bwrap",
             "--unshare-all",
@@ -148,6 +150,16 @@ def test_layer_reconstructs_exact_shallow_tree_without_history(tmp_path, project
             str(log),
             "/dev/termination-log",
         ]
+        if not developer:
+            volume = tmp_path / "build"
+            seed = tmp_path / "seed"
+            volume.mkdir()
+            seed.mkdir()
+            (seed / "baseline.json").write_text(
+                json.dumps(dict(revision=first, files={"keep": ["same", 0o644, 100]}))
+            )
+            command[-1] = json.dumps(opts | {"build_baseline": True})
+            command[1:1] = ["--bind", str(volume), "/kl-build", "--ro-bind", str(seed), "/kl-baseline"]
         subprocess.run([*command, last, *([] if developer else [first])], check=True)
         assert json.loads(log.read_text())["tree"] == repo.git(p.repo, "rev-parse", "HEAD^{tree}")
         assert (stage / "work/tools/extra").read_text() == "readonly"
@@ -163,10 +175,48 @@ def test_layer_reconstructs_exact_shallow_tree_without_history(tmp_path, project
                 repo.git(target, "cat-file", "-e", first)
         else:
             assert not (target / ".git").exists()
+            stamp = (target / "run").stat().st_mtime_ns
+            assert (target / "keep").stat().st_mtime == 100
+            assert stamp > 100 * 10**9
+            restored = tmp_path / "restore"
+            restored.mkdir()
+            command[command.index(str(stage))] = str(restored)
+            command[1:7] = ["--ro-bind", str(volume), "/kl-build"]
+            subprocess.run([*command, last, first], check=True)
+            assert (restored / "work/keep").stat().st_mtime == 100
+            assert (restored / "work/run").stat().st_mtime_ns == stamp
+            assert (restored / "work/alias").is_symlink()
+            assert (target / "tools/extra").stat().st_mtime_ns == (
+                image / "refs/tool"
+            ).stat().st_mtime_ns
             assert (stage / "baseline").read_text().strip() == first
             assert (stage / "base/remove").read_text() == "only reachable in old history"
             assert not (stage / "base/.git").exists()
             assert not (stage / "base/run").exists()
+            # Git can compare these two shallow trees with no intervening history.
+            git = ["git", "--git-dir=" + str(bare), "--work-tree=" + str(target)]
+            files = {"keep": ["same", 0o644, 100], "run": ["changed", 0o755, 100]}
+            assert (
+                git_checkout.source_times(
+                    target, files, first, git=git, env={"GIT_INDEX_FILE": str(stage / "index")}
+                )
+                == 1
+            )
+            assert (target / "keep").stat().st_mtime == 100
+            assert (target / "run").stat().st_mtime_ns == stamp
+            # A trusted build of the candidate covers its changed files too.
+            # The original source in /base must remain available for comparison.
+            exact_stage = tmp_path / "exact"
+            exact_stage.mkdir()
+            command[command.index(str(restored))] = str(exact_stage)
+            command[1:4] = ["--ro-bind", str(seed), "/kl-baseline"]
+            (seed / "baseline.json").write_text(
+                json.dumps(dict(revision=last, files={"run": ["changed", 0o755, 500]}))
+            )
+            subprocess.run([*command, last, first], check=True)
+            assert (exact_stage / "work/run").stat().st_mtime == 500
+            assert (exact_stage / "baseline").read_text() == first + "\n"
+            assert (exact_stage / "base/remove").read_text() == "only reachable in old history"
         assert (target / "keep").read_text() == "same"
         assert (target / "alias").is_symlink() and (target / "run").stat().st_mode & 0o100
         assert not any((target / name).exists() for name in ("remove", "untracked", "skip"))
@@ -314,3 +364,59 @@ def test_changes_include_all_paths_hunks_and_prior_rounds(tmp_path):
     assert changes["removed"] == [(0, 0)]
     assert changes["renamed"] == [(1, 1)]
     assert changes["binary"] == []
+
+
+def test_compiler_store_only_for_pinned_enabled_images(tmp_path, project, monkeypatch):
+    from kernel_lab import baseline, volume_policy
+    from kernel_lab.config import BuildBaseline
+
+    p, first, _, last = project
+    p.inputs.ccache_ref = "refs/heads/main"
+    p.inputs.baseline = BuildBaseline(script="tool", targets=["test"])
+    p.inputs.image = p.pod_check.image = "runtime@sha256:" + "a" * 64
+    root = tmp_path / "base"
+    repo.prepare(p.repo, root, first)
+    head = tmp_path / "clean-candidate"
+    repo.prepare(p.repo, head, last)
+    hit = True
+
+    async def registry(*args, **kwargs):
+        return "sha256:" + "1" * 64, dict(cache_hit=True)
+
+    async def resolve(projection, label, **kwargs):
+        if not hit:
+            return None
+        return oci.BuildArtifact("r@sha256:" + "b" * 64, last, "profile")
+
+    monkeypatch.setattr(git_cache, "publish", registry)
+    monkeypatch.setattr(baseline, "resolve", resolve)
+
+    async def load(pr, volumes, **kw):
+        async with local_inputs.localize(None, pr, volumes, **kw) as data:
+            return data
+
+    with closing(Projection(p, tmp_path / "round", root, {})) as pr:
+        dev = asyncio.run(load(pr, pr.development(None), checkout=(p.repo, last)))
+        assert dev.compiler and dev.compiler.role == "developer"
+        assert dev.checkout_revision == last and dev.revision == first
+        assert dev.labels()["kl-compiler"] == "developer"
+        assert "kl-node" not in dev.labels()
+
+        volumes = pr.verification(head, "d")
+
+        def candidate():
+            return asyncio.run(load(pr, volumes))
+
+        assert candidate().compiler is None
+        hit = False
+        review = candidate()
+        assert review.compiler.revision == last
+        assert review.compiler.role == "review"
+        assert review.compiler.claim("worker") != dev.compiler.claim("worker")
+        assert "kl-compiler" in json.dumps(volume_policy.policy(pr))
+        pr.inputs.node_ccache = False
+        assert not candidate().compiler
+        assert "kl-compiler" not in json.dumps(volume_policy.policy(pr))
+        pr.inputs.node_ccache = True
+        pr.inputs.image = pr.project.pod_check.image = "tools:latest"
+        assert not candidate().compiler

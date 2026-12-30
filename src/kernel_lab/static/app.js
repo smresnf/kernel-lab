@@ -477,7 +477,7 @@ function drawConversation(changed = false, keep = false) {
     ${d.post_delivery_error ? `<div class="info">交付已完成，收尾时出现异常。 ${esc(d.post_delivery_error)}</div>` : ""}
     ${
       final?.candidate
-        ? `<div class="delivery line"><span>${icon("check")} 整体验收通过 · ${mono(final.candidate.sha.slice(0, 9))}</span>
+        ? `<div class="delivery line"><span>${icon("check")} 已交付 · ${mono(final.candidate.sha.slice(0, 9))}</span>
       <a class="btn" download href="/api/${url()}/${final.id}/patch">${icon("download")}整合补丁</a></div>`
         : ""
     }
@@ -513,7 +513,9 @@ function report() {
     "会话详情",
     `<div class="line">${mono("#" + run.id.slice(0, 8))} ${badge(run.state)}</div>
     <p class="note">${desc.map(esc).join(" · ")}<br>基线 ${mono(run.base.slice(0, 12))} ${run.delivery_base ? "来自 lab/delivery" : ""}</p>
-    ${stats(run)}${coordination(run)}${timeline(run)}
+    ${stats(run)}
+    <div class="line box buildSummary"><h2>项目构建</h2>${action("builds", s.project, "查看编译依赖和复用情况 ↗")}</div>
+    ${coordination(run)}${timeline(run)}
     <div id="reportTabs">${tabs(run)}</div>
     ${run.spent ? `<p class="note">
       ${run.round_spent ? `本轮开发与协调 ${dur(run.round_spent.dev)}　验收 ${dur(run.round_spent.review)}<br>` : ""}
@@ -663,6 +665,12 @@ document.addEventListener("click", async (e) => {
           report();
         }
         break;
+      case "project-builds":
+      case "builds": {
+        const reports = await api("projects/" + encodeURIComponent(id) + "/builds");
+        if ($panel.open && button.isConnected) buildReports(reports, act === "project-builds");
+        break;
+      }
       case "tab":
         tab = id;
         $("#reportTabs").innerHTML = tabs(run);

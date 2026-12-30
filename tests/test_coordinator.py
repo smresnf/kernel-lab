@@ -61,6 +61,10 @@ def test_lead_assigned_repair_and_independent_integration(tmp_path):
             else:
                 assert resume == "l1"
                 status = await handle(dict(kind="list"))
+                if ready := status["deliverable"]:
+                    result = await handle(dict(kind="deliver", task=ready[0]))
+                    assert result["task"] == ready[0]
+                    return "wait"
                 if any(t["running"] for t in status["tasks"]):
                     return "wait"
                 a = await handle(dict(kind="inspect", task="d1"))
@@ -215,6 +219,10 @@ def test_lead_can_dispatch_and_integrate_with_one_optional_deadline(tmp_path, mi
         event("thread", resume or key)
         if lead:
             status = await handle(dict(kind="list"))
+            if ready := status["deliverable"]:
+                result = await handle(dict(kind="deliver", task=ready[0]))
+                assert result["task"] == ready[0]
+                return "wait"
             assert "work_seconds" not in status
             if minutes is None:
                 assert status["remaining_seconds"] is None
@@ -284,7 +292,7 @@ def test_round_deadline_cancels_running_and_queued_work(tmp_path):
     asyncio.run(run())
 
 
-def test_verified_subset_finishes_without_waiting_for_unselected_task(tmp_path):
+def test_explicit_delivery_finishes_without_waiting_for_unselected_task(tmp_path):
     config = project(tmp_path)
     active = asyncio.Event()
 
@@ -296,6 +304,11 @@ def test_verified_subset_finishes_without_waiting_for_unselected_task(tmp_path):
                 for goal in ("ready", "unfinished"):
                     await handle(dict(kind="dispatch", goal=goal))
                 return "waiting"
+            if ready := (await handle(dict(kind="list")))["deliverable"]:
+                assert active.is_set() and ready == ["d3"]
+                result = await handle(dict(kind="deliver", task=ready[0]))
+                assert result["task"] == ready[0]
+                return "wait"
             merged = await handle(dict(kind="integrate", tasks=["d1"]))
             return str(await handle(dict(kind="verify", task=merged["id"])))
         if key == "d2":
@@ -315,7 +328,10 @@ def test_verified_subset_finishes_without_waiting_for_unselected_task(tmp_path):
             await lab.active[rec["id"]].task
         rows = {a["id"]: a for a in rec["agents"]}
         assert rec.get("integration") == "d3" and rows["r3"]["verdict"] == "pass"
-        assert rows["d2"]["state"] == "interrupted" and "l3" not in rows
+        assert (
+            rows["d2"]["state"] == "interrupted"
+            and rows["l3"]["decisions"][0]["request"]["kind"] == "deliver"
+        )
 
     asyncio.run(run())
 
@@ -332,6 +348,10 @@ def test_conflict_must_go_back_through_review(tmp_path):
                     await handle(dict(kind="dispatch", goal=f"change {i}"))
             else:
                 status = await handle(dict(kind="list"))
+                if ready := status["deliverable"]:
+                    result = await handle(dict(kind="deliver", task=ready[0]))
+                    assert result["task"] == ready[0]
+                    return "wait"
                 if any(t["running"] for t in status["tasks"]):
                     return "waiting"
                 if len(status["tasks"]) == 2:
@@ -454,6 +474,10 @@ def test_explicit_integrated_recheck_preserves_original_decision(tmp_path, outco
         key = directory.name
         event("thread", resume or key)
         if lead:
+            if ready := (await handle(dict(kind="list")))["deliverable"]:
+                result = await handle(dict(kind="deliver", task=ready[0]))
+                assert result["task"] == ready[0]
+                return "wait"
             if key == "l1":
                 return str(await handle(dict(kind="dispatch", goal="one")))
             assert (await handle(dict(kind="integrate", tasks=["d1"])))["id"] == "d2"
@@ -593,3 +617,140 @@ def test_resumed_lead_usage_preserves_native_totals_and_charges_only_delta(tmp_p
         "cached_input_tokens": 35,
     }
     assert [a["usage"]["input_tokens"] for a in summary(data)["agents"]] == [120, 70, 70, 50]
+
+
+@pytest.mark.parametrize("expanded", ["pass", "reject", "running"])
+def test_lead_can_coordinate_during_review_and_choose_an_earlier_pass(tmp_path, expanded):
+    """A slow review cannot block the lead, and a later combination cannot overwrite an approval."""
+    lab = None
+    checking = asyncio.Event()
+    release = asyncio.Event()
+    retained = asyncio.Event()
+    expanding = asyncio.Event()
+
+    async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
+        key = directory.name
+        event("thread", resume or key)
+
+        async def call(kind, **args):
+            value = await handle(dict(kind=kind, **args))
+            assert "error" not in value, value
+            return value
+
+        if lead:
+            status = await call("list")
+            store = lab.deliveries["sample"]
+            assert store.head() is None
+            if key == "l1":
+                for name in ("small", "slow"):
+                    await call("dispatch", goal=name)
+            elif key == "l2":
+                assert (await call("integrate", tasks=["d1"]))["id"] == "d3"
+                for invalid in ("d1", "d3", "d99"):
+                    assert "error" in await handle(dict(kind="deliver", task=invalid))
+                await call("verify", task="d3")
+            elif key == "l3":
+                # d2 finished while r3 is blocked. We can still dispatch and integrate.
+                assert checking.is_set() and not release.is_set()
+                assert status["available"] == 2 and not status["deliverable"]
+                assert (await call("integrate", tasks=["d1", "d2"]))["id"] == "d4"
+                assert "error" in await handle(dict(kind="verify", task="d4"))
+                assert "error" in await handle(dict(kind="deliver", task="d3"))
+                assert (await call("dispatch", goal="more"))["task"] == "d5"
+                release.set()
+            elif not retained.is_set():
+                assert status["deliverable"] == ["d3"]
+                assert (await call("inspect", task="d5"))["running"]
+                await call("verify", task="d4")
+                retained.set()
+            elif expanded == "running" or not any(a["running"] for a in status["tasks"]):
+                if expanded == "running":
+                    assert expanding.is_set() and (await call("inspect", task="d4"))["running"]
+                assert status["deliverable"] == (["d3", "d4"] if expanded == "pass" else ["d3"])
+                if expanded == "reject":
+                    assert "error" in await handle(dict(kind="deliver", task="d4"))
+                chosen = await call("deliver", task="d3")
+                assert chosen["sha"] == store.head()
+                assert "error" in await handle(dict(kind="deliver", task="d4"))
+                assert "error" in await handle(dict(kind="dispatch", goal="late"))
+            return "wait"
+        if review:
+            if key == "r3":
+                checking.set()
+                await release.wait()
+            if key == "r4" and expanded == "running":
+                expanding.set()
+                await asyncio.Event().wait()  # Only explicit delivery can end this review.
+            assert (await call("bash", command="ls"))["exit"] == 0
+            verdict = expanded if key == "r4" else "pass"
+            return json.dumps(dict(verdict=verdict, summary="inspected", reproduction="ls"))
+        if key == "d2":
+            await checking.wait()
+        if key == "d5":
+            await retained.wait()
+            if expanded == "running":
+                await expanding.wait()
+        assert (await call("bash", command=f"echo {key} >{key}"))["exit"] == 0
+        return "done"
+
+    async def run():
+        nonlocal lab
+        lab = Lab(project(tmp_path), tmp_path / "runs", execute)
+        record = lab.start(launch(developers=2, reviewers=2))
+        await asyncio.wait_for(lab.active[record["id"]].task, 20)
+        rows = {a["id"]: a for a in record["agents"]}
+        assert record.get("integration") == "d3", [a.get("error") for a in rows.values()]
+        assert rows["r5"]["verdict"] == "pass"
+        if expanded == "running":
+            assert rows["r4"]["state"] == "interrupted" and not rows["r4"].get("verdict")
+        else:
+            assert rows["r4"]["verdict"] == expanded
+        assert rows["r3"]["ended"] < rows["d5"]["ended"]
+        assert rows["r2"]["ended"] < rows["r3"]["ended"]
+        assert lab.deliveries["sample"].head() == rows["d3"]["candidate"]["sha"]
+        assert rows["d4"]["candidate"]["sha"] != record["publication"]["sha"]
+
+    asyncio.run(run())
+
+
+def test_approval_alone_never_publishes_and_keeps_the_patch(tmp_path):
+    cfg = project(tmp_path)
+
+    async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
+        key = directory.name
+        event("thread", resume or key)
+        if lead:
+            if key == "l1":
+                await handle(dict(kind="dispatch", goal="one"))
+            elif key == "l2":
+                merged = await handle(dict(kind="integrate", tasks=["d1"]))
+                await handle(dict(kind="verify", task=merged["id"]))
+            else:
+                assert (await handle(dict(kind="list")))["deliverable"] == ["d2"]
+                return "defer"
+            return "wait"
+        if review:
+            await handle(dict(kind="bash", command="grep fixed name"))
+            return json.dumps(dict(verdict="pass", summary="ok", reproduction="grep fixed name"))
+        await handle(dict(kind="bash", command="echo fixed >> name"))
+        return "done"
+
+    async def run():
+        root = tmp_path / "runs"
+        lab = Lab(cfg, root, execute)
+        rec = lab.start(launch())
+        await lab.active[rec["id"]].task
+        assert rec["agents"][-1].get("answer") == "defer"
+        assert "publication" not in rec and "integration" not in rec
+        restored = Lab(cfg, root, execute)
+        store = restored.deliveries["sample"]
+        assert store.head() is None
+        saved = restored.records[rec["id"]]
+        tip = store.verified(saved, "d2")
+        assert tip == next(a["sha"] for a in saved["agents"] if a["id"] == "r2")
+        (root / rec["id"] / "d2" / "change.patch").write_text("damaged")
+        with pytest.raises(ValueError, match="补丁"):
+            store.stage(saved, "d2")
+        assert store.head() is None
+
+    asyncio.run(run())
