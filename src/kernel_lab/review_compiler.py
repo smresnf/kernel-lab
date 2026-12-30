@@ -43,19 +43,28 @@ def cache_scope(projection, check, volumes, label):
         or not check.phased_review
         or not projection
         or projection.revisions.get(label) != volumes.revision
-        or not volumes.build
-        or volumes.build.revision != volumes.baseline
         or not check_cache.immutable_images(check, volumes)
-        or not compiler_only(
-            projection.sources[label], volumes.baseline, volumes.revision, check.compiler_inputs
-        )
+    ):
+        return None
+    if volumes.build:
+        if volumes.build.revision != volumes.baseline:
+            return None
+        seed = volumes.build.reference
+    else:
+        # A new file may shadow an include. The build tree and direct-mode
+        # manifests are unsafe, but the preprocessor can still resolve it afresh.
+        if projection.revisions.get("baseline") != volumes.baseline or not projection.build_profile:
+            return None
+        seed = ["preprocessed", volumes.baseline, projection.build_profile]
+    if not compiler_only(
+        projection.sources[label], volumes.baseline, volumes.revision, check.compiler_inputs
     ):
         return None
     # Never seed from developer, per-candidate or ordinary test caches. Only the
     # pre-execution compiler phase can read or publish this bounded review archive.
     recipe = [
         str(projection.project.repo),
-        volumes.build.reference,
+        seed,
         check.image,
         check.command,
         check.compiler_inputs,

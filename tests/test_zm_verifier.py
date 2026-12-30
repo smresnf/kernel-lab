@@ -324,10 +324,12 @@ def test_prelink_selection_includes_always_on_tests_and_cuda_but_no_hooks():
             "zmkernel/CMakeFiles/zmkernel.dir/src/gpu.cu.o: CUDA_COMPILER__kernel",
             "zmkernel/test/diagnostic/CMakeFiles/diagnostic_detect_tests.dir/check.cpp.o: CXX_COMPILER__tests",
             "zmkernel/test/simple/CMakeFiles/test.dir/sample.cpp.o: CXX_COMPILER__sample",
+            "vendor/CMakeFiles/dependency.dir/extra file.c.o: C_COMPILER__dependency",
             "zmkernel/test/other/CMakeFiles/ignore.dir/ignore.cpp.o: CXX_COMPILER__ignore",
             "zmkernel/test/simple/CMakeFiles/test.dir/side_effect.o: CUSTOM_COMMAND",
             "zmkernel/test/simple/CMakeFiles/test.dir/link.o: CXX_EXECUTABLE_LINKER__sample",
         ]
     )
-    selected = verifier["compiler_targets"](graph, ["zmkernel/test/simple"])
-    assert selected == [line.split(":")[0] for line in graph.splitlines()[:3]]
+    paths = [line.split(":")[0] for line in graph.splitlines()]
+    inputs = "\n".join([*paths[:3], f"'{paths[3]}'", *paths[5:], "vendor/source.c"])
+    assert verifier["compiler_targets"](graph, inputs) == paths[:4]

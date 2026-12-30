@@ -127,9 +127,13 @@ async def save_compiler_cache(executor, pod, directory):
     return await asyncio.to_thread(ccache.publish_review, directory, data)
 
 
-async def precompile(executor, info, check, root, directory, main, candidate, scope, deadline):
+async def precompile(
+    executor, info, check, root, directory, main, candidate, scope, deadline, *, preprocess=False
+):
     """Publish only entries from the isolated object build, before link, discovery or tests."""
-    state = info["trusted_compiler"] = {}
+    state = info["trusted_compiler"] = {"preprocess": preprocess}
+    if preprocess:
+        main = "export CCACHE_NODIRECT=1\n" + main
     seed = root / "compiler.zip"
     try:
         try:
@@ -737,7 +741,7 @@ async def run(
                 flow.permit()
                 await flow.start(live, team)
             directory = None
-            if origin and check.compiler_inputs:
+            if origin and check.compiler_inputs and not (workspace and workspace.prior):
                 directory = await asyncio.to_thread(
                     review_compiler.cache_scope, projection, check, volumes, origin["review"]
                 )
@@ -755,6 +759,7 @@ async def run(
                     candidate,
                     scope,
                     deadline,
+                    preprocess=volumes.build is None,
                 )
             if compiled and compiled["exit"] != 0:
                 result = compiled

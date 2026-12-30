@@ -492,8 +492,9 @@ def transfer(build, directory, expected):
     return f"KL_BUILD_{'RESTORED' if expected else 'SAVED'} {digest}"
 
 
-def compiler_targets(graph, suites):
-    """Use the same kernel, always-on checks and selected suites as the link step."""
+def compiler_targets(graph, inputs):
+    """Select only native compilation rules in the requested targets' dependency graph."""
+    required = set(shlex.split(inputs))
     targets = []
     for entry in graph.splitlines():
         path, _, rule = entry.rpartition(": ")
@@ -501,18 +502,14 @@ def compiler_targets(graph, suites):
             ("CXX_COMPILER__", "C_COMPILER__", "CUDA_COMPILER__")
         ) or not path.endswith(".o"):
             continue
-        if (
-            path.startswith("zmkernel/CMakeFiles/zmkernel.dir/")
-            or any(path.startswith(suite + "/CMakeFiles/") for suite in suites)
-            or any(f"/CMakeFiles/{target}.dir/" in path for target in CORE)
-        ):
+        if path in required:
             targets.append(path)
     if not targets:
         raise ValueError("No eligible object targets")
     return targets
 
 
-def compile_objects(mounts, suites):
+def compile_objects(mounts, suites, targets):
     """Build object targets under a pinned operator recipe, before linking or test discovery."""
     print("KL_COMPILING", time.time())
     configure_costs(BUILD, suites, HISTORY)
@@ -535,10 +532,11 @@ def compile_objects(mounts, suites):
     for key in ("LANG", "LANGUAGE", "LC_ALL", "LC_MESSAGES", "LC_CTYPE", "CCACHE_REMOTE_STORAGE"):
         os.environ.pop(key, None)
     graph = subprocess.check_output(["ninja", "-t", "targets", "all"], cwd=BUILD, text=True)
+    inputs = subprocess.check_output(["ninja", "-t", "inputs", *targets], cwd=BUILD, text=True)
     # These project targets have no generated-code or test-execution prerequisites.
     # Never invoke a link/discovery target while the exportable cache is writable.
-    targets = compiler_targets(graph, suites)
-    run(["ninja", *targets], BUILD, BUILD.parent / "compile.log", 100)
+    objects = compiler_targets(graph, inputs)
+    run(["ninja", *objects], BUILD, BUILD.parent / "compile.log", 100)
     print("KL_COMPILED", time.time())
     print("KL_COMPILER_READY")
 
@@ -757,7 +755,7 @@ def main():
         replay_failures(mounts, json.loads(Path("/tests/control.json").read_bytes()))
         return
     if phase == "compile":
-        compile_objects(mounts, suites)
+        compile_objects(mounts, suites, targets)
         return
     if phase == "shard":
         os.environ.update(OMP_NUM_THREADS="2", OMP_WAIT_POLICY="PASSIVE")
