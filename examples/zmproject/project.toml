@@ -87,6 +87,7 @@ cuda = "/usr/local/cuda"
 
 [projects.zm.pod_check]
 test_timings = true
+compare_failures = true
 parallel_review = true
 build_snapshot = true
 phased_review = true

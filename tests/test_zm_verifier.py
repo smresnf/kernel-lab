@@ -281,3 +281,53 @@ def test_all_core_cases_selected_and_new_cmake_registration_required():
         },
     }
     assert verifier["changed_registrations"](meta, {"test/CMakeLists.txt": [(11, 2)]}) == {"new-static"}
+
+
+@pytest.mark.parametrize("executable", ["/usr/bin/true", "/usr/bin/false"])
+def test_control_resolves_only_exact_baseline_registration(tmp_path, monkeypatch, executable, capsys):
+    replay = verifier["replay_failures"]
+    source = tmp_path / "work"
+    build = tmp_path / "out/build"
+    suite = "zmkernel/test/simple"
+    label = suite.replace("/", ".")
+    for root in (source, build):
+        (root / suite).mkdir(parents=True)
+    (source / suite / "CMakeLists.txt").touch()
+    (build / suite / "CTestTestfile.cmake").write_text(
+        'add_test("case 1" "/usr/bin/false")\n'
+        f'add_test("case [1]" "{executable}")\n'
+        'add_test("other" "/usr/bin/false")\n'
+    )
+    monkeypatch.setitem(replay.__globals__, "SOURCE", source)
+    monkeypatch.setitem(replay.__globals__, "BUILD", build)
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    recipe = tmp_path / "build.sh"
+    recipe.write_text('test "$1" = "zmkernel/test/simple/all"\n')
+    mounts = {"build": dict(target=str(recipe))}
+    if executable.endswith("true"):
+        replay(mounts, [(label, "case [1]")])
+    else:
+        with pytest.raises(SystemExit) as error:
+            replay(mounts, [(label, "case [1]")])
+        assert error.value.code == 101
+    assert "KL_CONTROL_COMPLETE" in capsys.readouterr().out.splitlines()
+    xml = (build.parent / f"ctest-{label}.xml").read_text()
+    assert 'name="case [1]"' in xml and 'name="case 1"' not in xml and 'name="other"' not in xml
+    for selection in [[("..", "wrong")], [(label, "missing")], [(label, "case [1]")] * 2]:
+        with pytest.raises(ValueError):
+            replay(mounts, selection)
+
+
+def test_prelink_selection_includes_always_on_tests_and_cuda_but_no_hooks():
+    graph = "\n".join(
+        [
+            "zmkernel/CMakeFiles/zmkernel.dir/src/gpu.cu.o: CUDA_COMPILER__kernel",
+            "zmkernel/test/diagnostic/CMakeFiles/diagnostic_detect_tests.dir/check.cpp.o: CXX_COMPILER__tests",
+            "zmkernel/test/simple/CMakeFiles/test.dir/sample.cpp.o: CXX_COMPILER__sample",
+            "zmkernel/test/other/CMakeFiles/ignore.dir/ignore.cpp.o: CXX_COMPILER__ignore",
+            "zmkernel/test/simple/CMakeFiles/test.dir/side_effect.o: CUSTOM_COMMAND",
+            "zmkernel/test/simple/CMakeFiles/test.dir/link.o: CXX_EXECUTABLE_LINKER__sample",
+        ]
+    )
+    selected = verifier["compiler_targets"](graph, ["zmkernel/test/simple"])
+    assert selected == [line.split(":")[0] for line in graph.splitlines()[:3]]

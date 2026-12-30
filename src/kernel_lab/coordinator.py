@@ -218,7 +218,7 @@ class Coordinator:
         pending, related = self.history_view()
         return dict(
             **self.previous,
-            recent_seconds=feedback.recent_seconds(feedback.rounds(r.data, r.lab.records)),
+            **feedback.decision_evidence(feedback.rounds(r.data, r.lab.records)),
             elapsed_seconds=max(0, int(time.time() - r.data["created"])),
             tokens=sum(u.get("input_tokens", 0) + u.get("output_tokens", 0) for u in usage),
             cached_input_tokens=sum(u.get("cached_input_tokens", 0) for u in usage),
@@ -574,7 +574,7 @@ remaining_seconds 是整轮共享的剩余秒数，null 表示用户没有设置
 有结果后根据证据继续派发、取舍或整合。用 integrate(tasks) 合并选定的已通过编号，再在同一回合用 verify(task) 提交整合结果的编号，按本次交付范围和用户明确要求重新独立验收。整体验收在后台进行，同一时间最多验一个组合，期间可以继续协调开发。遇到冲突或整体退回，可用 dispatch(goal,sources) 让开发者参考指定已通过的补丁交付协调后的完整改动，再整合验收。不要推送。无法达成时如实报告缺口。
 list 的 deliverable 列出本轮通过整体验收的整合编号。verify 不发布、不停止其他工作。只有调用 deliver(整合编号) 成功才会交付该精确版本并结束本轮，剩余工作会停止。未调用、超时或排空都不会自动发布。
 previous_conclusion 是上轮主 Agent 的结论。last_decision 是派发该版本时的判断，与本次 review 和 integration_rejections 对照。dispatch 和 retry 都可填 reason 和 stop_when，只供主 Agent 回顾，给开发者的建议另放 direction。
-repair_history 汇总同一开发任务跨轮的开发、单项验收及单来源整体验收投入。tokens 含缓存，noncached_tokens 为非缓存输入加输出。最近七次退回列出各人的原因摘要，inspect 最多看三十次。changes 按文件路径估算测试 tests 与其余改动 other，含文档，按各轮基线统计。只把报告当作证据。
+repair_history 汇总同一目标跨轮的开发、单项验收及单来源整体验收投入，包含明确换人重做的版本。tokens 含缓存，noncached_tokens 为非缓存输入加输出。最近七次退回列出各人的原因摘要，inspect 最多看三十次。changes 按文件路径估算测试 tests 与其余改动 other，含文档，按各轮基线统计。只把报告当作证据。
 交付决策 Skill
 {DELIVERY_SKILL}
 进度中 elapsed_seconds 是本轮已用秒数，tokens 含缓存输入，rework_count 是本轮返工次数，ready_seconds 是单项通过后等待的秒数。integration_rejections 表示该版本参与的整合曾退回，单项通过仍然有效。可先整合未受影响的部分再验收，其余保留在后续轮次。需要修复时用 retry 指定相关版本。

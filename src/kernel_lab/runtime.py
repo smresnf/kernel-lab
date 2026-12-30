@@ -18,6 +18,7 @@ from . import (
     check_cache,
     context,
     delivery,
+    failure_control,
     feedback,
     local_inputs,
     models,
@@ -1482,7 +1483,8 @@ test -z "$(git status --porcelain)" """,
             if row.get("samples"):
                 inputs["manifest"] = row["samples"]
             if (
-                team
+                check
+                and (team or check.compare_failures or check.compiler_inputs)
                 and row["checks"][-1]["base"] == 0
                 and not row["checks"][-1].get("baseline_timing_error")
             ):
@@ -1494,7 +1496,7 @@ test -z "$(git status --porcelain)" """,
             meta["test_lanes"] = lanes if numbered else []
             inputs["steps"] = self.check_steps
             inputs["suite_lanes"] = lanes if numbered else ()
-        return await verification.run(
+        result = await verification.run(
             self.lab.settings.development_settings(self.project),
             check,
             self.projection,
@@ -1511,6 +1513,49 @@ test -z "$(git status --porcelain)" """,
             on_start=on_start,
             **inputs,
         )
+
+        if (
+            check
+            and check.compare_failures
+            and inputs.get("origin")
+            and report_dir
+            and not self.draining
+            and (cases := failure_control.selection(result))
+        ):
+            # Release the failed builder and any pending reviewers. Reuse the
+            # controlled check's existing slot for the diagnostic, never a developer Pod.
+            if team:
+                await owner.aclose()
+            result["executor"]["released"] = now()
+            item = dict(id="control-0", role="control", index=0, queued=now(), state="waiting")
+
+            def capture(info):
+                self.check_pod(info)
+                item.update(state="running", executor=info)
+                row.setdefault("auxiliary", []).append(item)
+                self.save()
+
+            try:
+                await verification.compare_baseline(
+                    self.lab.settings.development_settings(self.project),
+                    check,
+                    self.projection,
+                    result,
+                    cases,
+                    report_dir / "baseline",
+                    inputs["origin"],
+                    ttl=self.remaining_seconds,
+                    on_start=capture,
+                    stopped=lambda: self.draining or bool(self.data.get("integration")),
+                )
+                item["state"] = "failed" if result["failure_control"].get("error") else "completed"
+            finally:
+                if "executor" in item:
+                    item["ended"] = item["executor"]["released"] = now()
+                    if item["state"] == "running":
+                        item["state"] = "interrupted"
+                    self.save()
+        return result
 
     async def verify_candidate(self, row, work, stack):
         row["checks"] = []
@@ -1569,7 +1614,7 @@ test -z "$(git status --porcelain)" """,
                 row.update(
                     verdict="uncertain" if check.get("incomplete") else "reject",
                     controlled_failure=True,
-                    answer=f"{failed}未通过，退出码 {check['candidate']}。{detail[-2000:]}",
+                    answer=f"{failed}未通过，退出码 {check['candidate']}。{failure_control.summary(result)}\n{detail[-2000:]}",
                     reproduction=cmd,
                 )
                 return
@@ -1742,7 +1787,7 @@ test -z "$(git status --porcelain)" """,
                         meta["executor"] = result["executor"]
                     if team:
                         if row.get("executor"):
-                            row["executor"]["released"] = now()
+                            row["executor"].setdefault("released", now())
                     elif keep is not None and result["exit"] == 0:
                         await keep.enter_async_context(stack.pop_all())
                     for key in (
@@ -1756,6 +1801,7 @@ test -z "$(git status --porcelain)" """,
                         "live_checks",
                         "results_sha256",
                         "comparisons",
+                        "failure_control",
                         "stages",
                         "scope",
                     ):

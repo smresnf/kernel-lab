@@ -492,6 +492,26 @@ def transfer(build, directory, expected):
     return f"KL_BUILD_{'RESTORED' if expected else 'SAVED'} {digest}"
 
 
+def compiler_targets(graph, suites):
+    """Use the same kernel, always-on checks and selected suites as the link step."""
+    targets = []
+    for entry in graph.splitlines():
+        path, _, rule = entry.rpartition(": ")
+        if not rule.startswith(
+            ("CXX_COMPILER__", "C_COMPILER__", "CUDA_COMPILER__")
+        ) or not path.endswith(".o"):
+            continue
+        if (
+            path.startswith("zmkernel/CMakeFiles/zmkernel.dir/")
+            or any(path.startswith(suite + "/CMakeFiles/") for suite in suites)
+            or any(f"/CMakeFiles/{target}.dir/" in path for target in CORE)
+        ):
+            targets.append(path)
+    if not targets:
+        raise ValueError("No eligible object targets")
+    return targets
+
+
 def compile_objects(mounts, suites):
     """Build object targets under a pinned operator recipe, before linking or test discovery."""
     print("KL_COMPILING", time.time())
@@ -517,17 +537,7 @@ def compile_objects(mounts, suites):
     graph = subprocess.check_output(["ninja", "-t", "targets", "all"], cwd=BUILD, text=True)
     # These project targets have no generated-code or test-execution prerequisites.
     # Never invoke a link/discovery target while the exportable cache is writable.
-    targets = []
-    for entry in graph.splitlines():
-        path, _, rule = entry.rpartition(": ")
-        if not rule.startswith("CXX_COMPILER__") or not path.endswith(".o"):
-            continue
-        if path.startswith("zmkernel/CMakeFiles/zmkernel.dir/") or any(
-            path.startswith(suite + "/CMakeFiles/") for suite in suites
-        ):
-            targets.append(path)
-    if not targets:
-        raise ValueError("No eligible object targets")
+    targets = compiler_targets(graph, suites)
     run(["ninja", *targets], BUILD, BUILD.parent / "compile.log", 100)
     print("KL_COMPILED", time.time())
     print("KL_COMPILER_READY")
@@ -680,6 +690,44 @@ def merge_partitions(parts, files, selected, report):
     return passed
 
 
+def replay_failures(mounts, selected):
+    """Resolve suite labels only against checked-in baseline directories. Never run candidate code."""
+    allowed = {
+        str(path.relative_to(SOURCE)).replace("/", "."): str(path.relative_to(SOURCE))
+        for path in [*SOURCE.glob("zmkernel/test/*"), SOURCE / "zmverifier/test"]
+        if path.is_dir() and not path.is_symlink() and (path / "CMakeLists.txt").is_file()
+    }
+    groups = {}
+    for label, name in selected:
+        if label not in allowed or name in groups.get(label, set()):
+            raise ValueError("Unknown or duplicate control case")
+        groups.setdefault(label, set()).add(name)
+    if not groups:
+        raise ValueError("No control cases")
+    os.environ.update(OMP_NUM_THREADS="2", OMP_WAIT_POLICY="PASSIVE")
+    targets = [allowed[label] + "/all" for label in groups]
+    run(["bash", mounts["build"]["target"], *targets], SOURCE, BUILD.parent / "build-test.log", 100)
+    failures = False
+    for label, names in groups.items():
+        directory = BUILD / allowed[label]
+        registered = json.loads(
+            subprocess.check_output(["ctest", "--show-only=json-v1"], cwd=directory)
+        )["tests"]
+        cases = [test["name"] for test in registered]
+        if len(cases) != len(set(cases)) or not names.issubset(cases) or coupled_tests(registered):
+            raise ValueError("Control needs unambiguous independent native tests")
+        log = BUILD.parent / ("ctest-" + label + ".log")
+        try:
+            execute_ctest(directory, cases, names, log, log.with_suffix(".xml"))
+        except SystemExit as exc:
+            if exc.code != 101:
+                raise
+            failures = True
+    print("KL_CONTROL_COMPLETE")
+    if failures:
+        raise SystemExit(101)
+
+
 def main():
     changes = json.loads(Path("/tests/changes.json").read_bytes())
     mode = os.environ.get("KL_TEST_SCOPE", "full")
@@ -705,6 +753,9 @@ def main():
     build_log = BUILD.parent / "build-test.log"
     receipt = None
     os.environ.pop("LC_CTYPE", None)
+    if phase == "control":
+        replay_failures(mounts, json.loads(Path("/tests/control.json").read_bytes()))
+        return
     if phase == "compile":
         compile_objects(mounts, suites)
         return

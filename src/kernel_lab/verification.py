@@ -19,11 +19,13 @@ from uuid import uuid4
 from . import (
     ccache,
     check_cache,
+    failure_control,
     feedback,
     local_inputs,
     node_ccache,
     pods,
     repo,
+    review_compiler,
     samples,
     sandbox,
     timings,
@@ -114,6 +116,54 @@ async def run_checks(
                 ):
                     snapshot["reuse_count"] = int(reuse[1])
     return dict(result, output="".join(output)[-sandbox.MAX_OUTPUT :], stages=receipts, **snapshot)
+
+
+async def save_compiler_cache(executor, pod, directory):
+    program = ccache.export(None, root="/out/compiler-cache", published="/tests/compiler.zip")
+    command = (
+        "set -o pipefail\npython3 -I -c " + shlex.quote(program) + f" | head -c {ccache.MAX_ARCHIVE + 1}"
+    )
+    data = await execute(executor, pod, command, 120, binary_limit=ccache.MAX_ARCHIVE)
+    return await asyncio.to_thread(ccache.publish_review, directory, data)
+
+
+async def precompile(executor, info, check, root, directory, main, candidate, scope, deadline):
+    """Publish only entries from the isolated object build, before link, discovery or tests."""
+    state = info["trusted_compiler"] = {}
+    seed = root / "compiler.zip"
+    try:
+        try:
+            state["loaded_bytes"] = await asyncio.to_thread(
+                review_compiler.import_cache, directory, root
+            )
+        except OSError as exc:
+            state["error"] = str(exc)[:180]
+        started = time.time()
+        result = await run_checks(
+            executor,
+            info["pod"],
+            check,
+            (("compile", "export KL_TEST_PHASE=compile\n" + main),),
+            candidate,
+            (),
+            scope,
+            None,
+            deadline=deadline,
+        )
+        step = result["stages"][0]
+        step.update(started=started, ended=time.time())
+        state.update(step)
+        if result["exit"] != 0:
+            return result
+        if "KL_COMPILER_READY" not in result["output"].splitlines():
+            raise ValueError("独立编译阶段没有完成回执")
+        try:
+            state["saved_entries"] = await save_compiler_cache(executor, info["pod"], directory)
+        except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
+            state["error"] = str(exc)[:180]
+        return result
+    finally:
+        seed.unlink(missing_ok=True)
 
 
 async def run_live_checks(
@@ -561,6 +611,7 @@ async def run(
     workspaces=None,
     steps=(),
     suite_lanes=(),
+    control_cases=(),
 ):
     """A team retains the staged inputs only. A solo reviewer keeps the checked Pod."""
     if team is not None and live is None:
@@ -593,6 +644,15 @@ async def run(
         revision = revision or base_sha
         if getattr(volumes, "revision", "") and volumes.revision != revision:
             raise RuntimeError("验收源码版本不符")
+        if control_cases:
+            if revision != base_sha or live or team or not check.compare_failures:
+                raise ValueError("失败对照只能使用独立基线")
+            manifest_path = root / "control.json"
+            data = json.dumps(control_cases).encode()
+            manifest_path.write_bytes(data)
+            manifest_path.chmod(0o444)
+            hashes["/tests/control.json"] = hashlib.sha256(data).hexdigest()
+            steps = (("control", "export KL_TEST_PHASE=control\n" + check.command),)
         workspace = None
         passed = None
         options = {}
@@ -671,21 +731,36 @@ async def run(
         deadline = time.monotonic() + check.seconds
         result = {}
         try:
-            if team and team.flow:
+            flow = team.flow if team else None
+            if flow:
                 team.prepare(settings, check, volumes, root, revision, base_sha, hashes)
-                result = await team.flow.controlled(
-                    team,
-                    live,
-                    projection,
-                    volumes,
-                    box,
-                    steps,
+                flow.permit()
+                await flow.start(live, team)
+            directory = None
+            if origin and check.compiler_inputs:
+                directory = await asyncio.to_thread(
+                    review_compiler.cache_scope, projection, check, volumes, origin["review"]
+                )
+            compiled = None
+            if directory:
+                if flow:
+                    flow.permit()
+                compiled = await precompile(
+                    executor,
+                    info,
+                    check,
+                    root,
+                    directory,
+                    check.command,
                     candidate,
-                    suite_lanes,
-                    workspace,
-                    compiler,
+                    scope,
                     deadline,
-                    report_dir,
+                )
+            if compiled and compiled["exit"] != 0:
+                result = compiled
+            elif flow:
+                result = await flow.controlled(
+                    team, box, steps, candidate, suite_lanes, workspace, compiler, deadline, report_dir
                 )
             else:
                 result = await run_checks(
@@ -701,13 +776,17 @@ async def run(
                     deadline=deadline,
                     compiler=bool(compiler),
                 )
+            if compiled and result is not compiled:
+                if flow:
+                    result["stages"] = compiled["stages"] + result["stages"]
+                result["output"] = (compiled["output"] + "\n" + result["output"])[-sandbox.MAX_OUTPUT :]
         finally:
             info["test_ended"] = round(time.time(), 3)
             if check.test_timings and report_dir:
                 await archive_timings(
                     box,
                     executor,
-                    timings.scope(projection, check) if scope == "full" else None,
+                    timings.scope(projection, check) if scope == "full" and not control_cases else None,
                     report_dir,
                     result,
                     passed,
@@ -716,6 +795,8 @@ async def run(
             result.update(exit=125, error="分阶段验收的测试证据不完整")
         result["executor"] = info
         result["scope"] = scope
+        if control_cases:
+            return result
         # Only the controlled command can populate its own revision. No live
         # test or reviewer has run in this Pod at this point.
         if compiler and result["exit"] == 0 and not result.get("timing_error"):
@@ -777,6 +858,56 @@ async def run(
                 await live.enter_async_context(stack.pop_all())
             return current
         return result
+
+
+async def compare_baseline(
+    settings,
+    check,
+    projection,
+    result,
+    cases,
+    directory,
+    origin,
+    *,
+    ttl=None,
+    on_start=None,
+    stopped=None,
+):
+    """The candidate's Pod is gone. Use only the original source, verifier and native case names."""
+    base = projection.revisions["baseline"]
+    try:
+        volumes = await asyncio.to_thread(projection.verification, projection.base, "baseline")
+        async with local_inputs.localize(settings.executor, projection, volumes) as frozen:
+
+            async def execute_control():
+                if stopped and stopped():
+                    raise RuntimeError("正在排空，跳过基线对照")
+                return await run(
+                    settings,
+                    check,
+                    projection,
+                    frozen,
+                    revision=base,
+                    ttl=ttl,
+                    report_dir=directory,
+                    on_start=on_start,
+                    control_cases=cases,
+                )
+
+            await failure_control.compare(
+                projection,
+                check,
+                frozen,
+                result,
+                cases,
+                origin,
+                directory,
+                execute_control,
+            )
+    except Exception as exc:
+        # A diagnostic error must not replace the failed candidate receipt.
+        control = result.setdefault("failure_control", dict(revision=base))
+        control["error"] = (str(exc) or type(exc).__name__)[:300]
 
 
 @asynccontextmanager

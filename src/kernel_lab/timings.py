@@ -8,6 +8,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from uuid import uuid4
 
+from . import failure_control
+
 REPORT = re.compile(r"(ctest|catch|comparison)-([a-zA-Z0-9_.-]{1,140})\.(xml|log)")
 PROGRESS = re.compile(
     r"^\s*\d+/\d+ Test\s+#\d+: (.+?)\s+\.+\s+\S+\s+(\d{1,7}(?:\.\d{1,9})?) sec\s*$", re.M
@@ -38,7 +40,7 @@ def history(folder):
     return costs
 
 
-def cases(data, kind, suite):
+def cases(data, kind, suite, failures=None):
     # Only read bounded UTF-8 reports. No DTD, custom entities or external resolution.
     text = data.decode()
     if "<!DOCTYPE" in text or "\0" in text:
@@ -48,7 +50,13 @@ def cases(data, kind, suite):
         name = case.attrib["name"]
         if kind == "ctest":
             seconds = float(case.get("time", "0"))
-            failed = case.find("failure") is not None or case.find("error") is not None
+            failed = (
+                case.find("failure") is not None
+                or case.find("error") is not None
+                or case.get("status") in ("fail", "failed", "error")
+            )
+            if failed and failures is not None and len(failures) < 33:
+                failures.append(dict(suite=suite, name=name, detail=failure_control.excerpt(case)))
             skipped = case.get("status") == "notrun" or case.find("skipped") is not None
         else:
             result = case.find("OverallResult").attrib
@@ -113,7 +121,10 @@ async def collect(files, manifest, destination, folder, result, *, passed=None):
                 raise ValueError("基线对照报告摘要不符")
             comparisons.extend(dict(report=name, **t) for t in cases(data, "catch", suite))
             continue
-        tests = list(cases(data, kind, suite))
+        failures = []
+        tests = list(cases(data, kind, suite, failures))
+        if failures:
+            result.setdefault("failures", []).extend(failures)
         rows.extend(tests)
         if kind == "ctest" and tests and all(r["status"] != "failed" for r in tests):
             pending[suite] = tests

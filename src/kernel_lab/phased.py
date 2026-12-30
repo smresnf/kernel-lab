@@ -3,84 +3,12 @@
 import asyncio
 import hashlib
 import json
-import os
 import re
 import shlex
 import time
 from contextlib import AsyncExitStack
 
-from . import ccache, check_cache, pods, repo, sandbox, timings, verification
-from .oci import ImageInputs
-
-
-def compiler_only(work, base, head, allowed):
-    """The operator declares inert compiler inputs. Hooks, modes, removals and links opt out."""
-    raw = repo.git(
-        work,
-        "diff",
-        "--raw",
-        "-z",
-        "--no-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        base,
-        head,
-        "--",
-        binary=True,
-    )
-    fields = raw.split(b"\0")[:-1]
-    return bool(fields) and all(
-        status.split()[0] in (b":100644", b":000000")
-        and status.split()[1] == b"100644"
-        and status.split()[-1] in (b"A", b"M")
-        and any(re.fullmatch(pattern, os.fsdecode(name)) for pattern in allowed)
-        for status, name in zip(fields[::2], fields[1::2], strict=True)
-    )
-
-
-def cache_scope(projection, check, volumes, label):
-    if (
-        not check.compiler_inputs
-        or not isinstance(volumes, ImageInputs)
-        or not volumes.build
-        or volumes.build.revision != volumes.baseline
-        or not check_cache.immutable_images(check, volumes)
-        or not compiler_only(
-            projection.sources[label], volumes.baseline, volumes.revision, check.compiler_inputs
-        )
-    ):
-        return None
-    # Never seed from developer, per-candidate or ordinary test caches. Only the
-    # pre-execution compiler phase can read or publish this bounded review archive.
-    recipe = [
-        str(projection.project.repo),
-        volumes.build.reference,
-        check.image,
-        check.command,
-        check.compiler_inputs,
-        hashlib.sha256(check.verifier.read_bytes()).hexdigest(),
-    ]
-    key = hashlib.sha256(json.dumps(recipe).encode()).hexdigest()
-    project = hashlib.sha256(os.fsencode(projection.project.repo.resolve())).hexdigest()
-    return projection.inputs.staging / "review-objects" / project / key
-
-
-def import_cache(directory, root):
-    with ccache.review_archive(directory):
-        src = directory / "entries.zip"
-        if src.is_file() and not src.is_symlink() and src.stat().st_size <= ccache.MAX_ARCHIVE:
-            os.link(src, root / "compiler.zip")
-            return (root / "compiler.zip").stat().st_size
-    return 0
-
-
-async def save_cache(executor, pod, directory):
-    program = ccache.export(None, root="/out/compiler-cache", published="/tests/compiler.zip")
-    command = (
-        "set -o pipefail\npython3 -I -c " + shlex.quote(program) + f" | head -c {ccache.MAX_ARCHIVE + 1}"
-    )
-    data = await verification.execute(executor, pod, command, 120, binary_limit=ccache.MAX_ARCHIVE)
-    return await asyncio.to_thread(ccache.publish_review, directory, data)
+from . import pods, sandbox, timings, verification
 
 
 def phase(name, command, **env):
@@ -90,6 +18,19 @@ def phase(name, command, **env):
         + "\n"
         + command
     )
+
+
+def partition_failures(data, output, index):
+    # The verifier supplies the suite label. Only the native XML identifies failures.
+    labels = re.findall(rf"^KL_PARTITION ([a-zA-Z0-9_./-]{{1,140}}) {index} ([0-9]+)$", output, re.M)
+    if len(labels) != 1:
+        raise ValueError("分片缺少明确的套件名")
+    suite, count = labels[0]
+    failures = []
+    rows = list(timings.cases(data, "ctest", suite.replace("/", "."), failures))
+    if len(rows) != int(count) or len(set(r["name"] for r in rows)) != len(rows):
+        raise ValueError("分片原生报告不完整")
+    return failures
 
 
 async def shards(team, builder, count, bundle, candidate, deadline, report_dir, command):
@@ -128,13 +69,23 @@ async def shards(team, builder, count, bundle, candidate, deadline, report_dir, 
             deadline=deadline,
         )
         step.update(exit=check["exit"], ended=time.time(), output=check["output"][-1500:])
-        if check["exit"] != 0:
+        failed = check["exit"] != 0
+        if failed and (check.get("timeout") or not team.check.compare_failures):
             return check
-        data = await verification.read(executor, info["pod"], "/out/partition.xml", timings.LIMIT)
+        try:
+            data = await verification.read(executor, info["pod"], "/out/partition.xml", timings.LIMIT)
+            if failed:
+                check["failures"] = partition_failures(data, check["output"], index)
+        except Exception as exc:
+            if not failed:
+                raise
+            step["report_error"] = (str(exc) or type(exc).__name__)[:200]
+            return check
         step.update(sha256=hashlib.sha256(data).hexdigest(), bytes=len(data))
         name = f"partition-{index}.xml"
-        (root / name).write_bytes(data)
-        (root / name).chmod(0o444)
+        if not failed:
+            (root / name).write_bytes(data)
+            (root / name).chmod(0o444)
         if report_dir:
             (report_dir / "shards").mkdir(parents=True, exist_ok=True)
             (report_dir / "shards" / name).write_bytes(data)
@@ -162,9 +113,11 @@ async def shards(team, builder, count, bundle, candidate, deadline, report_dir, 
         async with asyncio.TaskGroup() as group:
             tasks = [group.create_task(worker(i, info)) for i, info in enumerate([builder.info, *extra])]
         receipt.update(ended=time.time())
-        for task in tasks:
-            if task.result()["exit"] != 0:
-                return task.result()
+        failures = [t.result() for t in tasks if t.result()["exit"] != 0]
+        if failures:
+            return dict(
+                failures[0], failures=[case for check in failures for case in check.get("failures", [])]
+            )
         if len({s["uid"] for s in receipt["workers"]}) != count:
             raise ValueError("分片执行器不独立")
         return dict(
@@ -172,7 +125,7 @@ async def shards(team, builder, count, bundle, candidate, deadline, report_dir, 
         )
 
 
-async def run(team, box, steps, candidate, lanes, workspace, compiler, deadline, cache_dir, report_dir):
+async def run(team, box, steps, candidate, lanes, workspace, compiler, deadline, report_dir):
     check = team.check
     executor = team.settings.executor
     info = box.info
@@ -205,22 +158,6 @@ async def run(team, box, steps, candidate, lanes, workspace, compiler, deadline,
     def combined(result):
         return dict(result, stages=history, output="\n".join(output)[-sandbox.MAX_OUTPUT :])
 
-    if cache_dir:
-        state = info["trusted_compiler"] = {}
-        try:
-            state["loaded_bytes"] = await asyncio.to_thread(import_cache, cache_dir, team.root)
-        except OSError as exc:
-            state["error"] = str(exc)[:180]
-        compiled = await invoke("compile", phase("compile", main))
-        if compiled["exit"] != 0:
-            return combined(compiled)
-        if "KL_COMPILER_READY" not in compiled["output"].splitlines():
-            raise ValueError("独立编译阶段没有完成回执")
-        try:
-            state["saved_entries"] = await save_cache(executor, info["pod"], cache_dir)
-        except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
-            state["error"] = str(exc)[:180]
-        (team.root / "compiler.zip").unlink(missing_ok=True)
     built = await invoke("build", phase("build", main, KL_TEST_SHARDS=check.test_shards), building=True)
     if built["exit"] != 0:
         return combined(built)

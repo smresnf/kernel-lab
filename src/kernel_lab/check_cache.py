@@ -58,6 +58,7 @@ class Results:
         self.root = root
         self.locks = {}
         self.entries = OrderedDict()
+        self.controls = {}
         self.lock = threading.Lock()
 
     def producer(self, identity):

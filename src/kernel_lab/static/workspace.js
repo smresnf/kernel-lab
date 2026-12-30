@@ -271,7 +271,11 @@ function sandboxPane() {
   const rows = workspaces.flatMap((row) => [
     { row, actor: row, name: row.name + (row.peers ? " · 受控测试" : "") },
     ...(row.peers || []).map((actor, i) => ({ row, actor, name: row.name + " · 验收人 " + (i + 1) })),
-    ...auxiliaryPods(row).map((actor) => ({row,actor,name:row.name + (actor.role === "shard" ? " · 测试分片 " : " · 反例回放 ") + actor.index})),
+    ...auxiliaryPods(row).map((actor) => ({
+      row, actor,
+      name: row.name + (actor.role === "control" ? " · 基线对照" :
+        (actor.role === "shard" ? " · 测试分片 " : " · 反例回放 ") + actor.index),
+    })),
   ]);
   const { row, actor } =
     rows.find((x) => contextKey(x.row, x.actor) === workspace) ||
@@ -282,7 +286,7 @@ function sandboxPane() {
   const sel = contextKey(row, actor);
   const env = actor.executor;
   const jobs = row.commands.filter((c) => (actor === row ? !c.peer : c.peer === actor.id));
-  const isRemote = env || ["shard","probe"].includes(actor.role) || jobs.some((j) => ["pool", "pod", "verify"].includes(j.kind));
+  const isRemote = env || ["shard","probe","control"].includes(actor.role) || jobs.some((j) => ["pool", "pod", "verify"].includes(j.kind));
   const remote = jobs.filter((c) => c.kind === "pool").length;
   return `<label class="field">查看工作区<select id="workspaces" aria-label="查看工作区">
     ${rows

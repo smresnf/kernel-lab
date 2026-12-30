@@ -598,6 +598,10 @@ async function commandDetail(id) {
  ${kv("执行时间", mono(c.started ? ((c.ended || time()) - c.started).toFixed(2) + " s" : "—"))}
  ${c.ccache_entries != null ? kv("本次更新的 ccache 条目", mono(fmt(c.ccache_entries))) : ""}
  ${c.ccache_error ? kv("ccache 更新失败", esc(c.ccache_error)) : ""}
+ ${c.failure_control ? kv("同名用例基线对照", esc(c.failure_control.error ||
+   (c.failure_control.reused ? "复用 " + c.failure_control.origin.review + " · " : "") +
+   (c.failure_control.cases || []).map((t) => t.suite + " / " + t.name +
+     (t.status === "passed" ? " 通过" : " 失败")).join("，"))) : ""}
  ${testTimings(data)}
  <h3>命令</h3><pre>${esc(data.command || c.command)}</pre><h3>输出</h3><pre>${esc(c.error || data.output || "无输出")}</pre>`,
     true,

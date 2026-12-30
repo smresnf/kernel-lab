@@ -94,28 +94,11 @@ class Flow:
         return not self.stopping and await spare(stack, self.gates)
 
     async def controlled(
-        self,
-        team,
-        live,
-        projection,
-        volumes,
-        box,
-        steps,
-        candidate,
-        lanes,
-        workspace,
-        compiler,
-        deadline,
-        report_dir,
+        self, team, box, steps, candidate, lanes, workspace, compiler, deadline, report_dir
     ):
         self.permit()
-        await self.start(live, team)
-        # Only the pinned image and the current immutable checkout can authorize this step.
-        directory = await asyncio.to_thread(
-            phased.cache_scope, projection, team.check, volumes, self.row["id"]
-        )
         return await phased.run(
-            team, box, steps, candidate, lanes, workspace, compiler, deadline, directory, report_dir
+            team, box, steps, candidate, lanes, workspace, compiler, deadline, report_dir
         )
 
     async def start(self, live, team):

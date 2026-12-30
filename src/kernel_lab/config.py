@@ -46,6 +46,8 @@ class PodCheck(Strict):
     command: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=65536)]
     verifier: Path | None = None
     test_timings: bool = False
+    # Operator verifier can replay exact native cases on a clean baseline.
+    compare_failures: bool = False
     parallel_review: bool = False
     # Operator verifier can export a pre-test build for an identical integration.
     build_snapshot: bool = False
@@ -70,6 +72,8 @@ class PodCheck(Strict):
 
     @model_validator(mode="after")
     def source_mode(self):
+        if self.compare_failures and not (self.verifier and self.test_timings):
+            raise ValueError("失败对照需要受控脚本和逐项测试记录")
         if self.phased_review and not (self.verifier and self.test_timings and self.baseline_library):
             raise ValueError("分阶段验收需要受控脚本、逐项测试记录和候选库")
         if (self.test_shards > 1 or self.compiler_inputs) and not self.phased_review:

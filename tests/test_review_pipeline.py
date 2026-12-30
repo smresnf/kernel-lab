@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from kernel_lab import feedback, phased, repo, review_flow, review_probes, samples, verification
+from kernel_lab import feedback, repo, review_compiler, review_flow, review_probes, samples, verification
 from kernel_lab.config import PodCheck
 
 VERIFY = Path(__file__).parents[1] / "examples/zmproject/verify.py"
@@ -142,19 +142,19 @@ def test_only_declared_plain_compilation_inputs_can_contribute(tmp_path):
     path.write_text("modified")
     safe = commit()
     allow = [r"[a-z]+\.c"]
-    assert phased.compiler_only(tmp_path, start, safe, allow)
-    assert not phased.compiler_only(tmp_path, start, start, allow)
+    assert review_compiler.compiler_only(tmp_path, start, safe, allow)
+    assert not review_compiler.compiler_only(tmp_path, start, start, allow)
     assert list(review_probes.tree(tmp_path, safe)) == [b"ordinary.c"]
     path.chmod(0o755)
-    assert not phased.compiler_only(tmp_path, start, commit(), allow)
+    assert not review_compiler.compiler_only(tmp_path, start, commit(), allow)
     path.unlink()
     path.symlink_to("anywhere")
-    assert not phased.compiler_only(tmp_path, start, commit(), allow)
+    assert not review_compiler.compiler_only(tmp_path, start, commit(), allow)
     path.unlink()
-    assert not phased.compiler_only(tmp_path, start, commit(), allow)
+    assert not review_compiler.compiler_only(tmp_path, start, commit(), allow)
     path.write_text("next")
     (tmp_path / "configure").write_text("hook")
-    assert not phased.compiler_only(tmp_path, start, commit(), allow)
+    assert not review_compiler.compiler_only(tmp_path, start, commit(), allow)
 
 
 def test_history_cost_balancing_and_dependencies():
@@ -267,3 +267,16 @@ def test_three_native_ctest_partitions_match_single_execution(tmp_path):
         files.append((path, hashlib.sha256(path.read_bytes()).hexdigest()))
     passed = project["merge_partitions"](groups, files, set(cases), tmp_path / "merged.xml")
     assert passed == expected == set(cases) - {"optional"}
+
+
+def test_failed_shard_must_match_its_own_xml():
+    from kernel_lab import failure_control, phased
+
+    xml = b'<testsuite><testcase name="bad" status="fail"><failure message="actual 2"/></testcase></testsuite>'
+    for header in ("", "KL_PARTITION tests/math 1 1", "KL_PARTITION tests/math 2 5"):
+        with pytest.raises(ValueError):
+            phased.partition_failures(xml, header, 2)
+    failures = phased.partition_failures(xml, "KL_PARTITION tests/math 2 1", 2)
+    assert failures == [dict(suite="tests.math", name="bad", detail="actual 2")]
+    result = dict(exit=101, stages=[dict(name="shard/2", exit=101)], failures=failures)
+    assert failure_control.selection(result) == (("tests.math", "bad"),)

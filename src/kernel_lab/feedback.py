@@ -5,6 +5,7 @@ import json
 import re
 import time
 from contextlib import contextmanager
+from statistics import median
 
 
 def rounds(record, records):
@@ -50,11 +51,24 @@ def decided(review):
     )
 
 
+def design_roots(records):
+    """Follow explicit redesigns, never a shared file, integration or similar goal text."""
+    roots = {}
+    for record in reversed(records):
+        for dev in record["agents"]:
+            if dev["role"] == "dev":
+                key = dev.get("lane", dev["id"])
+                parent = dev.get("redesigned_from", {}).get("task")
+                roots.setdefault(key, roots.get(parent, key))
+                roots[dev["id"]] = roots[key]
+    return roots
+
+
 def carryover(rounds):
     """Latest durable work per lane, including tasks deferred for more than one round."""
     latest = {}
     records = list(rounds)
-    roots, versions, delivered = {}, {}, set()
+    roots, versions, delivered = design_roots(records), {}, set()
     for record in reversed(records):
         for item in record["agents"]:
             key = item["id"]
@@ -62,10 +76,6 @@ def carryover(rounds):
                 delivered.update(item["sources"])
             if item["role"] != "dev":
                 continue
-            lane = item.get("lane", key)
-            origin = item.get("redesigned_from", {}).get("task")
-            roots.setdefault(lane, roots.get(origin, lane))
-            roots[key] = roots[lane]
             versions[key] = item
     # Only goals explicitly included in the reviewed scope travel with a
     # delivery. Development sources alone are references to patch files.
@@ -195,6 +205,47 @@ def recent_seconds(rounds, limit=3):
     return times
 
 
+def decision_evidence(records):
+    """Costs describe observations only. Group native failures by exact case and original baseline."""
+    records = list(records)
+    times = recent_seconds(records)
+    estimates = {}
+    for name, stages in (
+        ("verify", ("integration", "integrated_review")),
+        ("repair_to_verify", ("dev", "review", "integration", "integrated_review")),
+    ):
+        if all(times[key] for key in stages):
+            estimates[name] = round(sum(median(times[key]) for key in stages))
+    cases = {}
+    for record in records:
+        for review in reversed(record["agents"]):
+            if review["role"] != "review" or not has_rejection(review):
+                continue
+            for command in review.get("commands", []):
+                control = command.get("failure_control")
+                if not control or control.get("error") or control.get("revision") != record.get("base"):
+                    continue
+                for case in control.get("cases", []):
+                    key = (record["base"], case["suite"], case["name"])
+                    entry = cases.setdefault(
+                        key,
+                        dict(
+                            base=record["base"],
+                            suite=case["suite"],
+                            name=case["name"][:240],
+                            reviews=[],
+                            baseline=[],
+                            seconds=0,
+                        ),
+                    )
+                    entry["reviews"].append(review["id"])
+                    if case["status"] not in entry["baseline"]:
+                        entry["baseline"].append(case["status"])
+                    if review.get("ended") and review.get("started"):
+                        entry["seconds"] += round(max(0, review["ended"] - review["started"]))
+    return dict(recent_seconds=times, estimated_seconds=estimates, failed_cases=list(cases.values())[:6])
+
+
 def last_plan(record, dev):
     """Read the lead's own decision for this version, including a first automatic repair."""
     for turn in reversed(record["agents"]):
@@ -214,10 +265,13 @@ def last_plan(record, dev):
 
 
 def repair_history(records, lane, *, details=False, measure=None):
-    """Summarize this lane only. Usage on a review row already includes its peers."""
+    """Include explicit alternative designs. Review usage already includes its peers."""
+    records = list(records)
+    roots = design_roots(records)
+    goal = roots.get(lane, lane)
     attempts = tokens = seconds = cached = 0
     rejected = []
-    for record in reversed(list(records)):
+    for record in reversed(records):
         versions = {}
         # Attribute a full rejection only when this is the sole source.
         single = {
@@ -229,7 +283,8 @@ def repair_history(records, lane, *, details=False, measure=None):
             if row["role"] not in ("dev", "review"):
                 continue
             source = single.get(row.get("candidate_of"))
-            if row.get("lane") != lane and source not in versions:
+            task = row.get("lane")
+            if roots.get(task, task) != goal and source not in versions:
                 continue
             if row["role"] == "dev":
                 versions[row["id"]] = row
@@ -249,6 +304,8 @@ def repair_history(records, lane, *, details=False, measure=None):
                     stat=(dev.get("candidate") or {}).get("stat"),
                     reasons=[" ".join(text.split())[:100] for text in reasons],
                 )
+                if paths := (dev.get("candidate") or {}).get("files"):
+                    entry["files"] = [path[:180] for path in paths[:8]]
                 if source:
                     entry["integration"] = row["candidate_of"]
                 rejected.append((record, dev, entry))
