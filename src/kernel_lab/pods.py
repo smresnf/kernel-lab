@@ -24,6 +24,29 @@ LEASE = timedelta(minutes=30)
 RENEW_SECONDS = LEASE.total_seconds() / 3
 
 
+class Unavailable(ConnectionError):
+    """Temporary sandbox transport or readiness failure."""
+
+
+async def connect(operation, *args, **kwargs):
+    from opensandbox.exceptions.sandbox import (
+        SandboxConnectionException,
+        SandboxReadyTimeoutException,
+        SandboxTimeoutException,
+        SandboxUnhealthyException,
+    )
+
+    try:
+        return await operation(*args, **kwargs)
+    except (
+        SandboxConnectionException,
+        SandboxReadyTimeoutException,
+        SandboxTimeoutException,
+        SandboxUnhealthyException,
+    ) as exc:
+        raise Unavailable(str(exc)) from exc
+
+
 class ForwardLost(RuntimeError):
     """An unavailable port forward is distinct from an agent or provider failure."""
 
@@ -225,7 +248,7 @@ async def services(executor, box, info):
 
     async with AsyncExitStack() as stack:
         url, _ = await stack.enter_async_context(tunnel(executor, info["pod"], DEFAULT_EXECD_PORT))
-        address = (await box.get_endpoint(DEFAULT_EXECD_PORT)).model_copy(
+        address = (await connect(box.get_endpoint, DEFAULT_EXECD_PORT)).model_copy(
             update={"endpoint": url.removeprefix("ws://")}
         )
         # Direct mode does not send the lifecycle API key to execd.
@@ -234,9 +257,12 @@ async def services(executor, box, info):
         factory = AdapterFactory(box.connection_config)
         health = factory.create_health_service(address)
         stack.push_async_callback(health.aclose)
-        async with asyncio.timeout(10):
-            if not await health.ping(box.id):
-                raise RuntimeError("OpenSandbox 执行器未就绪")
+        try:
+            async with asyncio.timeout(10):
+                if not await connect(health.ping, box.id):
+                    raise Unavailable("OpenSandbox 执行器未就绪")
+        except TimeoutError as exc:
+            raise Unavailable("OpenSandbox 执行器就绪超时") from exc
         commands = factory.create_command_service(address)
         stack.push_async_callback(commands.aclose)
         files = factory.create_filesystem_service(address)
@@ -278,7 +304,8 @@ async def allocate(settings, seconds, volumes=(), *, role="developer", workspace
         volumes = volumes.shared
     private = workspace.volumes(role) if workspace else []
     renew = seconds is None or seconds + 120 > LEASE.total_seconds()
-    box = await Sandbox.create(
+    box = await connect(
+        Sandbox.create,
         settings.executor.image,
         env={"CCACHE_REMOTE_STORAGE": node_ccache.STORAGE} if compiler and role == "developer" else None,
         volumes=[Volume(**v) for v in (*private, *volumes)],

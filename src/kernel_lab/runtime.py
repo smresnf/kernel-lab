@@ -63,7 +63,7 @@ def finish_record(record, state):
         state = "completed"
     record.update(state=state, ended=record.get("ended") or now())
     for row in record["agents"]:
-        for item in [row, *row.get("peers", []), *row["commands"]]:
+        for item in [row, *row.get("peers", []), *row.get("auxiliary", []), *row["commands"]]:
             if item["state"] in PENDING:
                 item.update(
                     state="skipped" if item["state"] == "waiting" else "interrupted", ended=now()
@@ -73,15 +73,18 @@ def finish_record(record, state):
 def receipt(row):
     executor = row.get("executor")
     busy = sum(c["state"] == "running" for c in row["commands"])
-    if executor or row.get("peers"):
+    if executor or row.get("peers") or row.get("auxiliary"):
         busy = int(bool(executor) and row["state"] == "running" and not executor.get("released"))
         busy += sum(
             bool(p.get("executor")) and not p["executor"].get("released")
-            for p in row.get("peers", [])
+            for p in [*row.get("peers", []), *row.get("auxiliary", [])]
             if p["state"] == "running"
         )
     return {
         "busy": busy,
+        "pending_pods": sum(
+            p["state"] == "waiting" for p in [*row.get("peers", []), *row.get("auxiliary", [])]
+        ),
         "id": row["id"],
         "sha": row.get("sha"),
         "name": row["name"],
@@ -569,7 +572,9 @@ class Run:
                 async with asyncio.TaskGroup() as group:
                     for dev in self.candidates:
                         lane = dev.get("lane", dev["id"])
-                        self.history[lane] = self.read_history(dev)
+                        self.history[lane] = (
+                            [] if self.data["replay"].get("blind") else self.read_history(dev)
+                        )
                         row = self.new("review", int(lane[1:]), dev["id"], dev.get("attempt", 1))
                         group.create_task(self.run_one(row))
             elif not self.draining:
@@ -700,9 +705,11 @@ class Run:
                 row["sources_run"] = dev.get("sources_run", origin.name)
             if dev.get("candidate"):
                 parent = original
-            elif not previous:
+            elif not previous and not feedback.fresh_start(dev):
                 parent = self.parents[dev["id"]]
-            if previous and not previous["settings"].get("persistent_threads"):
+            if feedback.fresh_start(dev):
+                row["restarted_from"] = dev["id"]
+            elif previous and not previous["settings"].get("persistent_threads"):
                 if self.coordinator:
                     raise ValueError("原开发线程没有持久化，不能恢复")
                 row.update(recovered_from=dev["thread"], previous_report=dev["answer"])
@@ -897,13 +904,17 @@ class Run:
             raise
         except TimeoutError:
             row.update(state="timeout", error="操作超时")
-        except pods.ForwardLost as exc:
+        except (pods.ForwardLost, ConnectionError) as exc:
             row.update(state="interrupted", error=self.error(exc))
-            if row["role"] == "dev" and row["attempt"] == 1:
+            if row["role"] == "dev" and not row.get("candidate"):
                 try:
-                    appserver.thread_file(self.directory / "threads", row["thread"])
+                    if self.project.pod_development or isinstance(exc, pods.ForwardLost):
+                        appserver.thread_file(self.directory / "threads", row["thread"])
+                    elif not row.get("thread"):
+                        raise ValueError("尚未建立线程")
                 except (KeyError, OSError, ValueError):
-                    row["redispatchable"] = True
+                    if not row.get("resume"):
+                        row["redispatchable"] = True
         except Exception as exc:
             row.update(state="failed", error=self.error(exc))
         finally:
@@ -1156,15 +1167,29 @@ test -z "$(git status --porcelain)" """,
 
     async def review(self, row):
         if self.project.pod_development and not self.data["replay"]:
-            async with self.verification:
-                await asyncio.to_thread(repo.verify_inputs, self.base, self.mounts)
+            started = time.monotonic()
+            if self.projection and self.projection.fixed_dependencies:
+                # This path consumes Git objects and the pinned read-only dependency
+                # image. No data from the host's mutable submodule or LFS paths is used.
+                row["input_check"] = dict(
+                    source="oci", image=self.projection.inputs.image_inputs.base, lfs_bytes=0
+                )
+            else:
+                async with self.verification:
+                    count = await asyncio.to_thread(repo.verify_inputs, self.base, self.mounts)
+                row["input_check"] = dict(source="host", lfs_bytes=count)
+            row["input_check"]["seconds"] = time.monotonic() - started
         candidate = next(a["candidate"] for a in self.candidates if a["id"] == row["candidate_of"])
         row["sha"] = candidate["sha"]
         origin = self.source / row["candidate_of"] / "work"
         if repo.revision(origin) != row["sha"] or repo.revision(self.base) != row["base"]:
             raise RuntimeError("源码提交与记录不一致")
         original = self.lab.records[self.data["replay"]["run"]] if self.data["replay"] else self.data
-        if (source := reviews.single_source(original, row)) and source.get("feedback"):
+        if (
+            not (self.data.get("replay") or {}).get("blind")
+            and (source := reviews.single_source(original, row))
+            and source.get("feedback")
+        ):
             # The integration has its own lane. Restore the exact candidate's
             # verified counterexamples for both the full check and its reviewers.
             self.history[row["lane"]] = await asyncio.to_thread(self.read_history, source)
@@ -1182,11 +1207,17 @@ test -z "$(git status --porcelain)" """,
                 if command["state"] in PENDING:
                     command.update(state="interrupted", ended=now())
             # Reviewers only ever see this disposable checkout read-only. Evidence lives in /out.
+            paths = [work]
             if self.projection:
-                staged = self.projection.root / row["id"]
-                if staged.exists():
-                    await asyncio.to_thread(shutil.rmtree, staged)
-            await asyncio.to_thread(shutil.rmtree, work)
+                paths.insert(0, self.projection.root / row["id"])
+            for path in paths:
+                try:
+                    await asyncio.to_thread(shutil.rmtree, path)
+                except FileNotFoundError:
+                    if path.exists():
+                        row.setdefault("cleanup_errors", []).append(f"{path.name} 清理不完整")
+                except OSError as exc:
+                    row.setdefault("cleanup_errors", []).append(self.error(exc))
 
     async def baseline(self, row, name, cmd, kind):
         # An optional suite can choose different probes using LAB_CANDIDATE.
@@ -1304,7 +1335,7 @@ test -z "$(git status --porcelain)" """,
 
     def check_pod(self, info):
         for row in self.data["agents"]:
-            for actor in (row, *row.get("peers", [])):
+            for actor in (row, *row.get("peers", []), *row.get("auxiliary", [])):
                 if actor.get("executor", {}).get("uid") == info["uid"]:
                     raise RuntimeError("多个会话分配到了同一个 Pod")
 
@@ -1341,7 +1372,10 @@ test -z "$(git status --porcelain)" """,
                         member.update(state="skipped", answer="正在排空")
                         return
                     member.update(state="running", started=now())
-                    async with team.member(self.remaining_seconds, started):
+                    reader = (
+                        result.reader(member["index"]) if isinstance(result, review_flow.Flow) else team
+                    )
+                    async with reader.member(self.remaining_seconds, started):
                         if self.draining:
                             member.update(state="skipped", answer="正在排空")
                             return
@@ -1353,6 +1387,11 @@ test -z "$(git status --porcelain)" """,
                             raise ValueError("验收结论格式不完整")
                         commands = [c for c in row["commands"] if c.get("peer") == member["id"]]
                         if isinstance(result, review_flow.Flow):
+                            if verdict == "pass" and not reviews.measured(row, member):
+                                verdict = "uncertain"
+                                report["summary"] = (
+                                    "未取得本人独立探针的成功执行记录。" + report["summary"]
+                                )
                             first = member["phases"][1]["first_command"]
                             commands = [c for c in commands if c["id"] >= first]
                         if not commands or (
@@ -1368,6 +1407,8 @@ test -z "$(git status --porcelain)" """,
                             answer=report["summary"],
                             reproduction=report["reproduction"],
                         )
+            except review_flow.Draining:
+                member.update(state="interrupted", answer="正在排空")
             except asyncio.CancelledError:
                 member.update(state="interrupted", answer="验收中断")
                 raise
@@ -1527,6 +1568,7 @@ test -z "$(git status --porcelain)" """,
                     cmd = self.project.pod_check.live_checks[name]
                 row.update(
                     verdict="uncertain" if check.get("incomplete") else "reject",
+                    controlled_failure=True,
                     answer=f"{failed}未通过，退出码 {check['candidate']}。{detail[-2000:]}",
                     reproduction=cmd,
                 )

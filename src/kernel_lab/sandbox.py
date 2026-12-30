@@ -38,6 +38,19 @@ async def capture(stream, limit=MAX_OUTPUT):
     return ("[输出仅保留末尾]\n" if size > limit else "") + chunks.decode(errors="replace")
 
 
+async def capture_log(stream, limit):
+    """Bound memory while retaining the initial context, the last diagnostics and exact size."""
+    head, tail, total = bytearray(), bytearray(), 0
+    while block := await stream.read(65536):
+        total += len(block)
+        take = min(len(block), limit // 2 - len(head))
+        head.extend(block[:take])
+        tail.extend(block[take:])
+        del tail[: max(0, len(head) + len(tail) - limit)]
+    marker = f"\n[中间省略 {total - limit} 字节]\n".encode() if total > limit else b""
+    return (head + marker + tail).decode(errors="replace"), total
+
+
 @dataclass
 class Work:
     source: Path

@@ -11,11 +11,13 @@ def previous(record, records, row):
     """Only completed earlier integrations in this round or this replay series."""
     replay = record.get("replay")
     if replay:
+        if replay.get("blind"):
+            return None
         origin = replay["run"]
         rounds = [
             r
             for r in records.values()
-            if (r.get("replay") or {}).get("run") == origin
+            if ((r.get("replay") or {}).get("run") == origin or r.get("id") == origin)
             and r.get("state") == "completed"
             and r.get("ended", float("inf")) <= row["started"]
         ]
@@ -31,15 +33,23 @@ def previous(record, records, row):
                 or old.get("role") != "review"
                 or old["state"] != "completed"
                 or old.get("ended", float("inf")) > row["started"]
-                or old["sha"] == row["sha"]
                 or not old.get("peers")
             ):
                 continue
             common = set(row["source_lanes"]).intersection(old.get("source_lanes", ()))
             if common:
-                choices.append((len(common), old["ended"], r, old))
+                # Prefer exact revisions with the widest archived counterexample coverage.
+                # Scores select inputs only. No prior judgment is sent to a reviewer.
+                exact = old["sha"] == row["sha"]
+                archived = sum(
+                    p.get("verdict") == "reject" and bool(p.get("archive", {}).get("files"))
+                    for p in old["peers"]
+                )
+                usable = any(p.get("archive", {}).get("files") for p in old["peers"])
+                rank = (usable, exact, len(common), archived if exact else 0, old["ended"])
+                choices.append((rank, r, old))
     if choices:
-        _, _, run, old = max(choices, key=lambda v: v[:2])
+        _, run, old = max(choices, key=lambda v: v[0])
         return run, old
     return None
 

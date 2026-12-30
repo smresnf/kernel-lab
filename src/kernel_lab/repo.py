@@ -113,6 +113,7 @@ def prepare(repo: Path, dest: Path, sha: str, *, source=None):
 
 
 def verify_inputs(base, mounts):
+    checked_bytes = 0
     if git(base, "status", "--porcelain", "--ignored", "--untracked-files=all"):
         raise RuntimeError("保存的验收基线已被修改")
     for rel, name in mounts.items():
@@ -127,6 +128,8 @@ def verify_inputs(base, mounts):
             with path.open("rb") as stream:
                 if hashlib.file_digest(stream, "sha256").hexdigest() != key:
                     raise RuntimeError(f"LFS 文件发生变动 {rel}")
+                checked_bytes += stream.tell()
+    return checked_bytes
 
 
 def branch(base: Path, dest: Path):

@@ -28,6 +28,28 @@ def rejected_integrations(record):
     return by_source
 
 
+def fresh_start(dev):
+    """A lead may explicitly resubmit a failed connection, never a provider refusal."""
+    if dev.get("candidate") or dev.get("resume"):
+        return False
+    if "redispatchable" in dev:
+        return dev["redispatchable"]
+    # Old OpenSandbox records serialized the SDK connection error without its type.
+    return (
+        dev.get("state") == "failed"
+        and not dev.get("thread")
+        and not dev.get("commands")
+        and not dev.get("executor")
+        and (dev.get("error") or "").startswith("Network connectivity error: ")
+    )
+
+
+def decided(review):
+    return has_rejection(review) or bool(
+        review and review["state"] == "completed" and review.get("verdict") == "pass"
+    )
+
+
 def carryover(rounds):
     """Latest durable work per lane, including tasks deferred for more than one round."""
     latest = {}
@@ -62,11 +84,12 @@ def carryover(rounds):
             # Later incomplete attempts must not hide the last committed version.
             interrupted = (
                 dev["state"] in {"interrupted", "timeout"}
-                and dev.get("attempt", 1) == 1
+                and (dev.get("attempt", 1) == 1 or dev.get("restarted_from"))
                 and dev.get("thread")
                 and not dev.get("redispatchable")
             )
-            if not committed and not interrupted:
+            unstarted = fresh_start(dev) and not dev.get("redesigned_from") and not dev.get("thread")
+            if not committed and not interrupted and not unstarted:
                 continue
             latest.setdefault(dev.get("lane", dev["id"]), (record, dev, reviews.get(dev["id"])))
     # A single pass is evidence for a candidate, never a delivery receipt.
@@ -496,7 +519,20 @@ def evidence(directory, review):
             else cmd.get("error", "")
         )
         failures.append(f"{cmd['label']} exit={cmd.get('exit')}\n{detail[-3000:]}")
-    if review.get("peers"):
+    if review.get("controlled_failure") or (review.get("pipeline", {}).get("aborted") and failures):
+        details = dict(
+            summary=review.get("answer", "")[:6000], reproduction=review.get("reproduction", "")[:8000]
+        )
+        rejected = [
+            p
+            for p in review.get("peers", [])
+            if p.get("state") == "completed" and p["verdict"] == "reject"
+        ]
+        if rejected:
+            extra = combine(rejected, bounded=True)
+            for key in ("summary", "reproduction"):
+                details[key] += "\n" + extra[key]
+    elif review.get("peers"):
         details = combine(review["peers"], bounded=True)
     else:
         details = dict(

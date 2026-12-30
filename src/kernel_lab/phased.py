@@ -9,7 +9,7 @@ import shlex
 import time
 from contextlib import AsyncExitStack
 
-from . import ccache, check_cache, repo, sandbox, timings, verification
+from . import ccache, check_cache, pods, repo, sandbox, timings, verification
 from .oci import ImageInputs
 
 
@@ -61,15 +61,16 @@ def cache_scope(projection, check, volumes, label):
         hashlib.sha256(check.verifier.read_bytes()).hexdigest(),
     ]
     key = hashlib.sha256(json.dumps(recipe).encode()).hexdigest()
-    return projection.inputs.staging / "review-objects" / key
+    project = hashlib.sha256(os.fsencode(projection.project.repo.resolve())).hexdigest()
+    return projection.inputs.staging / "review-objects" / project / key
 
 
 def import_cache(directory, root):
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    src = directory / "entries.zip"
-    if src.is_file() and not src.is_symlink() and src.stat().st_size <= ccache.MAX_ARCHIVE:
-        os.link(src, root / "compiler.zip")
-        return (root / "compiler.zip").stat().st_size
+    with ccache.review_archive(directory):
+        src = directory / "entries.zip"
+        if src.is_file() and not src.is_symlink() and src.stat().st_size <= ccache.MAX_ARCHIVE:
+            os.link(src, root / "compiler.zip")
+            return (root / "compiler.zip").stat().st_size
     return 0
 
 
@@ -79,7 +80,7 @@ async def save_cache(executor, pod, directory):
         "set -o pipefail\npython3 -I -c " + shlex.quote(program) + f" | head -c {ccache.MAX_ARCHIVE + 1}"
     )
     data = await verification.execute(executor, pod, command, 120, binary_limit=ccache.MAX_ARCHIVE)
-    return await asyncio.to_thread(ccache.publish, directory, data)
+    return await asyncio.to_thread(ccache.publish_review, directory, data)
 
 
 def phase(name, command, **env):
@@ -103,6 +104,7 @@ async def shards(team, builder, count, bundle, candidate, deadline, report_dir, 
     receipt = builder.info["shards"] = dict(bundle=archived, started=time.time(), workers=[])
 
     async def worker(index, info):
+        team.flow.permit()
         step = dict(
             index=index, pod=info["pod"], uid=info["uid"], node=info["node"], started=time.time()
         )
@@ -145,16 +147,18 @@ async def shards(team, builder, count, bundle, candidate, deadline, report_dir, 
                 return None
         try:
             async with asyncio.timeout(min(90, max(1, deadline - time.monotonic()))):
-                extra = [
-                    await pool.enter_async_context(
-                        team.member(team.flow.run.remaining_seconds, team.flow.register)
+                extra = []
+                for index in range(1, count):
+                    extra.append(
+                        await pool.enter_async_context(
+                            team.flow.worker(team, team.flow.run.remaining_seconds, "shard", index)
+                        )
                     )
-                    for _ in range(1, count)
-                ]
-        except (RuntimeError, OSError, TimeoutError) as exc:
+        except (pods.ForwardLost, ConnectionError, TimeoutError) as exc:
             # No test has started. Keep the original complete selection on the builder.
             receipt.update(fallback=str(exc)[:300] or type(exc).__name__)
             return None
+        team.flow.permit()
         async with asyncio.TaskGroup() as group:
             tasks = [group.create_task(worker(i, info)) for i, info in enumerate([builder.info, *extra])]
         receipt.update(ended=time.time())
@@ -178,6 +182,7 @@ async def run(team, box, steps, candidate, lanes, workspace, compiler, deadline,
     main = stages[0][1]
 
     async def invoke(name, command, *, building=False, extra=()):
+        team.flow.permit()
         started = time.time()
         val = await verification.run_checks(
             executor,
@@ -255,7 +260,7 @@ async def run(team, box, steps, candidate, lanes, workspace, compiler, deadline,
         extra=stages[1:],
     )
     if final["exit"] == 0:
-        if "KL_TESTS_COMPLETE" not in final["output"].splitlines():
+        if not final.get("tests_complete"):
             raise ValueError("分阶段验收缺少最终受控回执")
         await verification.checked(
             executor,

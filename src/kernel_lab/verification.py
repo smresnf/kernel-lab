@@ -107,6 +107,8 @@ async def run_checks(
                 # Later suites may fill the log buffer. Only the builder emits this receipt.
                 snapshot["build_snapshot"] = snapshot_receipt(workspace, build_key, result["output"])
             if name == "main":
+                if "KL_TESTS_COMPLETE" in result["output"].splitlines():
+                    snapshot["tests_complete"] = True
                 if reuse := re.search(
                     r"^KL_REUSED_TESTS ([1-9][0-9]*)$", result["output"], re.MULTILINE
                 ):
@@ -264,7 +266,7 @@ def exec_args(executor, pod, command):
     )
 
 
-async def execute(executor, pod, command, seconds=60, *, binary_limit=0):
+async def execute(executor, pod, command, seconds=60, *, binary_limit=0, log_limit=0):
     proc = await asyncio.create_subprocess_exec(
         *exec_args(executor, pod, command),
         start_new_session=True,
@@ -279,10 +281,27 @@ async def execute(executor, pod, command, seconds=60, *, binary_limit=0):
                 if proc.returncode or len(data) > binary_limit:
                     raise RuntimeError(f"Pod 产物读取失败或超限 {error[-300:]!r}")
                 return data
-            out, error = await asyncio.gather(sandbox.capture(proc.stdout), sandbox.capture(proc.stderr))
+            if log_limit:
+                (out, out_size), (error, err_size) = await asyncio.gather(
+                    sandbox.capture_log(proc.stdout, log_limit),
+                    sandbox.capture_log(proc.stderr, log_limit),
+                )
+            else:
+                out, error = await asyncio.gather(
+                    sandbox.capture(proc.stdout), sandbox.capture(proc.stderr)
+                )
             code = await proc.wait()
             if code and f"command terminated with exit code {code}" not in error:
                 raise RuntimeError(f"Pod 执行连接中断 {error[-400:]}")
+            if log_limit:
+                return dict(
+                    exit=code,
+                    output=out + ("\n[stderr]\n" + error if error else ""),
+                    timeout=False,
+                    truncated=out_size > log_limit or err_size > log_limit,
+                    stdout_bytes=out_size,
+                    stderr_bytes=err_size,
+                )
             return dict(exit=code, output=(out + error)[-sandbox.MAX_OUTPUT :], timeout=False)
     finally:
         await sandbox.terminate(proc)
@@ -594,11 +613,18 @@ async def run(
                     data, result = cached
                     team.stage_result(settings, check, volumes, root, result, data, hashes=hashes)
                     await producers.aclose()
+                    if team.flow:
+                        await team.flow.start(live, team)
+                        team.flow.library(team.root, result["artifact"])
                     if not check.live_checks:
                         return result
                     # Only live tests need a Pod. The ordinary result and exported
                     # library are already staged in this submission's private root.
+                    if team.flow:
+                        team.flow.permit()
                     async with team.member(ttl, on_start, live_only=True) as info:
+                        if team.flow:
+                            team.flow.permit()
                         return await run_live_checks(
                             executor, info, check, candidate, result, team, report_dir
                         )
@@ -617,6 +643,8 @@ async def run(
         if isinstance(volumes, ImageInputs) and (not check or (workspace and workspace.prior)):
             volumes = replace(volumes, build=None, compiler=None)
         compiler = volumes.compiler if isinstance(volumes, ImageInputs) else None
+        if team and team.flow:
+            team.flow.permit()
         try:
             box = await stack.enter_async_context(
                 pods.allocate(settings, ttl, volumes, role="review", **options)
@@ -734,6 +762,8 @@ async def run(
             # Freeze the ordinary evidence before a live failure can affect the answer.
             current = result
             if check.live_checks:
+                if team and team.flow:
+                    team.flow.permit()
                 current = await run_live_checks(
                     executor, info, check, candidate, result, team, report_dir, deadline=deadline
                 )

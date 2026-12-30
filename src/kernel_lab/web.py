@@ -48,6 +48,7 @@ class Continuation(Strict):
 
 class Replay(Strict):
     request_id: UUID
+    blind: bool = False
     role_models: models.Choices | None = None
     agent: str = Field(pattern=r"^(delivery|d[1-9][0-9]*(v[1-9][0-9]*)?)$")
     minutes: Minutes | None = None
@@ -397,7 +398,10 @@ def create_app(settings, root, **options):
                 )
             )
         )
-        return app.state.lab.start(spec, {"run": run, "agent": payload.agent})
+        source = {"run": run, "agent": payload.agent}
+        if payload.blind:
+            source["blind"] = True
+        return app.state.lab.start(spec, source)
 
     @app.get("/api/runs/{run}/{agent}/context")
     def agent_context(run: str, agent: str, peer: str | None = None):
@@ -416,6 +420,22 @@ def create_app(settings, root, **options):
             samples.encode(manifest),
             media_type="application/json",
             headers={"Content-Disposition": 'attachment; filename="samples.json"'},
+        )
+
+    @app.get("/api/runs/{run}/{agent}/replays/{index}")
+    def replay_log(run: str, agent: str, index: int):
+        row = find_agent(run, agent)
+        entry = next((e for e in row.get("probe_replays", []) if e["index"] == index), {})
+        path = root / run / agent / f"probe-p{index}.log"
+        if not entry.get("log_sha256") or not context.regular(path.absolute()):
+            raise HTTPException(404, "没有该回放日志")
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != entry["log_sha256"]:
+            raise HTTPException(409, "回放日志与回执不符")
+        return Response(
+            data,
+            media_type="text/plain",
+            headers={"Content-Disposition": f'attachment; filename="probe-p{index}.log"'},
         )
 
     @app.get("/api/runs/{run}/{agent}/probes/{name}")

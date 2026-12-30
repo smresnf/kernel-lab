@@ -24,21 +24,49 @@ function checkSource(c) {
   const checks = live.stages.map((s) => s.name + " 退出 " + s.exit).join(" · ");
   return original + kv("本次实时测试", mono(checks + " · " + live.seconds + " s")) + kv("实时测试 Pod", mono(live.pod));
 }
+function auxiliaryPods(row) {
+  if (row.auxiliary) return row.auxiliary;
+  // Older records have task times only. Partition zero is the builder.
+  const children = [];
+  for (const item of row.probe_replays || []) {
+    if (item.executor) children.push({...item, id: "probe-" + item.index, role: "probe"});
+  }
+  for (const item of row.executor?.shards?.workers || []) {
+    if (item.index) children.push({id: "shard-" + item.index, role: "shard", index: item.index,
+      executor: {...item, created: item.started}, ended: item.ended, exit: item.exit});
+  }
+  return children.map((a) => ({...a, state:a.ended ? (a.error ? "failed":"completed") : "running"}));
+}
+function sandboxIntervals(rows, jobs) {
+  const running = new Map();
+  const local = [];
+  function add(actor) {
+    const pod = actor.executor;
+    if (!pod) return;
+    const interval = {started: pod.created || actor.started, ended: pod.released || actor.ended};
+    if (pod.uid) {
+      if (!running.has(pod.uid)) running.set(pod.uid, interval);
+    } else local.push(interval);
+  }
+  for (const row of rows) {
+    for (const actor of [row, ...(row.peers || []), ...auxiliaryPods(row)]) add(actor);
+  }
+  for (const c of jobs) {
+    if (c.kind === "pod" || c.reused_check) continue;
+    if (c.executor) add(c);
+    else local.push(c);
+  }
+  return [...local,...running.values()];
+}
 function stats(d) {
   const jobs = d.agents.flatMap((a) => a.commands).filter((c) => !c.reused_check || c.live_checks),
-    sandboxes = [
-      ...jobs.filter(
-        (c) => c.kind !== "pod" && !(c.kind === "verify" && c.label?.endsWith(" · candidate") && c.executor),
-      ),
-      ...d.agents
-        .flatMap((a) => [a, ...(a.peers || [])])
-        .filter((a) => a.executor)
-        .map((a) => ({
-          started: a.executor.created,
-          ended: a.executor.released || a.ended,
-        })),
-    ],
+    sandboxes = sandboxIntervals(d.agents,jobs),
     usage = d.agents.map((a) => a.usage).filter(Boolean);
+  const waiting = d.agents.flatMap((row) => [...(row.peers || []), ...auxiliaryPods(row)])
+    .filter((item) => item.state === "waiting" || (item.state === "running" && !item.executor)).length;
+  const occupancy = active(d)
+    ? "当前占用 " + sandboxes.filter((item) => item.started && !item.ended).length + " · 验收等待 " + waiting
+    : jobs.length + " 个作业 · " + jobs.filter((c) => ["pool", "verify", "pod"].includes(c.kind)).length + " 个远端";
   const total = (k) => usage.reduce((n, u) => n + (u[k] || 0), 0);
   const tokens = total("input_tokens") + total("output_tokens");
   const sessions = d.agents
@@ -62,7 +90,7 @@ function stats(d) {
     : "含准备和验收时间";
   return `<div class="stats box">${metric("clock", "总耗时", dur((d.ended || time()) - d.created), timing)}
   ${metric("activity", "会话并发峰值", peak(sessions) + "<small>个</small>", rounds)}
-  ${metric("layers", "沙箱并发峰值", peak(sandboxes) + "<small>/ " + d.spec.slots + "</small>", jobs.length + " 个作业 · " + jobs.filter((c) => ["pool", "verify", "pod"].includes(c.kind)).length + " 个远端")}
+  ${metric("layers", "沙箱并发峰值", peak(sandboxes) + "<small>/ " + d.spec.slots + "</small>", occupancy)}
   ${metric("coins", "Token 用量", usage.length ? fmt(tokens) : "—", sessions.some((a) => a.started && !a.usage) ? "用量尚不完整" : "含缓存输入 " + fmt(total("cached_input_tokens")))}</div>`;
 }
 function buildReports(reports, fromProject) {
@@ -324,6 +352,22 @@ function contextTable(agents) {
       .join(""),
   )}</div>`;
 }
+function phaseContext(part) {
+  const names = {plan: "制订计划", investigate: "实测", conclude: "核对证据与结论"};
+  const u = part.usage;
+  const title = names[part.phase] || part.phase;
+  const cost = u?.input_tokens && u.cached_input_tokens != null && u.output_tokens != null
+    ? "缓存命中 " + (100 * u.cached_input_tokens / u.input_tokens).toFixed(2) + "% · 非缓存 " +
+        fmt(u.input_tokens - u.cached_input_tokens + u.output_tokens) + " tokens"
+    : "未记录完整用量";
+  const model = [part.model,part.effort].filter(Boolean).join(" · ");
+  const when = part.started ? shortTime(part.started)+" – "+(part.ended ? shortTime(part.ended)+" · "+dur(part.ended-part.started) : "未结束") : "";
+  return `<details class="doc"><summary>${esc(title)} · ${esc(when)}</summary>
+    <p>${esc(cost)}${model ? " · " + esc(model) : ""}</p>
+    <pre class="inputText">${esc(part.prompt ?? "未保存输入")}</pre>
+    ${part.inputs?.length ? "<p>本回合可用材料</p><pre>"+esc(part.inputs.join("\n"))+"</pre>" : ""}
+    </details>`;
+}
 async function showContext(key) {
   const [id, peer] = key.split("/");
   const origin = run.id;
@@ -357,8 +401,8 @@ async function showContext(key) {
     <h3>本次注入的上下文</h3>
     <p class="note">以下是框架发送的本次输入。历史对话和运行时读取的文件内容不在此列。</p>
     ${data.recovery ? `<details><summary>恢复前的核对指令</summary><pre>${esc(data.recovery)}</pre></details>` : ""}
-    ${data.prompt != null ? `<pre class="inputText">${esc(data.prompt)}</pre>` : '<p class="muted">没有保存本次输入。</p>'}
-    ${data.sha256 ? kv("输入 SHA-256", mono(data.sha256)) : ""}
+    ${data.phases?.length ? data.phases.map(phaseContext).join("") : data.prompt != null ? `<pre class="inputText">${esc(data.prompt)}</pre>` : '<p class="muted">没有保存本次输入。</p>'}
+    ${data.sha256 ? kv(data.phases?.length ? "首回合输入 SHA-256" : "输入 SHA-256", mono(data.sha256)) : ""}
     ${attachments.length ? `<details><summary>交接附件 · ${attachments.length} 份</summary><pre>${esc(attachments.map(([name, digest]) => name + "  " + digest).join("\n"))}</pre></details>` : ""}`,
     true,
   );
@@ -413,6 +457,8 @@ function agentDetail(id) {
    ${a.base ? kv(rev ? "验收基线" : "起始提交", mono(a.base.slice(0, 12))) : ""}
    ${hash ? kv("候选版本", mono(hash.slice(0, 12))) : ""}
    ${a.sample_count || a.samples?.length ? kv("只读样本", `<a class="link" download href="/api/${url()}/${id}/samples">下载清单 · ${a.sample_count || a.samples.length} 条</a>`) : ""}
+   ${(a.probe_replays || []).map((item)=>kv("反例回放 "+item.index, item.log_sha256 ? `<a class="link" download href="/api/${url()}/${id}/replays/${item.index}">退出 ${esc(item.exit)} · 下载日志${item.truncated ? "（超限截断）" : ""}</a>` : esc(item.error||item.skipped||(item.ended?"无日志":"进行中")))).join("")}
+   ${a.cleanup_errors ? kv("清理异常",esc(a.cleanup_errors.join(" · "))) : ""}
    ${linked ? kv("关联会话", action("agent", linked.id, esc(linked.name) + " ↗")) : ""}
    ${a.thread ? kv("Codex 会话", mono(a.thread)) : ""}
    ${a.continued_task ? kv("接续任务", action("open", a.continued_task.run, "会话 #" + a.continued_task.run.slice(0, 7) + " · " + esc(a.continued_task.task))) : ""}
@@ -594,7 +640,7 @@ function runDialog(act, id) {
       panel(
         "独立复测",
         `<form data-form="review"><p>${id === "delivery" ? "固定原基线，分别复测整合版本及其来源提交。每份提交都使用独立验收会话。" : "固定候选 " + mono(byId(id).candidate.sha.slice(0, 12)) + " 和原基线，重新独立验收。"}使用当前项目的测试配置，保留原记录。</p>
-     <input type="hidden" name="agent" value="${id}"><br>${timeField()}${roleEditor(run.settings.role_models)}${footer("启动复测")}</form>`,
+     <label><input type="checkbox" name="blind" value="true">盲测，隐藏历史验收反例和探针</label><input type="hidden" name="agent" value="${id}"><br>${timeField()}${roleEditor(run.settings.role_models)}${footer("启动复测")}</form>`,
       );
   }
 }

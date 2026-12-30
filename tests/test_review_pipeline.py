@@ -73,7 +73,12 @@ def test_probe_selection_keeps_replay_blind_to_history_and_other_series():
     assert not review_probes.previous(replay, records, current)
     records["prior"] = dict(record, replay=dict(run="original"))
     assert review_probes.previous(replay, records, current) == (records["prior"], peer)
-    assert not review_probes.previous(replay, records, dict(current, sha="other"))
+    assert review_probes.previous(replay, records, dict(current, sha="other")) == (
+        records["prior"],
+        peer,
+    )
+    blind = dict(replay, replay=dict(run="original", blind=True))
+    assert not review_probes.previous(blind, records, current)
     assert not review_probes.previous(replay, records, dict(current, source_lanes=["d4"]))
     assert review_probes.previous(record, records, current) == (record, peer)
 
@@ -208,7 +213,9 @@ def test_no_nested_wait_for_shards():
 def test_before_and_after_barriers(tmp_path):
     async def check():
         row = {"commands": [], "pipeline": {}}
-        run = SimpleNamespace(slots=None, lab=SimpleNamespace(slots=None), save=lambda: None)
+        run = SimpleNamespace(
+            slots=None, lab=SimpleNamespace(slots=None), save=lambda: None, draining=False, data={}
+        )
         flow = review_flow.Flow(run, row)
         actor = dict(index=1, executor={})
         (tmp_path / "instruction.txt").write_text("plan now")

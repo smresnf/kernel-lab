@@ -719,6 +719,7 @@ $panel.addEventListener("submit", async (e) => {
     }
     const data = Object.fromEntries(new FormData(form));
     if (form.querySelector(".roleGrid")) data.role_models = selectedModels(form);
+    if (kind === "review") data.blind = data.blind === "true";
     if (data.minutes === "") delete data.minutes;
     const result = await api(
       url() + "/" + kind,

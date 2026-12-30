@@ -191,7 +191,37 @@ def coverage(prior):
     )
 
 
-def _phased(review, command):
+def measured(review, peer):
+    """Only the owner's controlled probe can establish a new phased pass."""
+    steps = peer.get("phases") or []
+    if len(steps) != 3:
+        return False
+    pod = peer.get("executor") or {}
+    start = steps[1].get("first_command")
+    stop = steps[2].get("first_command")
+    if not start or not stop:
+        return False
+    for cmd in review["commands"]:
+        if not (
+            cmd.get("peer") == peer["id"]
+            and cmd.get("sandbox") == pod.get("sandbox")
+            and cmd.get("kind") == "pod"
+            and cmd.get("state") == "completed"
+            and cmd.get("exit") == 0
+            and start <= cmd["id"] < stop
+        ):
+            continue
+        if (
+            cmd.get("measurement")
+            and cmd.get("turn") == steps[1].get("turn")
+            and cmd.get("uid") == pod.get("uid")
+            and cmd.get("revision") == review["sha"]
+        ):
+            return True
+    return False
+
+
+def _phased(review, command, *, published=False):
     """Require each final opinion to refer to the tested library and the completed check."""
     flow = review["pipeline"]
     artifact = command.get("artifact") or {}
@@ -216,6 +246,11 @@ def _phased(review, command):
             or steps[2].get("started", 0) < flow["checked"]
         ):
             return False
+        if flow.get("independent_probe") or not published:
+            if not measured(review, peer):
+                return False
+            continue
+        # Older published records predate controlled probe receipts.
         if not any(
             c.get("peer") == peer["id"]
             and c.get("sandbox") == pod["sandbox"]
@@ -229,7 +264,7 @@ def _phased(review, command):
     return True
 
 
-def valid_team(record, review):
+def valid_team(record, review, *, published=False):
     peers = review.get("peers", [])
     if "reused_review" in review:
         original = reusable(record, review)
@@ -245,7 +280,7 @@ def valid_team(record, review):
         return bool(
             command
             and _passed(review, command, 3)
-            and ("pipeline" not in review or _phased(review, command))
+            and ("pipeline" not in review or _phased(review, command, published=published))
         )
     if record.get("settings", {}).get("parallel_review") and len(peers) != 3:
         return False

@@ -8,7 +8,7 @@ import shutil
 from collections import Counter
 from pathlib import Path
 
-from . import check_cache, repo, sources, timings
+from . import check_cache, oci, repo, sources, timings
 from .config import CacheRelease
 
 
@@ -315,6 +315,12 @@ class Projection:
             for name, ref in self.project.shared.items()
         }
 
+    @property
+    def fixed_dependencies(self):
+        # Projection has already matched all gitlinks and LFS object IDs to the
+        # release. Only the Git image layout uses that release for both Pod roles.
+        return bool(self.git_cache and self.cache.sha256 == self.inputs.image_inputs.cache_sha256)
+
     def manifest(self, volumes):
         # Runtime mounts are independent of the cached source and dependency layers.
         return json.dumps(
@@ -322,6 +328,22 @@ class Projection:
                 **({"mounts": self.project.mount_manifest()} if volumes else {}),
                 **({"shared": shared} if volumes and (shared := self.shared_manifest()) else {}),
                 **({"refs": files} if volumes and (files := self.pinned_paths()) else {}),
+                **(
+                    {"dependency_image": self.inputs.image_inputs.base}
+                    if volumes
+                    and self.fixed_dependencies
+                    and all(
+                        any(
+                            v.get("subPath") == f"deps/{p}"
+                            and v["mountPath"] == f"/work/{p}"
+                            and v.get("readOnly")
+                            and v.get("name") == oci.VOLUME
+                            for v in volumes
+                        )
+                        for p in self.roots
+                    )
+                    else {}
+                ),
                 paths=[v["mountPath"] for v in volumes],
                 modules={str(p): sha for p, sha in self.modules.items()},
                 lfs={str(p): key for p, key in self.lfs.items()},
@@ -366,6 +388,9 @@ for name,expected in data['modules'].items():
     actual=subprocess.check_output(['git','-C',name,'rev-parse','HEAD'],text=True).strip()
     if actual != expected: raise RuntimeError(f'wrong gitlink {name}')
 for name,expected in data['lfs'].items():
+    if data.get('dependency_image'):
+        if not pathlib.Path(name).is_file(): raise RuntimeError(f'missing LFS file {name}')
+        continue
     with open(name,'rb') as stream:
         if hashlib.file_digest(stream,'sha256').hexdigest()!=expected:
             raise RuntimeError(f'wrong LFS content {name}')

@@ -151,6 +151,38 @@ def historical_docs(root, record, row):
     )
 
 
+def phase_inputs(folder, actor):
+    """The app-server meter is thread cumulative, including all earlier turns."""
+    result = []
+    previous = actor.get("prior_usage", {})
+    for step in actor.get("phases", ()):
+        name = step["phase"]
+        if name not in ("plan", "investigate", "conclude"):
+            raise ValueError("未知的验收回合")
+        path = folder / (name + ".txt")
+        raw = path.read_bytes() if regular(path) else None
+        if step.get("prompt_sha256") and (raw is None or sha(raw) != step["prompt_sha256"]):
+            raise ValueError("验收回合输入与记录不符")
+        total = step.get("usage")
+        delta = None
+        if total and previous is not None and all(total[k] >= previous.get(k, 0) for k in total):
+            delta = {k: v - previous.get(k, 0) for k, v in total.items()}
+        previous = total
+        result.append(
+            dict(
+                phase=name,
+                started=step.get("started"),
+                ended=step.get("ended"),
+                model=step.get("model"),
+                effort=step.get("effort"),
+                usage=delta,
+                inputs=step.get("inputs"),
+                prompt=raw.decode(errors="replace") if raw is not None else None,
+            )
+        )
+    return result
+
+
 def describe(root, record, row, actor):
     folder = root / record["id"] / row["id"]
     if row is not actor:
@@ -186,6 +218,7 @@ def describe(root, record, row, actor):
         requested=actor.get("requested"),
         actual=receipt,
         prompt=data.decode(errors="replace") if data is not None else None,
+        phases=phase_inputs(folder, actor),
         sha256=sha(data) if data is not None else None,
         snapshot=bool(actor.get("documents_sha256")),
         documents=documents,

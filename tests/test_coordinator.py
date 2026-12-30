@@ -162,6 +162,12 @@ def test_repeated_rejections_need_one_lead_decision_per_version(tmp_path, decisi
             [item] = (await handle(dict(kind="list")))["tasks"]
             seen.append(item["id"])
             assert not item["running"]
+            if decision == "unchanged":
+                [last] = (await handle(dict(kind="list")))["unfinished"]
+                assert last["id"] == "d1" and last["review"]["verdict"] == "reject"
+                if key == "l2":
+                    assert (await handle(dict(kind="retry", task="d1")))["next"] == "d1v3"
+                return "done"
             assert "error" in await handle(dict(kind="retry", task="d1"))
             if decision == "retry" and key == "l2":
                 assert item["review"]["summary"] == "failed r1v2"
@@ -174,6 +180,9 @@ def test_repeated_rejections_need_one_lead_decision_per_version(tmp_path, decisi
             return json.dumps(dict(verdict="reject", summary=f"failed {key}", reproduction="read name"))
         if resume:
             assert resume == "d1" and "fix name" in prompt and "failed r1" in prompt
+        if key == "d1v3" and decision == "unchanged":
+            assert (await handle(dict(kind="bash", command="grep d1 name")))["exit"] == 0
+            return "unchanged"
         if key == "d1v3":
             assert "failed r1v2" in prompt
             check = await handle(
@@ -195,7 +204,10 @@ def test_repeated_rejections_need_one_lead_decision_per_version(tmp_path, decisi
         async with asyncio.timeout(8):
             await lab.active[rec["id"]].task
         rows = {a["id"]: a for a in rec["agents"]}
-        assert seen == (["d1v2", "d1v3"] if decision == "retry" else ["d1v2"])
+        assert seen == (["d1v2"] if decision == "stop" else ["d1v2", "d1v3"])
+        if decision == "unchanged":
+            assert rows["d1v3"]["base"] == rows["r1"]["sha"]
+            assert "r1v3" not in rows
         assert all(a["state"] == "completed" for a in rows.values()), rec.get("error")
         assert [a["id"] for a in rows.values() if a["role"] == "dev"] == ["d1", *seen]
         assert rows["d1v2"]["resumed_thread"] == "d1"
@@ -295,6 +307,7 @@ def test_round_deadline_cancels_running_and_queued_work(tmp_path):
 def test_explicit_delivery_finishes_without_waiting_for_unselected_task(tmp_path):
     config = project(tmp_path)
     active = asyncio.Event()
+    stopped = asyncio.Event()
 
     async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
         key = directory.name
@@ -308,12 +321,16 @@ def test_explicit_delivery_finishes_without_waiting_for_unselected_task(tmp_path
                 assert active.is_set() and ready == ["d3"]
                 result = await handle(dict(kind="deliver", task=ready[0]))
                 assert result["task"] == ready[0]
+                await asyncio.wait_for(stopped.wait(), 2)
                 return "wait"
             merged = await handle(dict(kind="integrate", tasks=["d1"]))
             return str(await handle(dict(kind="verify", task=merged["id"])))
         if key == "d2":
             active.set()
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
         if review:
             await active.wait()
             await handle(dict(kind="bash", command="grep d1 name"))
@@ -328,6 +345,7 @@ def test_explicit_delivery_finishes_without_waiting_for_unselected_task(tmp_path
             await lab.active[rec["id"]].task
         rows = {a["id"]: a for a in rec["agents"]}
         assert rec.get("integration") == "d3" and rows["r3"]["verdict"] == "pass"
+        assert rows["l3"]["state"] == "completed" and stopped.is_set()
         assert (
             rows["d2"]["state"] == "interrupted"
             and rows["l3"]["decisions"][0]["request"]["kind"] == "deliver"
@@ -752,5 +770,51 @@ def test_approval_alone_never_publishes_and_keeps_the_patch(tmp_path):
         with pytest.raises(ValueError, match="补丁"):
             store.stage(saved, "d2")
         assert store.head() is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("retry", ["retry", "dispatch", "refusal"])
+def test_lead_may_resume_an_unstarted_connection(tmp_path, retry):
+    async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
+        key = directory.name
+        if lead:
+            event("thread", resume or key)
+            req = dict(kind="dispatch", goal="same goal")
+            if key == "l1":
+                return str(await handle(req))
+            if key == "l2":
+                status = await handle(dict(kind="list"))
+                if retry == "refusal":
+                    assert not status["unfinished"]
+                    assert "error" in await handle(req)
+                    assert "error" in await handle(dict(kind="retry", task="d1"))
+                else:
+                    assert status["unfinished"][0]["redispatchable"]
+                    repeated = await handle(
+                        req if retry == "dispatch" else dict(kind="retry", task="d1")
+                    )
+                    assert "error" not in repeated
+            return "done"
+        if key == "d1":
+            if retry == "refusal":
+                raise RuntimeError("provider refused")
+            raise ConnectionError("network down")
+        assert key == "d1v2" and not resume and "same goal" in prompt
+        event("thread", key)
+        await handle(dict(kind="bash", command="cat name"))
+        return "done"
+
+    async def run():
+        lab = Lab(project(tmp_path), tmp_path / "runs", execute)
+        rec = lab.start(launch())
+        await lab.active[rec["id"]].task
+        rows = {a["id"]: a for a in rec["agents"]}
+        assert rows["l2"]["state"] == "completed", rows["l2"].get("error")
+        if retry == "refusal":
+            assert rows["d1"]["state"] == "failed" and "d1v2" not in rows
+        else:
+            assert rows["d1"]["redispatchable"] and rows["d1v2"]["state"] == "completed"
+            assert rows["d1v2"]["restarted_from"] == "d1"
 
     asyncio.run(run())

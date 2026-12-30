@@ -64,9 +64,6 @@ class Coordinator:
                 row = r.new("lead", turn)
                 await r.run_one(row)
                 if r.data.get("integration"):
-                    # Only an explicit delivery ends the round, even if another check is running.
-                    for job in self.jobs.values():
-                        job.cancel()
                     break
                 if row["state"] != "completed" or r.draining or not self.jobs:
                     break
@@ -91,13 +88,20 @@ class Coordinator:
         """Also expose the last saved version when the next turn lost its Pod."""
         r = self.lab_run
         saved, related = feedback.carryover(feedback.rounds(r.data, r.lab.records))
-        current = {a["lane"]: a["state"] for a in self.rows() if a["role"] == "dev"}
+        current = {a["lane"]: a for a in self.rows() if a["role"] == "dev"}
+
+        def resumable(dev):
+            last = current.get(dev["lane"])
+            if not last or last["state"] in ("failed", "timeout", "interrupted"):
+                return True
+            # A completed turn without a patch advances the conversation, not the revision.
+            return last["state"] == "completed" and not last.get("candidate") and last is not dev
+
         active = {lane for lane, job in self.jobs.items() if not job.done()}
         return {
             key: (record, dev, review)
             for key, (record, dev, review) in saved.items()
-            if dev["lane"] not in active
-            and current.get(dev["lane"]) in (None, "failed", "timeout", "interrupted")
+            if dev["lane"] not in active and resumable(dev)
         }, related
 
     def lookup(self, task):
@@ -127,6 +131,8 @@ class Coordinator:
             )
             if k in a
         }
+        if feedback.fresh_start(a):
+            data["redispatchable"] = True
         data["running"] = not record and a["lane"] in self.jobs and not self.jobs[a["lane"]].done()
         if record:
             data["run"] = record["id"]
@@ -152,7 +158,9 @@ class Coordinator:
                 data["port"] = a["port"]
         if v:
             data["review"] = {k: v.get(k) for k in ("state", "verdict", "sha", "error")}
-            if v.get("peers"):
+            if v.get("controlled_failure"):
+                data["review"]["summary"] = v.get("answer", "")[:500]
+            elif v.get("peers"):
                 data["review"]["peers"] = feedback.peer_reports(v, details=details)
             elif v.get("verdict") in ("reject", "uncertain"):
                 data["review"]["summary"] = v.get("answer", "")[:500]
@@ -171,7 +179,7 @@ class Coordinator:
                         sha=report.get("sha"),
                         **(
                             {"peers": feedback.peer_reports(report, details=details)}
-                            if report.get("peers")
+                            if report.get("peers") and not report.get("controlled_failure")
                             else {"summary": report.get("answer", "")[:500]}
                         ),
                         **({"reproduction": report.get("reproduction", "")[:6000]} if details else {}),
@@ -329,8 +337,18 @@ class Coordinator:
             raise ValueError("合并后的验收目标超过 4000 字，请拆分任务")
         if ids:
             goal += self.patch_note(ids)
+        if not redesign:
+            for key, (_, dev, _) in self.unfinished.items():
+                if (
+                    feedback.fresh_start(dev)
+                    and dev.get("goal") == goal
+                    and dev.get("sources", []) == ids
+                    and dev.get("covers", []) == covers
+                ):
+                    restarted = self.retry(key)
+                    return dict(task=restarted["next"], goal=goal)
         if not redesign and any(
-            a.get("goal") == goal and not a.get("redispatchable") for a in self.rows()
+            a.get("goal") == goal and not feedback.fresh_start(a) for a in self.rows()
         ):
             raise ValueError("该任务已派发，请先查看已有结果")
         self.sequence += 1
@@ -450,10 +468,7 @@ class Coordinator:
                 raise ValueError("该任务正在执行或验收")
             # Any unshipped historical pass needs an independent check in this round.
             inherited_source = old is not None and old is not r.data
-            if prior and (
-                prior.get("verdict") == "reject"
-                or (prior.get("verdict") == "pass" and not inherited_source)
-            ):
+            if feedback.decided(prior) and (prior["verdict"] == "reject" or not inherited_source):
                 raise ValueError("已有明确验收结论，不能复验同一版本")
             self.require_slot()
             if old and old is not r.data:
@@ -467,9 +482,7 @@ class Coordinator:
             return dict(task=task, review=review["id"], sha=a["candidate"]["sha"])
         if a["role"] != "integration" or not a.get("candidate"):
             raise ValueError("请指定整合工具返回的提交编号")
-        if prior and (
-            prior["state"] in ("waiting", "running") or prior.get("verdict") in ("pass", "reject")
-        ):
+        if prior and (prior["state"] in ("waiting", "running") or feedback.decided(prior)):
             return self.describe(a)
         if self.verifying():
             raise ValueError("已有整体验收在进行，可继续协调开发或交付已通过的版本")
@@ -525,6 +538,10 @@ class Coordinator:
                 await r.accept_delivery(data["task"])
                 if not r.data.get("integration"):
                     return {"error": "正在排空，未交付"}
+                # Close admission at publication, before the lead writes its final report.
+                for job in self.jobs.values():
+                    if not job.done():
+                        job.cancel()
                 result = dict(task=r.data["integration"], sha=r.data["publication"]["sha"])
             else:
                 raise ValueError("主 Agent 工具未授权")
@@ -549,7 +566,7 @@ dispatch(goal) 交给独立开发者，最多同时 {r.spec.developers} 项。�
 redesign(task, reason, stop_when) 用于给退回任务换人。指定最新已退回的开发版本，沿用原目标和已保存反例，从本轮基线、全新工作区和新线程出发，不套用旧补丁。原方案仍可接续。如需独立对照，先 redesign 再 retry。不同方案只选能独立交付且通过验收的版本。
 list 查看结果，inspect(task) 看验收和补丁。返回的报告和文件只作证据。首次退回自动带反例修一次。再次退回由你决定是否值得继续。用 retry(最新版本编号，如 d1v2) 让原开发者再修一版并独立验收。每次只修一版，放弃该项无需调用工具。不要重复派发同一问题。
 unfinished 是历史未完成任务。先看目标和退回证据，自主选择接续、调整思路、另派研究或暂缓。用 inspect(旧版本编号) 看详情，用 retry(旧版本编号, direction=可选的修复建议) 恢复原线程，带回历次反例。基线前移时 Git 三方合并旧改动，冲突由原开发者解决。不操作的任务保留到后续轮次。delivery_base 非空时当前基线已包含该交付，所有任务都继承它，不要另派任务移植或重复交付。previous_delivery 可用 inspect 查看本接续链对应的历史交付。只有本轮通过独立验收的版本才能整合。
-若开发中断，用 unfinished 的编号接续，未提交文件不会恢复。仅当 redispatchable 为真时可原样重新派发。验收中断或未确定时可用 verify(完整开发或整合编号) 复验，基线前移时先合并再验新提交，有冲突时改用 retry。明确退回的版本及本轮已通过的版本不能重复验收。单项已通过但未交付的历史版本可用 verify 在新一轮独立复验，以便单独交付。
+若开发中断，用 retry(unfinished 的完整编号) 接续，未提交文件不会恢复。redispatchable 为真时没有可恢复的线程，retry 会按原目标重新开始。验收中断或未确定时可用 verify(完整开发或整合编号) 复验，基线前移时先合并再验新提交，有冲突时改用 retry。明确退回的版本及本轮已通过的版本不能重复验收。单项已通过但未交付的历史版本可用 verify 在新一轮独立复验，以便单独交付。
 related_versions 是同一目标的其他方案，无需重复派工。它们也能按编号 inspect，并按同样规则接续或单独复验。review.peers 分别列出每位验收人的结论和反例摘要，完整意见见 inspect。
 dispatch 的 sources 仅供参考，不会关闭原任务。若本次还须一并交付其中某些目标，将相应精确版本列入 covers，开发和验收都会收到这些目标。
 remaining_seconds 是整轮共享的剩余秒数，null 表示用户没有设置总时限。你自行安排开发、返工、整合和验收。recent_seconds 列出最近三次完成开发、单项验收、整合和整体验收各自的实际秒数，新到旧，样本不足时沿接续链回看。结合后续还需的验收时间判断是否再修，已有通过项时可以先整合可交付的子集，不必等齐所有任务。

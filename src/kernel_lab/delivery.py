@@ -50,11 +50,11 @@ class Delivery:
             config = self.root / record["id"] / "project.json"
             if Path(json.loads(config.read_bytes())["repo"]).resolve() != self.upstream:
                 continue
-            sha = self.stage(record, record["integration"])
+            sha = self.stage(record, record["integration"], published=True)
             self.advance(sha, None)
             return
 
-    def approved(self, record, candidate):
+    def approved(self, record, candidate, *, published=False):
         """Derive eligibility from this exact combination's latest review, never a newer combination."""
         if candidate["role"] != "integration" or candidate["state"] != "completed":
             return False
@@ -76,22 +76,22 @@ class Delivery:
             and check.get("sha") == sha
             and check["state"] == "completed"
             and check.get("verdict") == "pass"
-            and reviews.valid_team(record, check)
+            and reviews.valid_team(record, check, published=published)
         )
 
-    def verified(self, record, task):
+    def verified(self, record, task, *, published=False):
         """Verify the same Git and review evidence before publication and during recovery."""
         candidate = next((a for a in record["agents"] if a["id"] == task), None)
-        if not candidate or not self.approved(record, candidate):
+        if not candidate or not self.approved(record, candidate, published=published):
             raise ValueError("交付版本与独立整体验收回执不一致")
         folder = self.root / record["id"] / task
         sha = candidate["candidate"]["sha"]
         verified_patch(folder, record["base"], sha)
         return sha
 
-    def stage(self, record, task):
+    def stage(self, record, task, *, published=False):
         """Import the exact reviewed objects without publishing an unverified branch."""
-        sha = self.verified(record, task)
+        sha = self.verified(record, task, published=published)
         base = record["base"]
         folder = self.root / record["id"] / task
         self.path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -137,7 +137,7 @@ class Delivery:
         if (
             sha != intent["sha"]
             or intent["expected"] != record.get("delivery_base")
-            or self.verified(record, intent["task"]) != sha
+            or self.verified(record, intent["task"], published=True) != sha
         ):
             raise ValueError("交付记录与 Git 发布引用不一致")
         repo.git(self.path, "merge-base", "--is-ancestor", sha, REF)

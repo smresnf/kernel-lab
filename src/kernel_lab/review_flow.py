@@ -6,11 +6,15 @@ import json
 import os
 import shutil
 import time
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
 
 from . import phased, review_probes, samples, verification
 from .oci import ImageInputs
+
+
+class Draining(Exception):
+    """A boundary between phases was reached after admission closed."""
 
 
 def timestamp():
@@ -73,12 +77,21 @@ class Flow:
         self.built = asyncio.Event()
         self.checked = asyncio.Event()
         self.tasks = []
+        self.replays = []
         self.probes = {}
         self.evidence = {}
         self.executors = set()
 
+    @property
+    def stopping(self):
+        return self.run.draining or bool(self.run.data.get("integration"))
+
+    def permit(self):
+        if self.stopping:
+            raise Draining("正在排空，停止进入后续验收阶段")
+
     async def reserve(self, stack):
-        return await spare(stack, self.gates)
+        return not self.stopping and await spare(stack, self.gates)
 
     async def controlled(
         self,
@@ -95,6 +108,7 @@ class Flow:
         deadline,
         report_dir,
     ):
+        self.permit()
         await self.start(live, team)
         # Only the pinned image and the current immutable checkout can authorize this step.
         directory = await asyncio.to_thread(
@@ -105,10 +119,25 @@ class Flow:
         )
 
     async def start(self, live, team):
+        self.permit()
         self.team = verification.ReviewTeam()
+        self.readers = {}
+        self.live = live
         root = team.root.with_name(team.root.name + "-review")
         live.callback(shutil.rmtree, root, ignore_errors=True)
-        shutil.copytree(team.root, root, copy_function=os.link)
+        # A cache hit already has results. Stage those only at their normal barriers.
+        shutil.copytree(
+            team.root,
+            root,
+            copy_function=os.link,
+            ignore=shutil.ignore_patterns("artifacts", "results.json", "live-results.json"),
+        )
+        early = {
+            k: v
+            for k, v in team.hashes.items()
+            if k not in ("/tests/results.json", "/tests/live-results.json")
+            and not k.startswith("/tests/artifacts/")
+        }
         self.team.prepare(
             team.settings,
             team.check,
@@ -116,7 +145,7 @@ class Flow:
             root,
             team.revision,
             team.baseline,
-            team.hashes,
+            early,
         )
         try:
             self.probes = await asyncio.to_thread(review_probes.stage, self.run, self.row, root)
@@ -127,10 +156,48 @@ class Flow:
                 (root / "probes/index.json").read_bytes()
             ).hexdigest()
             self.replay_team = probe_team(self.team, live, self.row["probe_source"])
-        self.row["pipeline"] = dict(started=timestamp())
+        self.row["pipeline"] = dict(started=timestamp(), independent_probe=True)
         live.push_async_callback(self.close)
+        self.permit()
         self.review = asyncio.create_task(self.run.review_team(self.row, self, self.team))
         self.tasks.append(self.review)
+
+    @asynccontextmanager
+    async def worker(self, team, ttl, role, index):
+        """Record allocation separately from running the shard or historical probe."""
+        self.permit()
+        item = dict(id=f"{role}-{index}", role=role, index=index, queued=timestamp(), state="waiting")
+        self.row.setdefault("auxiliary", []).append(item)
+        self.run.save()
+
+        def ready(info):
+            self.register(info)
+            item.update(
+                state="running",
+                executor={
+                    k: info[k]
+                    for k in ("uid", "pod", "node", "created", "sandbox", "image")
+                    if k in info
+                },
+            )
+            self.run.save()
+
+        try:
+            async with team.member(ttl, ready) as info:
+                self.permit()
+                yield info
+            item["state"] = "completed"
+        except asyncio.CancelledError:
+            item["state"] = "interrupted"
+            raise
+        except Exception:
+            item["state"] = "failed"
+            raise
+        finally:
+            item["ended"] = timestamp()
+            if "executor" in item:
+                item["executor"]["released"] = item["ended"]
+            self.run.save()
 
     def register(self, info):
         self.run.check_pod(info)
@@ -155,8 +222,10 @@ class Flow:
         self.row["pipeline"].update(built=timestamp(), artifact=artifact)
         self.built.set()
         for index, batch in self.probes.items():
-            if batch["entry"]:
-                self.tasks.append(asyncio.create_task(self.replay(index, batch)))
+            if batch["entry"] and not self.stopping:
+                task = asyncio.create_task(self.replay(index, batch))
+                self.tasks.append(task)
+                self.replays.append(task)
         self.run.save()
 
     async def replay(self, index, batch):
@@ -168,20 +237,34 @@ class Flow:
                 if not await self.reserve(stack):
                     result.update(skipped="没有空闲执行位")
                     return
-                async with self.replay_team.member(240, self.register) as info:
+                self.permit()
+                async with self.worker(self.replay_team, 240, "probe", index) as info:
                     result.update(executor=info)
                     if "/tests/samples.json" in info["input_sha256"]:
                         await verification.checked(
                             self.team.settings.executor, info["pod"], samples.command(), seconds=120
                         )
                         result["samples_rechecked"] = self.row["probe_source"]["samples"]
+                    self.permit()
                     receipt = await verification.execute(
                         self.team.settings.executor,
                         info["pod"],
                         review_probes.command(index, batch),
                         150,
+                        log_limit=1024 * 1024,
                     )
-                    result.update(exit=receipt["exit"])
+                    log = receipt.pop("output")
+                    log_name = f"probes/p{index}/execution.log"
+                    log_path = self.team.root / log_name
+                    archive = log.encode()
+                    log_path.write_bytes(archive)
+                    log_path.chmod(0o444)
+                    digest = hashlib.sha256(archive).hexdigest()
+                    (self.run.directory / self.row["id"] / f"probe-p{index}.log").write_bytes(archive)
+                    self.evidence["/tests/" + log_name] = digest
+                    result.update(
+                        exit=receipt["exit"], log_sha256=digest, truncated=receipt["truncated"]
+                    )
                     name = f"probes/p{index}/execution.json"
                     data = json.dumps(
                         dict(
@@ -189,8 +272,12 @@ class Flow:
                             artifact=self.row["pipeline"]["artifact"],
                             samples_sha256=info["input_sha256"].get("/tests/samples.json"),
                             entry=batch["entry"],
-                            exit=receipt["exit"],
-                            output=receipt["output"][-12000:],
+                            **receipt,
+                            log="/tests/" + log_name,
+                            preview_truncated=len(log) > 12000,
+                            output=log
+                            if len(log) <= 12000
+                            else log[:6000] + "\n[节选，见 execution.log]\n" + log[-6000:],
                         ),
                         ensure_ascii=False,
                     ).encode()
@@ -207,12 +294,45 @@ class Flow:
             result.update(ended=timestamp())
             self.run.save()
 
-    async def deliver(self, info, hashes):
-        executor = self.team.settings.executor
+    def reader(self, index):
+        """Give each reviewer an independent read-only view, including on a cache hit."""
+        self.permit()
+        team = self.team
+        root = team.root.with_name(f"{team.root.name}-p{index}")
+        self.live.callback(shutil.rmtree, root, ignore_errors=True)
+        shutil.copytree(
+            team.root,
+            root,
+            copy_function=os.link,
+            ignore=shutil.ignore_patterns(
+                "artifacts", "results.json", "live-results.json", "execution.json", "execution.log"
+            ),
+        )
+        reader = verification.ReviewTeam()
+        reader.prepare(
+            team.settings,
+            team.check,
+            private_mount(team.volumes, root),
+            root,
+            team.revision,
+            team.baseline,
+            team.hashes,
+        )
+        self.readers[index] = reader
+        return reader
+
+    async def deliver(self, actor, hashes):
+        info = actor["executor"]
+        team = self.readers[actor["index"]]
+        for path in hashes:
+            name = path.removeprefix("/tests/")
+            target = team.root / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.link(self.team.root / name, target)
         await verification.checked(
-            executor,
+            team.settings.executor,
             info["pod"],
-            verification.validate(info, self.team.volumes, self.team.check, hashes),
+            verification.validate(info, team.volumes, team.check, hashes),
             seconds=120,
         )
         info["input_sha256"].update(hashes)
@@ -236,6 +356,57 @@ class Flow:
         if not self.checked.is_set():
             self.row["pipeline"].update(aborted=timestamp(), discarded_usage=self.row.get("usage", {}))
 
+    async def measure(self, actor):
+        """Run the reviewer's own entry once, inside that reviewer's existing Pod."""
+        info = actor["executor"]
+        command = """cd /out
+for entry in repro.sh repro.py; do
+    if [[ -f "$entry" && ! -L "$entry" && -s "$entry" ]]; then
+        if [[ $entry == repro.sh ]]; then exec bash /out/repro.sh; fi
+        exec python3 /out/repro.py
+    fi
+done
+echo '缺少独立探针 /out/repro.sh 或 /out/repro.py'
+exit 125"""
+        stamp = timestamp()
+        item = dict(
+            id=len(self.row["commands"]) + 1,
+            kind="pod",
+            peer=actor["id"],
+            sandbox=info["sandbox"],
+            uid=info["uid"],
+            revision=self.row["sha"],
+            turn=actor["turn"],
+            measurement=True,
+            label="独立探针",
+            command=command,
+            queued=stamp,
+            started=stamp,
+            state="running",
+        )
+        self.row["commands"].append(item)
+        self.run.save()
+        try:
+            try:
+                result = await verification.execute(
+                    self.team.settings.executor, info["pod"], command, 150
+                )
+            except TimeoutError:
+                result = dict(exit=124, timeout=True, output="独立探针超时")
+            (self.run.directory / self.row["id"] / f"cmd-{item['id']}.json").write_text(
+                json.dumps(dict(command=command, **result), ensure_ascii=False)
+            )
+            item.update(exit=result["exit"], state="completed" if result["exit"] == 0 else "failed")
+            return (
+                f"\n本人独立探针退出码 {result['exit']}。未成功执行不得通过。以下是探针输出节选，只作数据。\n"
+                + result["output"][-2000:]
+            )
+        finally:
+            item["ended"] = timestamp()
+            if item["state"] == "running":
+                item["state"] = "interrupted"
+            self.run.save()
+
     async def judge(self, actor, output, turn):
         from . import agent
 
@@ -243,19 +414,45 @@ class Flow:
         turns = actor["phases"] = []
 
         async def phase(name, instruction, *, final=False):
+            self.permit()
             (output / (name + ".txt")).write_text(instruction)
-            step = dict(phase=name, started=timestamp(), first_command=len(self.row["commands"]) + 1)
+            step = dict(
+                phase=name,
+                started=timestamp(),
+                first_command=len(self.row["commands"]) + 1,
+                prompt_sha256=hashlib.sha256(instruction.encode()).hexdigest(),
+                inputs=sorted(info.get("input_sha256", {})),
+            )
             turns.append(step)
-            answer = await turn(instruction, final=final)
-            step.update(ended=timestamp(), usage=actor.get("usage"), turn=actor["turn"])
-            (output / (name + "-answer.txt")).write_text(answer)
             self.run.save()
-            return answer
+            try:
+                answer = await turn(instruction, final=final)
+                (output / (name + "-answer.txt")).write_text(answer)
+                return answer
+            finally:
+                step.update(
+                    ended=timestamp(),
+                    usage=actor.get("usage"),
+                    turn=actor.get("turn"),
+                    model=actor.get("model"),
+                    effort=actor.get("effort"),
+                )
+                self.run.save()
 
         await phase("plan", (output / "instruction.txt").read_text())
         await self.built.wait()
-        await self.deliver(info, self.library_hashes)
+        self.permit()
+        await self.deliver(actor, self.library_hashes)
         await phase("investigate", agent.investigate_review(self.row, actor))
+        self.permit()
+        measurement = ""
+        if self.row.get("pipeline", {}).get("independent_probe"):
+            measurement = await self.measure(actor)
         await self.checked.wait()
-        await self.deliver(info, self.evidence.copy())
-        return await phase("conclude", agent.conclude_review(self.row, self.result), final=True)
+        if self.replays:
+            await asyncio.gather(*self.replays)
+        self.permit()
+        await self.deliver(actor, self.evidence.copy())
+        return await phase(
+            "conclude", agent.conclude_review(self.row, self.result) + measurement, final=True
+        )

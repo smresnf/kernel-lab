@@ -11,6 +11,10 @@ from pathlib import Path
 from .sandbox import terminate
 
 
+class Disconnected(ConnectionError):
+    """The transport disappeared, independently of the model's decision."""
+
+
 class RpcError(RuntimeError):
     pass
 
@@ -51,7 +55,7 @@ class AppServer:
 
     async def call(self, method, **params):
         if self.reader.done():
-            raise RuntimeError("Codex app-server 已退出")
+            raise Disconnected("Codex app-server 已退出")
         self.seq += 1
         key = self.seq
         future = self.pending[key] = asyncio.get_running_loop().create_future()
@@ -60,7 +64,7 @@ class AppServer:
                 await self.send(id=key, method=method, params=params)
                 return await future
         except TimeoutError as exc:
-            raise RuntimeError(f"Codex {method} 请求超时") from exc
+            raise Disconnected(f"Codex {method} 请求超时") from exc
         finally:
             self.pending.pop(key, None)
 
@@ -96,7 +100,7 @@ class AppServer:
         finally:
             for future in self.pending.values():
                 if not future.done():
-                    future.set_exception(RuntimeError("Codex app-server 连接中断"))
+                    future.set_exception(Disconnected("Codex app-server 连接中断"))
             for queue in self.threads.values():
                 queue.put_nowait(None)
 
@@ -189,7 +193,7 @@ class AppServer:
             while True:
                 pair = await stream.get()
                 if pair is None:
-                    raise RuntimeError("Codex 会话意外中断")
+                    raise Disconnected("Codex 会话意外中断")
                 method, data = pair
                 if data.get("turnId", turn) != turn:
                     continue

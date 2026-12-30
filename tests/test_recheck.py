@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from uuid import uuid4
 
 import pytest
 
-from kernel_lab import check_cache, local_inputs, oci, pods, repo, reviews, verification
+from kernel_lab import check_cache, feedback, local_inputs, oci, pods, repo, reviews, verification
 from kernel_lab.config import Launch, Settings
 from kernel_lab.inputs import Projection
 from kernel_lab.runtime import Lab, Run
@@ -259,9 +260,9 @@ async def simulation(tmp_path, monkeypatch):
     async def review(index=13):
         row = run.new("review", index, "d" + str(index))
         run.history[row["lane"]] = []
-        row["state"] = "running"
+        row.update(state="running", started=time.time())
         await run.review(row)
-        row["state"] = "completed"
+        row.update(state="completed", ended=time.time())
         return row
 
     return run, boxes, review
@@ -901,7 +902,8 @@ fi
                 elif not final:
                     await check_started.wait()
                     cmd = (
-                        "test ! -e /tests/results.json && chmod +x /out/build/probe && /out/build/probe"
+                        "test ! -e /tests/results.json && chmod +x /out/build/probe && "
+                        "echo /out/build/probe >/out/repro.sh"
                     )
                     proof = await initial(None, uid, cmd)
                     assert proof["exit"] == 0
@@ -934,6 +936,25 @@ fi
         assert not boxes.active
         if accept:
             assert concluded == plans and reviews.valid_team(run.data, row)
+            measurement = next(c for c in row["commands"] if c.get("measurement"))
+            measurement["measurement"] = False
+            assert not reviews.valid_team(run.data, row)
+            measurement["measurement"] = True
+            # Only an already published, pre-upgrade receipt may use legacy evidence.
+            row["pipeline"].pop("independent_probe")
+            measurement["measurement"] = False
+            assert not reviews.valid_team(run.data, row)
+            assert reviews.valid_team(run.data, row, published=True)
+            row["pipeline"]["independent_probe"] = True
+            measurement["measurement"] = True
+            # An ordinary result hit still requires fresh three-turn reviews.
+            plans.clear()
+            probes.clear()
+            concluded.clear()
+            repeat = await asyncio.wait_for(review(), 20)
+            assert len(plans) == 3 and plans == probes == concluded
+            assert any(c.get("reused_check") for c in repeat["commands"])
+            assert reviews.valid_team(run.data, repeat), repeat.get("answer")
             start = row["peers"][0]["phases"][-1]
             stamp = start["started"]
             start["started"] = 0
@@ -943,6 +964,41 @@ fi
             assert not reviews.valid_team(run.data, row)
         else:
             assert not concluded and row["pipeline"]["aborted"]
+            evidence, _ = feedback.evidence(run.directory, row)
+            assert "退出码 4" in evidence["summary"]
+            assert evidence["reproduction"] == row["reproduction"] and row["reproduction"]
+        await run.workspaces.close()
+        run.projection.close()
+
+    asyncio.run(test())
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_checkout_cleanup_error_does_not_override_review(tmp_path, monkeypatch, before):
+    async def test():
+        run, _, review = await simulation(tmp_path, monkeypatch)
+        real = shutil.rmtree
+
+        def fail_cleanup(path, *args, **kwargs):
+            if Path(path) == run.directory / "r13" / "work":
+                raise OSError("checkout busy")
+            return real(path, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "rmtree", fail_cleanup)
+        if before:
+
+            async def incomplete(*args):
+                raise RuntimeError("no evidence")
+
+            monkeypatch.setattr(run, "verify_candidate", incomplete)
+            with pytest.raises(RuntimeError, match="no evidence"):
+                await review()
+            row = run.data["agents"][-1]
+            assert not feedback.decided(row)
+        else:
+            row = await review()
+            assert row["verdict"] == "pass" and feedback.decided(row)
+        assert "checkout busy" in row["cleanup_errors"][0]
         await run.workspaces.close()
         run.projection.close()
 
