@@ -287,11 +287,11 @@ def test_preserve_active_project_and_delivery_identity(config, tmp_path):
         lab = client.app.state.lab
         choices = client.get("/api/project-options").json()["projects"]
         saved = (root / "projects.json").read_bytes()
-        lab.active["busy"] = SimpleNamespace(spec=SimpleNamespace(project="test"))
+        lab.records["busy"] = dict(state="developing", spec=dict(project="test"))
         try:
             assert client.post(URL + "/test", json=choices["test"], headers=POST).status_code == 400
         finally:
-            lab.active.pop("busy")
+            lab.records.pop("busy")
         assert client.post(URL + "/test", json=choices["old"], headers=POST).status_code == 400
         assert (root / "projects.json").read_bytes() == saved
         assert client.post(URL + "/old", json=choices["old"] | {"checks": []}, headers=POST).is_success

@@ -337,7 +337,7 @@ class Projects:
             old = self.choices.get(key)
             if not old or old.repository != choice.repository:
                 raise ValueError("已有项目不能更换仓库，请新建项目")
-            if any(run.spec.project == key for run in lab.active.values()):
+            if lab.busy(key):
                 raise ValueError("该项目有会话正在运行，请在结束后再保存")
         if (
             harness

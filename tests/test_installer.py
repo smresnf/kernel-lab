@@ -615,3 +615,25 @@ def test_interactive_install_from_stdin(installer, tmp_path):
     assert "Invitation format OK" in menu(tmp_path, (prompt, "2"), ("这份密钥", "y"))
     assert "Client only" in menu(tmp_path, (prompt, "2"), ("这份密钥", "n"), ("粘贴密钥", ""))
     assert "server" in menu(tmp_path, (prompt, "0"))
+
+
+def test_server_reinstall_protects_runners_when_panel_is_stopped(tmp_path):
+    executable(
+        tmp_path / "bin/systemctl",
+        """case "$2" in
+          is-active) exit 3 ;;
+          list-units) echo "kernel-lab-run-example.service loaded active running" ;;
+          *) exit 1 ;;
+        esac""",
+    )
+    command = """
+    set -euo pipefail
+    data=$HOME/data conf=$HOME/config mode=local check=false
+    source deploy/install-server.sh
+    mkdir -p "$venv"
+    die() { echo "$*"; exit 1; }
+    require_idle_server
+    """
+    env = dict(HOME=str(tmp_path), PATH=f"{tmp_path}/bin:/usr/bin:/bin")
+    result = subprocess.run(["bash", "-c", command], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert result.returncode and "runners still active" in result.stdout

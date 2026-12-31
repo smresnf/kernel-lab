@@ -205,6 +205,20 @@ server 启用 `kernel-lab.service` 和本机的 OpenSandbox 隧道，并为当�
 
 首次生成独立的向量示例仓库。新集群默认使用 `docker.io/library/gcc:14-bookworm`。server 安装时指定 `--offline-images` 会让示例使用 `localhost/kernel-lab-cxx:0.1.1`，所有运行示例的节点都要预载该镜像。重装保留已有项目配置。首次安装时，交互菜单会询问独立 Pod 执行器镜像。留空只启用命令池。面板可以列出已登记的共享，浏览子目录和挂载需要独立 Pod 执行器。安装不会接入任意本地仓库、上传资料或启动模型任务。安装 Codex CLI 后在 server 上运行 `codex login status` 核对登录。
 
+## 面板维护
+
+首次从面板内运行实验的旧版升级时，先排空已有实验。新版把每轮实验交给同一普通用户的独立 systemd 服务。安装后保留用户管理器和 OpenSandbox 隧道运行，单独重启面板即可。
+
+```bash
+systemctl --user list-units 'kernel-lab-run-*.service'
+systemctl --user restart kernel-lab.service
+systemctl --user status kernel-lab.service kernel-lab-tunnel.service
+```
+
+在 `~/.local/share/kernel-lab/runs/<实验 ID>/record.json` 中查看 `runner.unit` 和 `runner.invocation`。用 `journalctl --user -u kernel-lab-run-<实验 ID>.service` 查执行日志。面板停用时无法提交新实验或点击排空，恢复后可继续查看。
+
+重新安装 server 会替换执行服务仍在使用的 Python 环境。先排空所有实验，等上面的列表为空，再停止面板并运行安装脚本。停面板本身不会排空实验。
+
 ## 已有私网签发邀请并加入
 
 在 server 上执行，使用节点可达的 K3s HTTPS 地址。面板地址和 server 本机的管理转发端口都不能用于入群。

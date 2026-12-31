@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 import time
 from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from uuid import uuid4
 
@@ -22,6 +23,8 @@ SNAPSHOT = "kernel-lab.dev/snapshot"
 SHA = "kernel-lab.dev/sha256"
 PLACED = "volume.kubernetes.io/selected-node"
 STAGING = "kernel-lab.dev/staging"
+OWNER = "kernel-lab.dev/run"
+RUN = ContextVar("run", default=None)
 
 # The Job sees one archive and one new PVC, never a credential or the rest of the share.
 # Check the bytes before extracting. Do not run any code from the archive.
@@ -234,10 +237,11 @@ async def discard_stage(executor, kind, owner):
     )
 
 
-async def reap_suspended(executor):
+async def reap_suspended(executor, *, run=None):
     """A suspended Job never reaches the TTL controller after a process crash."""
     try:
-        result = await kubectl(executor, "get", "jobs", "-l", STAGING, "-o", "json")
+        selector = f"{STAGING},{OWNER}={run}" if run else STAGING
+        result = await kubectl(executor, "get", "jobs", "-l", selector, "-o", "json")
         for job in result["items"]:
             meta = job["metadata"]
             owner = meta["labels"].get(STAGING, "")
@@ -245,7 +249,11 @@ async def reap_suspended(executor):
                 job["spec"].get("suspend") is not True
                 or not re.fullmatch("[0-9a-f]{32}", owner)
                 or meta["name"] not in ("kl-source-" + owner, "kl-cache-" + owner)
-                or time.time() - datetime.fromisoformat(meta["creationTimestamp"]).timestamp() < 300
+                or meta["labels"].get(OWNER) != run
+                or (
+                    not run
+                    and time.time() - datetime.fromisoformat(meta["creationTimestamp"]).timestamp() < 300
+                )
             ):
                 continue
             await discard_stage(executor, "job,pvc", owner)
@@ -290,6 +298,8 @@ async def stage(executor, inputs, bundle, digest, nodes, *, persistent=False, ke
     )
     for resource in (claim, job):
         resource["metadata"]["labels"][STAGING] = owner
+        if run := RUN.get():
+            resource["metadata"]["labels"][OWNER] = run
     if key:
         # The Job is the publication record. Its TTL also collects the dependent PVC.
         for resource in (claim, job):

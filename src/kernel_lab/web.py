@@ -28,13 +28,13 @@ from . import (
     sources,
     storage,
     volume_policy,
-    workspaces,
 )
 from .config import Goal, Harness, Launch, Minutes, Settings, Strict, state_dir, valid_id
 from .insights import compiles
 from .nodes import Monitor
 from .projects import NewProject, Projects, Selection
-from .records import receipt, summary, write
+from .records import ACTIVE, receipt, summary, write
+from .runner import Controller
 from .runtime import Lab
 
 STATIC = Path(__file__).parent / "static"
@@ -118,11 +118,9 @@ def create_app(settings, root, **options):
             app.state.harness = (
                 harnesses.validate_json(harness_file.read_bytes()) if harness_file.is_file() else {}
             )
-            app.state.lab = Lab(app.state.projects.settings, root, **options)
-            if settings.executor:
-                await local_inputs.reap_suspended(settings.executor)
-                for marker in root.glob("*/" + workspaces.MARKER):
-                    await workspaces.release(settings.executor, marker)
+            # Explicitly injected in-process executors are used by embedders.
+            backend = Lab if "execute" in options else Controller
+            app.state.lab = backend(app.state.projects.settings, root, **options)
             app.state.storage = app.state.lab.storage
             try:
                 yield
@@ -180,6 +178,8 @@ def create_app(settings, root, **options):
     async def protect(request: Request, call_next):
         if not allowed(request):
             return JSONResponse({"detail": "访问身份或请求来源无效"}, status_code=403)
+        if request.url.path.startswith("/api/"):
+            app.state.lab.refresh()
         response = await call_next(request)
         response.headers.update(
             {
@@ -367,15 +367,15 @@ def create_app(settings, root, **options):
             detail["round_spent"] = feedback.round_spent(record, lab.records)
         if compact:
             detail["agents"] = list(conversation(record["agents"], tail, focus))
-        if job := lab.active.get(run):
-            detail["remaining_seconds"] = job.remaining_seconds
+        if record["state"] in ACTIVE:
+            detail["remaining_seconds"] = lab.remaining(record)
         return detail
 
     @app.post("/api/runs/{run}/drain")
     async def drain(run: str):
-        data = find(run)
+        find(run)
         app.state.lab.drain(run)
-        return data
+        return find(run)
 
     @app.post("/api/runs/{run}/continue")
     async def continue_rejected(run: str, payload: Continuation):

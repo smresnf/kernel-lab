@@ -155,6 +155,19 @@ install_units() {
     echo "Dashboard ready: http://127.0.0.1:7820"
 }
 
+require_idle_server() {
+    if systemctl --user is-active --quiet kernel-lab.service 2>/dev/null; then
+        die "Kernel Lab is running; drain and stop it before reinstalling"
+    fi
+    # The panel can be down while transient runners still use this Python environment.
+    if [[ -d $venv ]]; then
+        local runners
+        runners=$(systemctl --user list-units --state=activating,active,deactivating --no-legend --plain \
+            'kernel-lab-run-*.service') || die "cannot check active Kernel Lab runners"
+        [[ -z $runners ]] || die "Kernel Lab runners still active; wait for them before reinstalling"
+    fi
+}
+
 install_server() {
     ((EUID != 0)) || die "run server as the regular account that uses Codex, without sudo"
     [[ $mode != new || $arch == amd64 ]] || die "the current OpenSandbox worker template requires amd64"
@@ -182,9 +195,7 @@ install_server() {
             [[ ! -e $file && ! -L $file ]] || die "refusing to replace $file"
         done
     fi
-    if systemctl --user is-active --quiet kernel-lab.service 2>/dev/null; then
-        die "Kernel Lab is running; drain and stop it before reinstalling"
-    fi
+    require_idle_server
     if [[ ! -e $conf/config.toml && -e $data/vector ]]; then
         die "existing demo path $data/vector; provide an explicit project config first"
     fi

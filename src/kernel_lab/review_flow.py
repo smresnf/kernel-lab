@@ -63,6 +63,11 @@ async def spare(stack, gates):
     # Extra workers must never wait for a permit held by their own builder or reviewers.
     async with AsyncExitStack() as attempt:
         for gate in gates:
+            if acquire := getattr(gate, "try_acquire", None):
+                if not acquire():
+                    return False
+                attempt.callback(gate.release)
+                continue
             if gate.locked():
                 return False
             await attempt.enter_async_context(gate)

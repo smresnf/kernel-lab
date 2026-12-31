@@ -44,7 +44,7 @@ class Mount:
 
 
 async def release(executor, marker: Path):
-    """Retry interrupted cleanup under the service's exclusive data-directory lock."""
+    """Release only this run's volumes, including on systemd post-stop cleanup."""
     if not marker.exists():
         return
     try:
@@ -56,7 +56,7 @@ async def release(executor, marker: Path):
         )
         marker.unlink()
     except Exception:
-        logging.getLogger(__name__).exception("工作卷回收失败，启动时重试 %s", marker)
+        logging.getLogger(__name__).exception("工作卷回收失败，保留本轮归属记录 %s", marker)
 
 
 class Round:

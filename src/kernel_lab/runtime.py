@@ -32,24 +32,21 @@ from .inputs import Projection, shared_volumes
 from .records import ACTIVE, DONE, finish_record, now, write
 
 
-class Lab:
-    def __init__(self, settings: Settings, root: Path, execute=agent.execute):
+class Catalog:
+    """Validate requests and freeze one project and baseline before submitting a run."""
+
+    def __init__(self, settings: Settings, root: Path, *, worker=False):
         self.settings = settings
         self.storage = storage.Browser(settings.executor)
         self.root = root.resolve()
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.execute = execute
         self.model_file = self.root / "role-models.json"
         self.preferences = (
             TypeAdapter(dict[str, models.Choices]).validate_json(self.model_file.read_bytes())
             if self.model_file.is_file()
             else {}
         )
-        self.agents = asyncio.Semaphore(settings.max_agents)
-        self.slots = asyncio.Semaphore(settings.max_slots)
-        self.pool = asyncio.Semaphore(settings.pool.capacity if settings.pool else 1)
         self.records = {}
-        self.active = {}
         for path in self.root.glob("*/record.json"):
             item = json.loads(path.read_text())
             account_lead_usage(item["agents"])
@@ -58,9 +55,15 @@ class Lab:
         self.deliveries = {
             key: delivery.Delivery(self.root, key, project) for key, project in settings.projects.items()
         }
+        if worker:
+            return
         for store in self.deliveries.values():
             store.restore(self.records.values())
         for item in self.records.values():
+            # Only legacy embedded runs belong to this process. A detached runner
+            # owns its receipts through finalization, including a pending publication.
+            if "runner" in item:
+                continue
             store = self.deliveries.get(item["spec"]["project"]) if item.get("publication") else None
             recovered = store and store.published(item)
             if recovered:
@@ -243,12 +246,54 @@ class Lab:
             ),
         )
         write(run_dir / "project.json", project.model_dump(mode="json"))
-        run = Run(self, spec, project, record, run_dir, source, replay_sources, steps=steps)
         self.records[key] = record
+        self.submit(spec, project, record, source, replay_sources, steps)
+        return record
+
+    def submit(self, spec, project, record, source, replay_sources, steps):
+        raise NotImplementedError
+
+    def refresh(self):
+        """Embedded experiments already use the live records."""
+
+    def busy(self, project):
+        return any(
+            r["state"] in ACTIVE and r["spec"]["project"] == project for r in self.records.values()
+        )
+
+    def remaining(self, record):
+        deadline = record.get("runner", {}).get("deadline")
+        return max(0, math.ceil(deadline - now())) if deadline else None
+
+    async def close(self):
+        await self.storage.close()
+
+
+class Lab(Catalog):
+    """Local execution environment, also usable directly by CLI experiments and tests."""
+
+    def __init__(self, settings: Settings, root: Path, execute=agent.execute, *, worker=False):
+        super().__init__(settings, root, worker=worker)
+        self.execute = execute
+        self.active = {}
+        self.agents = asyncio.Semaphore(settings.max_agents)
+        self.slots = asyncio.Semaphore(settings.max_slots)
+        self.pool = asyncio.Semaphore(settings.pool.capacity if settings.pool else 1)
+
+    def busy(self, project):
+        return any(run.spec.project == project for run in self.active.values()) or super().busy(project)
+
+    def remaining(self, record):
+        if job := self.active.get(record["id"]):
+            return job.remaining_seconds
+
+    def submit(self, spec, project, record, source, replay_sources, steps):
+        key = record["id"]
+        run_dir = self.root / key
+        run = Run(self, spec, project, record, run_dir, source, replay_sources, steps=steps)
         self.active[key] = run
         run.save()
         run.task = asyncio.create_task(run.run())
-        return record
 
     def drain(self, key):
         run = self.active.get(key)
@@ -308,6 +353,12 @@ class Run:
 
     @property
     def draining(self):
+        if (
+            not self.data["drain"]
+            and "runner" in self.data
+            and (self.directory / "drain.request").exists()
+        ):
+            self.lab.drain(self.data["id"])
         return self.data["drain"]
 
     def save(self):
