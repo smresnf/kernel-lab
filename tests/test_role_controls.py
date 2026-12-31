@@ -213,7 +213,8 @@ def test_joint_rejection_survives_subset_delivery(tmp_path, defer_all):
             assert (await call("bash", command=command))["exit"] == 0
 
         if lead:
-            assert DELIVERY_SKILL in prompt and settings.reasoning_effort == "max"
+            assert (DELIVERY_SKILL in prompt) == (not resume)
+            assert settings.reasoning_effort == "max"
             status = await call("list")
             if ready := status["deliverable"]:
                 result = await handle(dict(kind="deliver", task=ready[0]))

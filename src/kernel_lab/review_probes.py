@@ -92,7 +92,7 @@ def stage(run, row, root):
     batches = {}
     for peer in old["peers"]:
         index = peer["index"]
-        if peer.get("state") != "completed" or index not in (1, 2, 3):
+        if peer.get("state") != "completed" or type(index) is not int or not 1 <= index <= 64:
             continue
         seen = peer.get("executor", {}).get("input_sha256", {})
         if seen.get("/tests/samples.json") != digest:
@@ -119,7 +119,7 @@ def stage(run, row, root):
 
 
 def command(index, batch):
-    if index not in (1, 2, 3) or batch["entry"] not in ("repro.sh", "repro.py"):
+    if type(index) is not int or not 1 <= index <= 64 or batch["entry"] not in ("repro.sh", "repro.py"):
         raise ValueError("无效的探针入口")
     if not all(
         feedback.PROBE.fullmatch(name) and re.fullmatch("[0-9a-f]{64}", digest)

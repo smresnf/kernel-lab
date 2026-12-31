@@ -1,4 +1,21 @@
-"""Link two candidate reviews to one fresh full-scope review in the same run."""
+"""Project review sizes, independent receipts and reuse for an identical integration."""
+
+
+def minimum(record, integrated):
+    if not record.get("settings", {}).get("parallel_review"):
+        return 1
+    return 3 if integrated else 2
+
+
+def team_size(record, requested=None, *, integrated=False, limit=64, defer=False):
+    """Zero may defer a submission. It cannot count as a completed review."""
+    floor = minimum(record, integrated)
+    if requested is None:
+        return floor
+    maximum = max(floor, limit) if floor > 1 else 1
+    if type(requested) is int and (floor <= requested <= maximum or (defer and requested == 0)):
+        return requested
+    raise ValueError(f"本项目此次验收需要 {floor} 至 {maximum} 人，留空按项目默认配置")
 
 
 def _controlled(review, scope, record=None, *, ordinary_only=False):
@@ -112,6 +129,30 @@ def _passed(review, command, count):
     return len({p["id"] for p in peers}) == len({p["executor"]["uid"] for p in peers}) == count
 
 
+def accepted(record, dev, review):
+    """Check the selected version, including any explicitly requested independent votes."""
+    if not (
+        dev["role"] == "dev"
+        and dev["state"] == "completed"
+        and dev.get("candidate")
+        and review
+        and review["state"] == "completed"
+        and review.get("verdict") == "pass"
+        and dev["candidate"]["sha"] == review.get("sha")
+    ):
+        return False
+    if "reviewers" not in review:
+        return True
+    try:
+        count = team_size(record, review["reviewers"])
+    except ValueError:
+        return False
+    if count == 1:
+        return True
+    command = _controlled(review, "targeted", record)
+    return bool(command and _passed(review, command, count))
+
+
 def single_source(record, review):
     """Resolve the exact submitted version, never a lane's latest attempt."""
     if not review.get("integrated") or not review.get("sha") or review.get("base") != record["base"]:
@@ -134,7 +175,11 @@ def single_source(record, review):
 
 def reusable(record, review):
     """Called after the full check and again at publication. Never follow historical links."""
-    if record.get("replay") or not record.get("settings", {}).get("parallel_review"):
+    if (
+        record.get("replay")
+        or "reviewers" in review
+        or not record.get("settings", {}).get("parallel_review")
+    ):
         return None
     source = single_source(record, review)
     if not source:
@@ -143,6 +188,7 @@ def reusable(record, review):
     if (
         not prior
         or prior.get("role") != "review"
+        or prior.get("reviewers", 2) != 2
         or prior.get("integrated")
         or not prior.get("id")
         or prior.get("sha") != review["sha"]
@@ -266,6 +312,10 @@ def _phased(review, command, *, published=False):
 
 def valid_team(record, review, *, published=False):
     peers = review.get("peers", [])
+    try:
+        count = team_size(record, review.get("reviewers"), integrated=True)
+    except ValueError:
+        return False
     if "reused_review" in review:
         original = reusable(record, review)
         if not original or original["id"] != review["reused_review"]:
@@ -273,15 +323,17 @@ def valid_team(record, review, *, published=False):
         if not _passed(review, _controlled(review, "full"), 1):
             return False
         return all(p["executor"]["uid"] != peers[0]["executor"]["uid"] for p in original["peers"])
-    if review.get("pipeline") or any(
-        "reused_check" in c or (peers and "live_checks" in c) for c in review.get("commands", [])
+    if (
+        (count > 1 and "reviewers" in review)
+        or review.get("pipeline")
+        or any("reused_check" in c or (peers and "live_checks" in c) for c in review.get("commands", []))
     ):
         command = _controlled(review, "full", record)
         return bool(
             command
-            and _passed(review, command, 3)
+            and _passed(review, command, count)
             and ("pipeline" not in review or _phased(review, command, published=published))
         )
-    if record.get("settings", {}).get("parallel_review") and len(peers) != 3:
+    if count > 1 and len(peers) != count:
         return False
     return all(p["state"] == "completed" and p["verdict"] == "pass" for p in peers)

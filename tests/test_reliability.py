@@ -19,9 +19,9 @@ from kernel_lab import (
     oci,
     phased,
     pods,
+    records,
     review_flow,
     reviews,
-    runtime,
     sandbox,
     verification,
 )
@@ -111,8 +111,8 @@ def test_extra_pod_start_failure_releases_other_workers(monkeypatch, tmp_path, e
     @asynccontextmanager
     async def member(seconds, ready):
         if active:
-            assert runtime.receipt(row)["busy"] == 1
-            assert runtime.receipt(row)["pending_pods"] == 1
+            assert records.receipt(row)["busy"] == 1
+            assert records.receipt(row)["pending_pods"] == 1
             await pods.connect(fail)
         active.append(True)
         try:
@@ -133,7 +133,7 @@ def test_extra_pod_start_failure_releases_other_workers(monkeypatch, tmp_path, e
     assert ret is None and builder.info["shards"]["fallback"]
     assert not builder.info["shards"]["workers"] and not active
     assert not any(g.locked() for g in flow.gates)
-    assert runtime.receipt(row)["busy"] == 0
+    assert records.receipt(row)["busy"] == 0
     assert row["auxiliary"][0]["executor"]["released"]
 
 

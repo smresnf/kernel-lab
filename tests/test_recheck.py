@@ -18,7 +18,18 @@ from uuid import uuid4
 
 import pytest
 
-from kernel_lab import check_cache, feedback, local_inputs, oci, pods, repo, reviews, verification
+from kernel_lab import (
+    check_cache,
+    continuation,
+    feedback,
+    local_inputs,
+    oci,
+    pods,
+    repo,
+    reviews,
+    verification,
+)
+from kernel_lab.acceptance import Acceptance
 from kernel_lab.config import Launch, Settings
 from kernel_lab.inputs import Projection
 from kernel_lab.runtime import Lab, Run
@@ -248,20 +259,19 @@ async def simulation(tmp_path, monkeypatch):
     combined = run.new("integration", 13)
     combined.update(state="completed", candidate=dev["candidate"], sources=[dev["id"]])
     repo.branch(work, folder / combined["id"] / "work")
-    run.candidates.extend([dev, combined])
     boxes = Boxes(tmp_path)
     boxes.sources = {repo.revision(base): base, repo.revision(work): work}
     monkeypatch.setattr(local_inputs, "kubectl", boxes.kubectl)
     monkeypatch.setattr(local_inputs, "localize", boxes.localize)
     monkeypatch.setattr(pods, "allocate", boxes.allocate)
     monkeypatch.setattr(verification, "execute", boxes.execute)
-    monkeypatch.setattr(run, "pod_review", boxes.review)
+    monkeypatch.setattr(run.acceptance, "pod_review", boxes.review)
 
-    async def review(index=13):
-        row = run.new("review", index, "d" + str(index))
+    async def review(index=13, *, reviewers=None):
+        row = run.new("review", index, "d" + str(index), reviewers=reviewers)
         run.history[row["lane"]] = []
         row.update(state="running", started=time.time())
-        await run.review(row)
+        await run.acceptance.review(row)
         row.update(state="completed", ended=time.time())
         return row
 
@@ -279,7 +289,7 @@ def test_same_review_schema_for_all_turns_only_final_answer_counts(tmp_path, mon
         run, _, _ = await simulation(tmp_path, monkeypatch)
         (run.directory / "project.json").write_text(run.project.model_dump_json())
         row = run.new("review", 13, "d13")
-        row["sha"] = run.candidates[-1]["candidate"]["sha"]
+        row["sha"] = run.candidate("d13")["candidate"]["sha"]
         run.history[row["lane"]] = []
         member = dict(id="r13-p1", index=1, focus="test", executor={"pod": "test"})
         row["peers"] = [member]
@@ -311,7 +321,7 @@ def test_same_review_schema_for_all_turns_only_final_answer_counts(tmp_path, mon
         flow.built.set()
         flow.checked.set()
         try:
-            answer = await Run.pod_review(run, row, flow, member)
+            answer = await Acceptance.pod_review(run.acceptance, row, flow, member)
             assert schemas == [agent.REVIEW_SCHEMA] * 3
             assert answer["verdict"] == "reject"
         finally:
@@ -407,7 +417,7 @@ def test_scopes_are_distinct_and_new_counterexamples_go_to_current_reviewers(tmp
         assert full["reused_review"] == retry["id"]
         assert full["verdict"] == "pass"
         assert len(boxes.checks) == 3 and len(list(run.projection.root.glob("checked-*"))) == 1
-        monkeypatch.setattr(run, "attachments", lambda *_: {"new-probe.cpp": b"int main(){}"})
+        monkeypatch.setattr(continuation, "attachments", lambda *_: {"new-probe.cpp": b"int main(){}"})
         changed = await review()
         assert changed["verdict"] == "pass" and "reused_review" not in changed
         command = changed["commands"][0]
@@ -510,9 +520,11 @@ def test_disabled_reuse_does_not_join_an_inflight_check(tmp_path, monkeypatch):
 
         monkeypatch.setattr(run, "command", command)
         rows = [dict(id=name, commands=[]) for name in ("r1", "r2")]
-        results = await asyncio.gather(*(run.baseline(row, "main", "test", "verify") for row in rows))
+        results = await asyncio.gather(
+            *(run.acceptance.baseline(row, "main", "test", "verify") for row in rows)
+        )
         assert [r["producer"] for r in results] == ["r1", "r2"]
-        assert not run.baselines
+        assert not run.acceptance.baselines
 
     asyncio.run(test())
 
@@ -623,7 +635,7 @@ def test_single_reviewer_uses_the_checked_pod_after_live_tests(tmp_path, monkeyp
             row["commands"].append(dict(kind="pod", exit=0, state="completed"))
             return dict(verdict="pass", summary="ok", reproduction="/out/build/probe")
 
-        monkeypatch.setattr(run, "pod_review", probe)
+        monkeypatch.setattr(run.acceptance, "pod_review", probe)
         row = await review()
         assert row["verdict"] == "pass" and reviews.valid_team(run.data, row)
         assert len(boxes.checks) == 3 and not boxes.active
@@ -842,8 +854,8 @@ def test_phased_full_review_requires_independent_commands_and_final_evidence(
         run, boxes, review = await simulation(tmp_path, monkeypatch)
         run.data["spec"] = run.spec.model_dump(mode="json")
         other = run.new("dev", 12)
-        other.update(state="completed", candidate=run.candidates[0]["candidate"])
-        run.candidates[-1]["sources"].append(other["id"])
+        other.update(state="completed", candidate=run.candidate("d11")["candidate"])
+        run.candidate("d13")["sources"].append(other["id"])
         checks = run.project.pod_check
         checks.phased_review = True
         native = "ctest --no-tests=error --output-junit ctest-demo.xml"
@@ -928,7 +940,7 @@ fi
 
             return json.loads(await flow.judge(member, folder, turn))
 
-        monkeypatch.setattr(run, "pod_review", judge)
+        monkeypatch.setattr(run.acceptance, "pod_review", judge)
         async with asyncio.timeout(20):
             row = await review()
         assert len(probes) == 3 and probes == plans
@@ -990,7 +1002,7 @@ def test_checkout_cleanup_error_does_not_override_review(tmp_path, monkeypatch, 
             async def incomplete(*args):
                 raise RuntimeError("no evidence")
 
-            monkeypatch.setattr(run, "verify_candidate", incomplete)
+            monkeypatch.setattr(run.acceptance, "verify_candidate", incomplete)
             with pytest.raises(RuntimeError, match="no evidence"):
                 await review()
             row = run.data["agents"][-1]
@@ -1001,5 +1013,37 @@ def test_checkout_cleanup_error_does_not_override_review(tmp_path, monkeypatch, 
         assert "checkout busy" in row["cleanup_errors"][0]
         await run.workspaces.close()
         run.projection.close()
+
+    asyncio.run(test())
+
+
+def test_requested_reviewers_respect_project_and_share_only_controlled_work(tmp_path, monkeypatch):
+    async def test():
+        run, boxes, review = await simulation(tmp_path, monkeypatch)
+        for count in [0, 1, 2, True, 3.0, run.lab.settings.max_agents + 1]:
+            with pytest.raises(ValueError):
+                reviews.team_size(run.data, count, integrated=True, limit=run.lab.settings.max_agents)
+        with pytest.raises(ValueError):
+            reviews.team_size(run.data, 1)
+        assert reviews.team_size(run.data, 3) == 3
+        assert reviews.team_size(run.data, 4, integrated=True) == 4
+        try:
+            targeted = await review(11, reviewers=3)
+            full = await review(reviewers=4)
+            assert targeted["verdict"] == full["verdict"] == "pass"
+            assert len(targeted["peers"]) == 3 and len(full["peers"]) == 4
+            assert len(set(boxes.probes)) == 7 and len(boxes.checks) == 3
+            assert reviews.accepted(run.data, run.candidate("d11"), targeted)
+            assert not reviews.accepted(
+                run.data, run.candidate("d11"), dict(targeted, peers=targeted["peers"][:-1])
+            )
+            assert "reused_review" not in full
+            assert reviews.valid_team(run.data, full)
+            assert not reviews.valid_team(run.data, dict(full, peers=full["peers"][:-1]))
+            assert not reviews.valid_team(run.data, dict(full, reviewers=2, peers=full["peers"][:2]))
+            assert not boxes.active
+        finally:
+            await run.workspaces.close()
+            run.projection.close()
 
     asyncio.run(test())

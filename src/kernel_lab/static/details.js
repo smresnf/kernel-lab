@@ -255,7 +255,9 @@ function coordination(d) {
       Array.from(jobs.values(), (a) => {
         const review = d.agents.findLast((r) => r.candidate_of === a.id);
         const outcome = review?.verdict || review?.state || a.state;
-        const status = review && !review.verdict && ["running", "waiting"].includes(outcome) ? "验收中" : "";
+        const status = !review && a.candidate && a.reviewers === 0
+          ? "未送验"
+          : review && !review.verdict && ["running", "waiting"].includes(outcome) ? "验收中" : "";
         return `<div class="assignment">${action("agent", a.id, esc(a.name))}<span title="${esc(a.goal)}">${esc(a.goal)}</span>
         ${badge(outcome, status || null)}</div>`;
       }).join("") || '<p class="note">主 Agent 正在探索仓库，分工后会在这里显示各自的目标。</p>'
@@ -417,6 +419,7 @@ function decisionInfo({ request: req, result }) {
     source,
     source && target ? "→" : "",
     target,
+    req.reviewers === 0 ? "先存提交" : req.reviewers ? req.reviewers + " 人验收" : "",
   ].filter(Boolean).join(" ");
   const review = !result.error && target && (byId(result.review) || run.agents.find((a) => a.candidate_of === target));
   return {
@@ -625,7 +628,7 @@ function runDialog(act, id) {
       if (run.spec.coordinated) {
         panel(
           "接续未完成任务",
-          `<form data-form="continue"><p>主 Agent 会查看历史未完成任务，自行选择接续或暂缓。接续时恢复原开发会话、提交和验收反例，重新独立验收。如有新交付，旧改动会与已验收版本做三方合并，冲突交给原开发者。</p>
+          `<form data-form="continue"><p>主 Agent 可接续原会话、换人重做、送验已有提交或暂缓。已保存的提交和反例会保留。如有新交付，旧改动会与已验收版本做三方合并，冲突交给原开发者。</p>
             <label class="field">本轮总目标<textarea name="goal" required maxlength="4000" rows="5">${esc(run.spec.goal)}</textarea></label>
             ${limit}${roleEditor(run.settings.role_models)}${footer("启动接续")}</form>`,
         );

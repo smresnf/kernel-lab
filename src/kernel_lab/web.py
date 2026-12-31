@@ -34,7 +34,8 @@ from .config import Goal, Harness, Launch, Minutes, Settings, Strict, state_dir,
 from .insights import compiles
 from .nodes import Monitor
 from .projects import NewProject, Projects, Selection
-from .runtime import Lab, receipt, summary, write
+from .records import receipt, summary, write
+from .runtime import Lab
 
 STATIC = Path(__file__).parent / "static"
 

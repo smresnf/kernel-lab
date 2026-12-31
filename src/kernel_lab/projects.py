@@ -8,7 +8,7 @@ from pydantic import Field, StringConstraints, TypeAdapter
 from . import repo, sources
 from .config import Goal, Mount, Project, Repository, Settings, Slug, Strict
 from .delivery import Delivery
-from .runtime import write
+from .records import write
 
 
 class Selection(Strict):

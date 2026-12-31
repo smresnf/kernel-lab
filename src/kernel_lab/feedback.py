@@ -246,24 +246,6 @@ def decision_evidence(records):
     return dict(recent_seconds=times, estimated_seconds=estimates, failed_cases=list(cases.values())[:6])
 
 
-def last_plan(record, dev):
-    """Read the lead's own decision for this version, including a first automatic repair."""
-    for turn in reversed(record["agents"]):
-        for action in reversed(turn.get("decisions", [])):
-            request, result = action["request"], action["result"]
-            if "error" in result or request.get("kind") not in ("retry", "dispatch"):
-                continue
-            target = result.get("next", result.get("task"))
-            if target != dev["id"] and not (
-                request["kind"] == "dispatch" and target == dev["lane"] and dev.get("attempt") == 2
-            ):
-                continue
-            plan = {k: request[k][:400] for k in ("reason", "stop_when") if request.get(k)}
-            if not plan and turn.get("answer"):
-                plan["previous_summary"] = turn["answer"][-500:]
-            return dict(task=target, **plan) if plan else None
-
-
 def repair_history(records, lane, *, details=False, measure=None):
     """Include explicit alternative designs. Review usage already includes its peers."""
     records = list(records)
@@ -623,7 +605,7 @@ def review_details(index, item, paths):
         f"/out/{path}" if path == f"review{index}-{key}" else f"{key}=/out/{path}"
         for key, path in paths.items()
     )
-    if any(re.match(r"p[1-3]-", key) for key in paths):
+    if any(re.match(r"p[1-9]\d*-", key) for key in paths):
         names += f"。按验收人编号区分同名文件，复现时按原名去掉 review{index}-pN- 前缀。"
     label = "整合验收退回" if item.get("integrated") else "退回"
     return (

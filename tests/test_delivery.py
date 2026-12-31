@@ -9,7 +9,8 @@ import pytest
 
 from kernel_lab import delivery, feedback, git_cache, repo
 from kernel_lab.config import Launch, Settings
-from kernel_lab.runtime import Lab, finish_record
+from kernel_lab.records import finish_record
+from kernel_lab.runtime import Lab
 
 
 def configuration(tmp_path):

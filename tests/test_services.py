@@ -13,7 +13,7 @@ import pytest
 from kernel_lab import pods, repo, sandbox, timings, verification
 from kernel_lab.config import PodCheck, Settings
 from kernel_lab.inputs import Projection
-from kernel_lab.runtime import payload_files
+from kernel_lab.sessions import payload_files
 
 
 @pytest.fixture

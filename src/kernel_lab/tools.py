@@ -52,38 +52,34 @@ def lead_tools():
     async def dispatch(
         goal: str,
         sources: list[str] | None = None,
-        reason: str = "",
-        stop_when: str = "",
+        reviewers: int | None = None,
         covers: list[str] | None = None,
     ) -> dict:
         """Start an independent task with optional accepted patches in /out/d1.patch etc.
         Only list exact source IDs in covers if this task must also deliver their full goals.
-        Supplying the same source versions in any order includes their joint rejection reports and files.
+        Set reviewers=0 to save without review, omit for project defaults, or request a larger team.
         """
         return await call(
             kind="dispatch",
             goal=goal,
             sources=sources or [],
-            reason=reason,
-            stop_when=stop_when,
+            reviewers=reviewers,
             covers=covers or [],
         )
 
     @mcp.tool()
-    async def redesign(task: str, reason: str, stop_when: str) -> dict:
-        """Give an exact rejected version's goal and counterexamples to a fresh developer.
-        Starts from the round baseline without the old patch or thread. Record why and when to stop.
+    async def redesign(task: str, reviewers: int | None = None) -> dict:
+        """Give an exact rejected version's goal and evidence to a fresh developer on this baseline.
+        Review options are the same as dispatch. Does not transfer the rejected patch or thread.
         """
-        return await call(kind="dispatch", redesign_from=task, reason=reason, stop_when=stop_when)
+        return await call(kind="dispatch", redesign_from=task, reviewers=reviewers)
 
     @mcp.tool()
-    async def retry(task: str, direction: str = "", reason: str = "", stop_when: str = "") -> dict:
-        """Resume the original thread for one revision and review. Use an exact unfinished or rejected ID.
-        Optionally suggest a direction to the developer without changing the acceptance goal.
+    async def retry(task: str, direction: str = "", reviewers: int | None = None) -> dict:
+        """Resume the original thread for one revision of an exact unfinished or rejected ID.
+        Optionally suggest a direction without changing the goal. Same review options as dispatch.
         """
-        return await call(
-            kind="retry", task=task, direction=direction, reason=reason, stop_when=stop_when
-        )
+        return await call(kind="retry", task=task, direction=direction, reviewers=reviewers)
 
     @mcp.tool(name="list")
     async def tasks() -> dict:
@@ -101,12 +97,13 @@ def lead_tools():
         return await call(kind="integrate", tasks=tasks)
 
     @mcp.tool()
-    async def verify(task: str) -> dict:
-        """Check an integration in the background without publishing, or recheck a dev commit
+    async def verify(task: str, reviewers: int | None = None) -> dict:
+        """Review a saved dev commit or integration without publishing. Optionally request more reviewers.
+        Can recheck a dev commit
         with missing or uncertain review, or an accepted historical source of a rejected integration.
         Never reroll a rejected development version or a pass from this round.
         """
-        return await call(kind="verify", task=task)
+        return await call(kind="verify", task=task, reviewers=reviewers)
 
     @mcp.tool()
     async def deliver(task: str) -> dict:

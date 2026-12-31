@@ -97,6 +97,10 @@ def test_selective_resume_after_delivery_and_defer_across_rounds(tmp_path):
                 for goal in ["left", "right"]:
                     await call("dispatch", goal=goal, sources=["d1"])
                 return "wait"
+            if number == 1 and status["tasks"][1]["id"] == "d2":
+                for target in ("d2", "d3"):
+                    await call("retry", task=target)
+                return "retry both"
             if number == 2 and status["tasks"][0]["id"] == "d2v3":
                 assert "error" in await handle(dict(kind="retry", task="d2v2"))
                 await call("retry", task="d2v3")
@@ -210,6 +214,11 @@ def test_corrupt_task_does_not_start_another_session_or_block_sibling(tmp_path, 
                         await handle(dict(kind="dispatch", goal=f"fix {i}"))
                     else:
                         await handle(dict(kind="retry", task=f"d{i}v2"))
+            elif not first:
+                state = await handle(dict(kind="list"))
+                for task in state["tasks"]:
+                    if not task["running"] and task["attempt"] == 1:
+                        assert "next" in await handle(dict(kind="retry", task=task["id"]))
             return "waiting"
         await handle(
             dict(kind="bash", command=f"echo {key} > /out/repro.txt" if review else f"echo {key} >>name")
@@ -330,6 +339,8 @@ def test_control_plane_continues_only_explicitly_linked_run(tmp_path):
                 return "defer"
             if not resume:
                 await handle(dict(kind="dispatch", goal="fix"))
+            elif tasks["tasks"][0]["id"] == "d1":
+                await handle(dict(kind="retry", task="d1"))
             return "wait"
         if review:
             await handle(dict(kind="bash", command="cat name"))
@@ -538,6 +549,8 @@ def test_integrated_probes_travel_with_sources_and_survive_continuation(tmp_path
                 return str(await handle(dict(kind="verify", task=merged["id"])))
             if key == "l3":
                 return str(await handle(dict(kind="dispatch", goal="coordinate", sources=["d1"])))
+            if key == "l4":
+                return str(await handle(dict(kind="retry", task="d3")))
             return "done"
 
         async def sh(command):
@@ -589,9 +602,12 @@ def test_saved_commit_survives_lost_worker_and_keeps_latest_usage(tmp_path, defe
             if not resume and not second:
                 return str(await handle(dict(kind="dispatch", goal="fix")))
             if not second and key == "l2":
+                assert (await handle(dict(kind="retry", task="d1")))["next"] == "d1v2"
+                return "retry"
+            if not second and key == "l3":
                 assert (await handle(dict(kind="retry", task="d1v2")))["next"] == "d1v3"
                 return "revise"
-            if not second and key == "l3" or second and not resume:
+            if not second and key == "l4" or second and not resume:
                 if not second:
                     assert info["tasks"][0]["id"] == "d1v3"
                     assert "error" in await handle(dict(kind="retry", task="d1v3"))
@@ -843,7 +859,6 @@ def test_lead_can_switch_developer_with_evidence_but_no_old_solution(tmp_path, j
     cfg = settings(tmp_path)
     old = "d1" if joint else "d1v3"
     new = "d3" if joint or disconnect else "d2"
-    plan = dict(reason="check the invariant", stop_when="same failure class")
     expected = ["r2"] if joint else ["r1", "r1v2", "r1v3"]
 
     async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
@@ -868,23 +883,25 @@ def test_lead_can_switch_developer_with_evidence_but_no_old_solution(tmp_path, j
             tasks = status["tasks"]
             if not status["unfinished"] and not status["related_versions"]:
                 if not tasks:
-                    await call("dispatch", goal="repair this defect", **plan)
+                    await call("dispatch", goal="repair this defect")
                     return "start"
                 dev = tasks[0]
-                assert dev["last_decision"]["stop_when"] == plan["stop_when"]
-                if key == "l2":
+                assert "changes" not in dev and "repair_history" not in dev
+                if dev["id"] == "d1" and not joint:
+                    await call("retry", task="d1")
+                    return "first revision"
+                if key == "l2" or dev["id"] == "d1v2":
                     if joint:
                         assert "error" in await handle(dict(kind="dispatch", redesign_from="d1"))
                         await integrate("d1")
                     else:
-                        await call("retry", task="d1v2", direction="old suggestion", **plan)
+                        await call("retry", task="d1v2", direction="old suggestion")
                     return "decision"
                 assert dev["id"] == old
+                dev = await call("inspect", task=old)
                 assert dev["repair_history"]["rejections"] == len(expected)
                 if joint:
                     assert dev["repair_history"]["recent"][-1]["integration"] == "d2"
-                else:
-                    assert dev["last_decision"] == dict(task="d1v3", **plan)
                 return "pause this approach"
             assert status["previous_lead_note"] == "pause this approach"
             assert "未交付" in status["previous_conclusion"]
@@ -896,15 +913,15 @@ def test_lead_can_switch_developer_with_evidence_but_no_old_solution(tmp_path, j
                     assert "error" in await handle(dict(kind="dispatch", redesign_from=old, **invalid))
                 for stale in ("d1v2", "d42"):
                     assert "error" in await handle(dict(kind="dispatch", redesign_from=stale))
-                start = await call("dispatch", redesign_from=old, **plan)
+                start = await call("dispatch", redesign_from=old)
                 assert start == dict(
                     task="d2" if disconnect and not tasks else new, goal="repair this defect"
                 )
                 assert "error" in await handle(dict(kind="dispatch", redesign_from=old))
                 return "fresh design"
             assert not status["unfinished"] and status["related_versions"][0]["id"] == old
-            assert tasks[-1]["last_decision"] == dict(task=new, **plan)
-            assert tasks[-1]["changes"] == dict(
+            assert "changes" not in tasks[-1]
+            assert (await call("inspect", task=new))["changes"] == dict(
                 other=dict(files=1, added=1, removed=0), tests=dict(files=1, added=1, removed=0)
             )
             await integrate(new)
@@ -917,7 +934,7 @@ def test_lead_can_switch_developer_with_evidence_but_no_old_solution(tmp_path, j
             raise pods.ForwardLost("disconnected")
         if key in (new, "r" + new[1:]):
             assert not resume and "repair this defect" in prompt
-            assert plan["reason"] not in prompt and "old suggestion" not in prompt
+            assert "old suggestion" not in prompt
             await sh("! grep old name && test ! -f /out/d1.patch")
             for i, probe in enumerate(expected, 1):
                 await sh(f"grep -x {probe} /out/review{i}-repro.txt")
@@ -1009,5 +1026,59 @@ def test_concurrent_rechecks_respect_single_inflight_slot(tmp_path):
         assert not [a for a in record["agents"] if a.get("error")]
         assert sum("并发已满" in r.get("error", "") for r in seen) == 2
         assert len([a for a in record["agents"] if a.get("recheck")]) == 1
+
+    asyncio.run(run())
+
+
+def test_first_rejection_can_go_to_new_developer_with_only_accepted_inputs(tmp_path):
+    cfg = settings(tmp_path)
+    root = tmp_path / "runs"
+    calls = []
+
+    async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
+        key = directory.name
+        event("thread", resume or key)
+
+        async def call(kind, **kwargs):
+            result = await handle(dict(kind=kind, **kwargs))
+            assert "error" not in result, result
+            return result
+
+        if lead:
+            if key == "l1":
+                await call("dispatch", goal="reference")
+            elif key == "l2":
+                await call("dispatch", goal="combine", sources=["d1"], covers=["d1"])
+            elif key == "l3":
+                assert (await call("inspect", task="d2"))["review"]["verdict"] == "reject"
+                await call("dispatch", redesign_from="d2")
+                assert "error" in await handle(dict(kind="dispatch", redesign_from="d2"))
+            return "done"
+
+        calls.append(key)
+        if key in ("d3", "r3"):
+            assert not resume and "reference" in prompt and "combine" in prompt
+            assert "d1.patch" in prompt and "d2.patch" not in prompt
+            probe = "grep reference /out/d1.patch && grep rejected /out/review1-repro.txt && test ! -f /out/d2.patch && ! grep discarded name"
+            assert (await call("bash", command=probe))["exit"] == 0
+        if review:
+            await call("bash", command="echo rejected >/out/repro.txt")
+            return json.dumps(
+                dict(verdict="reject" if key == "r2" else "pass", summary=key, reproduction="check")
+            )
+        line = dict(d1="reference", d2="discarded", d3="reference replacement")[key]
+        await call("bash", command=f"echo {line} >>name")
+        return "version"
+
+    async def run():
+        lab = Lab(cfg, root, execute)
+        record = lab.start(launch())
+        await lab.active[record["id"]].task
+        assert not [a.get("error") for a in record["agents"] if a.get("error")]
+        assert calls == ["d1", "r1", "d2", "r2", "d3", "r3"]
+        rows = {a["id"]: a for a in record["agents"]}
+        assert rows["d3"]["covers"] == rows["d3"]["sources"] == ["d1"]
+        assert rows["r3"]["verdict"] == "pass"
+        assert rows["r3"]["goal"] == rows["d3"]["goal"] == rows["d2"]["goal"]
 
     asyncio.run(run())

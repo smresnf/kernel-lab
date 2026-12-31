@@ -36,7 +36,7 @@ function harnessFields(h) {
       ${p.check_suites.map((name) => `<option value="${esc(name)}" ${name === h.check_suite ? "selected" : ""}>${esc(name)}</option>`).join("")}</select></label>`
         : ""
     }
-    <p class="note">时限包含排队、开发和验收。留空不限时，可随时排空。${p.parallel_review ? "单项由 2 人验收。整合时如能沿用唯一候选的两份回执，再由 1 人复核，其他情况由 3 人验收。" : ""}</p>`;
+    <p class="note">时限包含排队、开发和验收。留空不限时，可随时排空。${p.parallel_review ? "单项默认 2 人，整合默认 3 人。主 Agent 可延后送验或增加人数。" : ""}</p>`;
 }
 function adjustMode(form, changed = false) {
   const { developers, reviewers, mode } = form.elements;

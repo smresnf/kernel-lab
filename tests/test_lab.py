@@ -10,9 +10,23 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 
-from kernel_lab import agent, appserver, feedback, repo, reviews, samples, sandbox, verification
+from kernel_lab import (
+    agent,
+    appserver,
+    continuation,
+    development,
+    feedback,
+    repo,
+    reviews,
+    samples,
+    sandbox,
+    verification,
+)
+from kernel_lab.acceptance import Acceptance
 from kernel_lab.config import Executor, Launch, PodCheck, PodInputs, Pool, Settings
-from kernel_lab.runtime import Lab, Run, payload_files, write
+from kernel_lab.records import write
+from kernel_lab.runtime import Lab, Run
+from kernel_lab.sessions import payload_files, pod_events
 from kernel_lab.web import create_app
 
 
@@ -103,7 +117,7 @@ def test_baseline_cancellation_is_shared_without_restarting(configuration, tmp_p
 
         def check(key):
             row = dict(id=key, lane=key, commands=[])
-            return job.baseline(row, "name", "test", "check")
+            return job.acceptance.baseline(row, "name", "test", "check")
 
         owner = asyncio.create_task(check("one"))
         await started.wait()
@@ -168,7 +182,7 @@ def fake_pods(configuration, tmp_path, monkeypatch):
     async def reviewer(executor, pod):
         yield "url", SimpleNamespace(wait=asyncio.Event().wait), "token"
 
-    monkeypatch.setattr(Run, "develop_in_pod", develop)
+    monkeypatch.setattr(development, "develop_in_pod", develop)
     monkeypatch.setattr(appserver, "connect", connect)
     monkeypatch.setattr(verification, "reviewer", reviewer)
 
@@ -358,14 +372,14 @@ def test_verification_baseline_shares_only_equal_inputs(
         await asyncio.sleep(0.1)
         return dict(executor=info, exit=0, output="ok")
 
-    original = Run.pod_review
+    original = Acceptance.pod_review
 
     async def review(self, row, result):
         assert row["executor"]["uid"] in alive
-        assert (self.directory / row["id"] / f"cmd-{len(row['commands'])}.json").is_file()
+        assert (self.run.directory / row["id"] / f"cmd-{len(row['commands'])}.json").is_file()
         return await original(self, row, result)
 
-    monkeypatch.setattr(Run, "pod_review", review)
+    monkeypatch.setattr(Acceptance, "pod_review", review)
     monkeypatch.setattr(verification, "run", run)
 
     async def verify():
@@ -941,13 +955,13 @@ def test_continue_after_drain_keeps_thread_and_starts_a_fresh_budget(configurati
         lab = Lab(configuration, root, do)
         original = lab.start(request(developers=1, minutes=minutes))
         job = lab.active[original["id"]]
-        review_candidate = job.review
+        review_candidate = job.acceptance.review
 
         async def review(row):
             await review_candidate(row)
             lab.drain(original["id"])
 
-        job.review = review
+        job.acceptance.review = review
         await job.task
         assert original["state"] == "drained" and original["agents"][-1]["verdict"] == "reject"
         old_record = root / original["id"] / "record.json"
@@ -1006,14 +1020,14 @@ def test_verification_baseline_retry_is_shared_and_bounded(
     fake_pods(configuration, tmp_path, monkeypatch)
     calls = []
     waiter = asyncio.Event()
-    baseline = Run.baseline
+    baseline = Acceptance.baseline
 
     async def observe_waiter(self, *args):
         if self.baselines:
             waiter.set()
         return await baseline(self, *args)
 
-    monkeypatch.setattr(Run, "baseline", observe_waiter)
+    monkeypatch.setattr(Acceptance, "baseline", observe_waiter)
 
     async def run(settings, check, projection, volumes, candidate, **kw):
         calls.append(candidate)
@@ -1047,7 +1061,7 @@ def test_verification_baseline_retry_is_shared_and_bounded(
             assert sorted(r["verdict"] for r in reviews) == ["pass", "uncertain"]
             return
         assert calls.count("base") == (2 if outcome in ("startup", "twice") else 1)
-        assert bool(job.baselines) == (outcome not in ("twice", "other", "test"))
+        assert bool(job.acceptance.baselines) == (outcome not in ("twice", "other", "test"))
         expected = "pass" if outcome in ("startup", "test") else "uncertain"
         assert all(r["verdict"] == expected for r in reviews)
         if outcome == "startup":
@@ -1086,7 +1100,7 @@ def test_candidate_cannot_pass_without_both_checks(configuration, tmp_path, monk
         return dict(verdict="pass", summary="ok", reproduction="")
 
     monkeypatch.setattr(verification, "run", run)
-    monkeypatch.setattr(Run, "pod_review", review)
+    monkeypatch.setattr(Acceptance, "pod_review", review)
 
     async def test():
         lab = Lab(configuration, tmp_path / "runs", execute=exercise)
@@ -1125,7 +1139,7 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
     peers = {}
     counts = {"r1": 2, "r1v2": 2, "r2": 1} if repair else {"r1": 2, "r2": 1}
     if changed:
-        original = Run.attachments
+        original = continuation.attachments
 
         def attachments(self, row, history):
             files = original(self, row, history)
@@ -1133,7 +1147,7 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
                 files["extra.txt"] = b"new material"
             return files
 
-        monkeypatch.setattr(Run, "attachments", attachments)
+        monkeypatch.setattr(continuation, "attachments", attachments)
         counts["r2"] = 3
     barriers = {key: asyncio.Barrier(n) for key, n in counts.items()}
 
@@ -1249,8 +1263,10 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
             return "wait"
         if directory.name == "l1":
             await handle(dict(kind="dispatch", goal="fix"))
+        elif repair and directory.name == "l2":
+            assert (await handle(dict(kind="retry", task="d1")))["next"] == "d1v2"
         else:
-            integrated = await handle(dict(kind="integrate", tasks=["d1"]))
+            integrated = await handle(dict(kind="integrate", tasks=["d1v2" if repair else "d1"]))
             await handle(dict(kind="verify", task=integrated["id"]))
         return "wait"
 
@@ -1259,7 +1275,7 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
     monkeypatch.setattr(verification, "reviewer", reviewer)
     monkeypatch.setattr(verification, "collect", collect)
     monkeypatch.setattr(appserver, "connect", connect)
-    monkeypatch.setattr(Run, "develop_in_pod", develop)
+    monkeypatch.setattr(development, "develop_in_pod", develop)
 
     async def check():
         lab = Lab(configuration, tmp_path / "runs", execute=lead)
@@ -1414,7 +1430,7 @@ def test_one_success_cannot_cover_another_incomplete_reviewer(
 
     async def judge(self, row, result, member):
         seen.append(member["index"])
-        event = self.pod_events(row, self.directory / row["id"], member)
+        event = pod_events(self.run, row, self.run.directory / row["id"], member)
         event("thread", member["id"])
         if member["index"] == 2:
             if problem == "unavailable":
@@ -1430,7 +1446,7 @@ def test_one_success_cannot_cover_another_incomplete_reviewer(
 
     monkeypatch.setattr(verification, "run", run)
     monkeypatch.setattr(verification.ReviewTeam, "member", member)
-    monkeypatch.setattr(Run, "pod_review", judge)
+    monkeypatch.setattr(Acceptance, "pod_review", judge)
 
     async def check():
         lab = Lab(configuration, tmp_path / "runs", execute=exercise)

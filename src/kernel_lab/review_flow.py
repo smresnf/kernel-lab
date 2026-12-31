@@ -142,7 +142,7 @@ class Flow:
         self.row["pipeline"] = dict(started=timestamp(), independent_probe=True)
         live.push_async_callback(self.close)
         self.permit()
-        self.review = asyncio.create_task(self.run.review_team(self.row, self, self.team))
+        self.review = asyncio.create_task(self.run.acceptance.review_team(self.row, self, self.team))
         self.tasks.append(self.review)
 
     @asynccontextmanager

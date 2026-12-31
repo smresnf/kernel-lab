@@ -67,13 +67,21 @@ def test_lead_assigned_repair_and_independent_integration(tmp_path):
                     return "wait"
                 if any(t["running"] for t in status["tasks"]):
                     return "wait"
-                a = await handle(dict(kind="inspect", task="d1"))
+                current = next(t["id"] for t in status["tasks"] if t["id"].startswith("d1"))
+                a = await handle(dict(kind="inspect", task=current))
+                if a["id"] == "d1":
+                    assert a["review"]["verdict"] == "reject"
+                    assert (await handle(dict(kind="retry", task="d1")))["next"] == "d1v2"
+                    return "retry"
                 assert a["id"] == "d1v2" and a["review"]["verdict"] == "pass"
                 assert "fixed A" in a["diff"]
+                assert (await handle(dict(kind="inspect", task="d1")))["review"]["verdict"] == "reject"
+                assert "error" in await handle(dict(kind="integrate", tasks=decisions))
+                selected = [current, "d2"]
                 assert "error" in await handle(dict(kind="integrate", tasks=["d1", "d1v2"]))
-                merged = await handle(dict(kind="integrate", tasks=decisions))
+                merged = await handle(dict(kind="integrate", tasks=selected))
                 assert merged["files"] == ["a", "b"], merged
-                assert (await handle(dict(kind="integrate", tasks=decisions)))["id"] == merged["id"]
+                assert (await handle(dict(kind="integrate", tasks=selected)))["id"] == merged["id"]
                 assert "error" in await handle(dict(kind="verify", task="d1"))
                 assert (await handle(dict(kind="verify", task=merged["id"])))["review"] == "r3"
             return "wait"
@@ -162,14 +170,22 @@ def test_repeated_rejections_need_one_lead_decision_per_version(tmp_path, decisi
             [item] = (await handle(dict(kind="list")))["tasks"]
             seen.append(item["id"])
             assert not item["running"]
+            delta = json.loads(prompt.split("\n")[-1])
+            assert delta["finished"][0]["task"] == item["id"]
+            assert delta["active"] == [] and "both fixes" not in prompt
+            if key == "l2":
+                assert item["id"] == "d1" and item["review"]["verdict"] == "reject"
+                if decision != "stop":
+                    assert (await handle(dict(kind="retry", task="d1")))["next"] == "d1v2"
+                return "decided"
             if decision == "unchanged":
                 [last] = (await handle(dict(kind="list")))["unfinished"]
                 assert last["id"] == "d1" and last["review"]["verdict"] == "reject"
-                if key == "l2":
+                if key == "l3":
                     assert (await handle(dict(kind="retry", task="d1")))["next"] == "d1v3"
                 return "done"
             assert "error" in await handle(dict(kind="retry", task="d1"))
-            if decision == "retry" and key == "l2":
+            if decision == "retry" and key == "l3":
                 assert item["review"]["summary"] == "failed r1v2"
                 assert "task" in await handle(dict(kind="retry", task="d1v2"))
             if decision != "stop":
@@ -204,14 +220,15 @@ def test_repeated_rejections_need_one_lead_decision_per_version(tmp_path, decisi
         async with asyncio.timeout(8):
             await lab.active[rec["id"]].task
         rows = {a["id"]: a for a in rec["agents"]}
-        assert seen == (["d1v2"] if decision == "stop" else ["d1v2", "d1v3"])
+        assert seen == (["d1"] if decision == "stop" else ["d1", "d1v2", "d1v3"])
         if decision == "unchanged":
             assert rows["d1v3"]["base"] == rows["r1"]["sha"]
             assert "r1v3" not in rows
         assert all(a["state"] == "completed" for a in rows.values()), rec.get("error")
-        assert [a["id"] for a in rows.values() if a["role"] == "dev"] == ["d1", *seen]
-        assert rows["d1v2"]["resumed_thread"] == "d1"
-        assert ("r1v2" in rows) == (decision != "unchanged")
+        assert [a["id"] for a in rows.values() if a["role"] == "dev"] == seen
+        if decision != "stop":
+            assert rows["d1v2"]["resumed_thread"] == "d1"
+        assert ("r1v2" in rows) == (decision == "retry")
         if decision == "retry":
             assert rows["d1v3"]["base"] == rows["r1v2"]["sha"]
             assert rows["d1v3"]["resumed_thread"] == "d1"
@@ -601,7 +618,7 @@ def test_drain_no_new_dispatch_and_one_slot_is_sufficient(tmp_path):
 
 def test_resumed_lead_usage_preserves_native_totals_and_charges_only_delta(tmp_path):
     from kernel_lab.coordinator import account_lead_usage
-    from kernel_lab.runtime import summary
+    from kernel_lab.records import summary
 
     def row(role, key, thread, n):
         return dict(
@@ -816,5 +833,83 @@ def test_lead_may_resume_an_unstarted_connection(tmp_path, retry):
         else:
             assert rows["d1"]["redispatchable"] and rows["d1v2"]["state"] == "completed"
             assert rows["d1v2"]["restarted_from"] == "d1"
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("defer_to_next_round", [False, True])
+def test_review_when_requested_without_repeating_development(tmp_path, monkeypatch, defer_to_next_round):
+    from kernel_lab import context
+
+    cfg = project(tmp_path)
+    root = tmp_path / "runs"
+    actors, inspected = [], []
+    original = context.change_scope
+
+    def measure(*args):
+        inspected.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(context, "change_scope", measure)
+
+    async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
+        key = directory.name
+        event("thread", resume or key)
+
+        async def call(kind, **kwargs):
+            result = await handle(dict(kind=kind, **kwargs))
+            assert "error" not in result, result
+            return result
+
+        if not lead:
+            actors.append(key)
+            result = await call("bash", command="grep saved name" if review else "echo saved >>name")
+            assert result["exit"] == 0
+            if review:
+                return json.dumps(dict(verdict="pass", summary="ok", reproduction="grep saved name"))
+            return "saved"
+
+        status = await call("list")
+        assert not inspected  # listing and wakeups must never diff the checkout
+        if status["deliverable"]:
+            await call("deliver", task=status["deliverable"][0])
+        elif not status["tasks"] and not status["unfinished"]:
+            for count in [True, -1, 2, 1.0]:
+                assert "error" in await handle(dict(kind="dispatch", goal="fix", reviewers=count))
+            result = await call("dispatch", goal="fix", reviewers=0)
+            assert result["task"] == "d1"
+            assert "error" in await handle(dict(kind="dispatch", goal="fix"))
+            assert [item["id"] for item in (await call("list"))["tasks"]] == ["d1"]
+        else:
+            [item] = status["tasks"] or status["unfinished"]
+            if not item.get("review"):
+                assert actors == ["d1"] and item["sha"]
+                assert {"files", "stat", "changes", "repair_history", "diff"}.isdisjoint(item)
+                assert "error" in await handle(dict(kind="integrate", tasks=["d1"]))
+                assert "error" in await handle(dict(kind="deliver", task="d1"))
+                assert "error" in await handle(dict(kind="verify", task="d1", reviewers=0))
+                if defer_to_next_round and not status["unfinished"]:
+                    return "defer"
+                assert (await call("verify", task="d1", reviewers=1))["sha"] == item["sha"]
+                assert "error" in await handle(dict(kind="verify", task="d1"))
+            else:
+                assert item["review"]["verdict"] == "pass"
+                merged = await call("integrate", tasks=["d1"])
+                assert "error" in await handle(dict(kind="verify", task=merged["id"], reviewers=0))
+                await call("verify", task=merged["id"])
+        return "done"
+
+    async def run():
+        lab = Lab(cfg, root, execute)
+        record = lab.start(launch(developers=2))
+        await lab.active[record["id"]].task
+        if defer_to_next_round:
+            assert not record.get("integration") and actors == ["d1"]
+            lab = Lab(cfg, root, execute)
+            record = lab.continue_rejected(record["id"], uuid4())
+            await lab.active[record["id"]].task
+        assert record.get("integration") == "d2", [(a["id"], a.get("error")) for a in record["agents"]]
+        assert actors == ["d1", "r1", "r2"]
+        assert not inspected
 
     asyncio.run(run())
