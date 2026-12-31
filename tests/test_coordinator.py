@@ -695,6 +695,12 @@ def test_lead_can_coordinate_during_review_and_choose_an_earlier_pass(tmp_path, 
                 release.set()
             elif not retained.is_set():
                 assert status["deliverable"] == ["d3"]
+                update = json.loads(prompt.split("\n", 1)[1])
+                assert (
+                    update["delivery_coverage"]
+                    == status["delivery_coverage"]
+                    == {"d3": {"includes": ["d1"], "accepted_not_included": ["d2"]}}
+                )
                 assert (await call("inspect", task="d5"))["running"]
                 await call("verify", task="d4")
                 retained.set()
@@ -702,6 +708,11 @@ def test_lead_can_coordinate_during_review_and_choose_an_earlier_pass(tmp_path, 
                 if expanded == "running":
                     assert expanding.is_set() and (await call("inspect", task="d4"))["running"]
                 assert status["deliverable"] == (["d3", "d4"] if expanded == "pass" else ["d3"])
+                coverage = status["delivery_coverage"]
+                assert list(coverage) == status["deliverable"]
+                assert coverage["d3"]["accepted_not_included"] == ["d2", "d5"]
+                if expanded == "pass":
+                    assert coverage["d4"] == {"includes": ["d1", "d2"], "accepted_not_included": ["d5"]}
                 if expanded == "reject":
                     assert "error" in await handle(dict(kind="deliver", task="d4"))
                 chosen = await call("deliver", task="d3")

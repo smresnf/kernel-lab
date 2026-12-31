@@ -272,7 +272,12 @@ def test_patch_reference_only_closes_a_goal_if_reviewed_and_shipped(tmp_path, in
         event("thread", resume or uuid4().hex)
         key = directory.name
         if lead:
-            if ready := (await handle(dict(kind="list")))["deliverable"]:
+            status = await handle(dict(kind="list"))
+            if ready := status["deliverable"]:
+                assert status["delivery_coverage"][ready[0]] == {
+                    "includes": ["d1", "d2"] if include else ["d2"],
+                    "accepted_not_included": [] if include else ["d1"],
+                }
                 result = await handle(dict(kind="deliver", task=ready[0]))
                 assert result["task"] == ready[0]
                 return "wait"

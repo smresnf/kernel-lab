@@ -64,6 +64,18 @@ def design_roots(records):
     return roots
 
 
+def covered_versions(versions, sources):
+    # Only goals explicitly included in the reviewed scope travel with a
+    # delivery. Development sources alone are references to patch files.
+    delivered = set(sources)
+    stack = list(delivered)
+    while stack:
+        extra = set(versions.get(stack.pop(), {}).get("covers", ())) - delivered
+        delivered.update(extra)
+        stack.extend(extra)
+    return delivered
+
+
 def carryover(rounds):
     """Latest durable work per lane, including tasks deferred for more than one round."""
     latest = {}
@@ -77,13 +89,7 @@ def carryover(rounds):
             if item["role"] != "dev":
                 continue
             versions[key] = item
-    # Only goals explicitly included in the reviewed scope travel with a
-    # delivery. Development sources alone are references to patch files.
-    stack = list(delivered)
-    while stack:
-        extra = set(versions.get(stack.pop(), {}).get("covers", ())) - delivered
-        delivered.update(extra)
-        stack.extend(extra)
+    delivered = covered_versions(versions, delivered)
     for record in records:  # newest first
         reviews = {a["candidate_of"]: a for a in record["agents"] if a["role"] == "review"}
         for dev in reversed(record["agents"]):

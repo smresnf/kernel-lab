@@ -108,7 +108,11 @@ class Catalog:
             if existing
             else self.deliveries[old["spec"]["project"]].head() or old["base"]
         )
-        params = dict(request_id=request_id, revision=revision, goal=goal or old["spec"]["goal"])
+        # The previous round may contain one-off instructions. Individual task goals
+        # remain on their original receipts, available through the continuation.
+        if goal is None:
+            goal = "接续上一轮未完成的任务。" if old["spec"].get("coordinated") else old["spec"]["goal"]
+        params = dict(request_id=request_id, revision=revision, goal=goal)
         # Only the work is inherited. The continuation request owns its clock.
         params["minutes"] = minutes
         if role_models is not None:

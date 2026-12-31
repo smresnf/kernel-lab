@@ -629,7 +629,8 @@ function runDialog(act, id) {
         panel(
           "接续未完成任务",
           `<form data-form="continue"><p>主 Agent 可接续原会话、换人重做、送验已有提交或暂缓。已保存的提交和反例会保留。如有新交付，旧改动会与已验收版本做三方合并，冲突交给原开发者。</p>
-            <label class="field">本轮总目标<textarea name="goal" required maxlength="4000" rows="5">${esc(run.spec.goal)}</textarea></label>
+            <details><summary>上轮目标（仅供参考）</summary><p class="note">${esc(run.spec.goal)}</p></details>
+            <label class="field">本轮目标<textarea name="goal" maxlength="4000" rows="4" placeholder="留空则接续上一轮未完成的任务"></textarea></label>
             ${limit}${roleEditor(run.settings.role_models)}${footer("启动接续")}</form>`,
         );
         break;

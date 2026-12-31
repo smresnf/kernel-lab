@@ -83,7 +83,9 @@ def lead_tools():
 
     @mcp.tool(name="list")
     async def tasks() -> dict:
-        """List current work, unfinished previous tasks and the previous delivery, if any."""
+        """List current work, unfinished tasks and the last delivery. For each deliverable,
+        delivery_coverage shows included task IDs and accepted tasks outside that version.
+        """
         return await call(kind="list")
 
     @mcp.tool()
@@ -99,9 +101,10 @@ def lead_tools():
     @mcp.tool()
     async def verify(task: str, reviewers: int | None = None) -> dict:
         """Review a saved dev commit or integration without publishing. Optionally request more reviewers.
-        Can recheck a dev commit
-        with missing or uncertain review, or an accepted historical source of a rejected integration.
-        Never reroll a rejected development version or a pass from this round.
+        For an unshipped development commit in list().unfinished, including a prior pass,
+        verify its exact ID to reuse the patch and review it on this round's baseline without
+        starting development. Only current-round passes can be integrated.
+        Can also check missing or uncertain reviews. Never reroll a rejection or a current pass.
         """
         return await call(kind="verify", task=task, reviewers=reviewers)
 

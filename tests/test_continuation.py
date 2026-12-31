@@ -390,10 +390,13 @@ def test_control_plane_continues_only_explicitly_linked_run(tmp_path):
         child = grandson
         api.portal.call(completed)
         assert 10770 <= observed[-1][1] <= 10800
-        untimed = api.post(
-            "/api/runs/" + grandson["id"] + "/continue", json={"request_id": str(uuid4())}
-        )
+        next_url = "/api/runs/" + grandson["id"] + "/continue"
+        payload = {"request_id": str(uuid4())}
+        untimed = api.post(next_url, json=payload)
         assert "minutes" not in untimed.json()["spec"]
+        assert untimed.json()["spec"]["goal"] == "接续上一轮未完成的任务。"
+        assert api.post(next_url, json=payload).json()["id"] == untimed.json()["id"]
+        assert api.get("/api/runs/" + grandson["id"]).json()["spec"]["goal"] == "finish the gap"
         child = untimed.json()
         api.portal.call(completed)
         assert observed[-1][1] is None

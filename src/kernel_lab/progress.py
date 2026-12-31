@@ -2,7 +2,7 @@
 
 import time
 
-from . import context, feedback
+from . import context, feedback, reviews
 
 
 class Progress:
@@ -178,9 +178,25 @@ class Progress:
             return self.describe(delivered, True, self.delivery)
         return self.describe(self.lookup(task), True)
 
-    def deliverable(self):
+    def delivery_view(self, latest):
+        """Describe the scope of each approved combination without choosing one."""
         run = self.lab_run
-        return [a["id"] for a in run.data["agents"] if run.delivery.approved(run.data, a)]
+        rows = run.data["agents"]
+        ready = [a for a in rows if run.delivery.approved(run.data, a)]
+        coverage = {}
+        if ready:
+            versions = {a["id"]: a for a in rows if a["role"] == "dev"}
+            checks = {a["candidate_of"]: a for a in rows if a["role"] == "review"}
+            accepted = [
+                a["id"] for a in latest.values() if reviews.accepted(run.data, a, checks.get(a["id"]))
+            ]
+            for item in ready:
+                included = feedback.covered_versions(versions, item["sources"])
+                coverage[item["id"]] = dict(
+                    includes=[key for key in versions if key in included],
+                    accepted_not_included=[key for key in accepted if key not in included],
+                )
+        return dict(deliverable=list(coverage), delivery_coverage=coverage)
 
     def update(self, lanes, available):
         finished = []
@@ -201,7 +217,7 @@ class Progress:
             finished=finished,
             active=[latest[k]["id"] for k, t in self.jobs.items() if not t.done()],
             available=available,
-            deliverable=self.deliverable(),
+            **self.delivery_view(latest),
             remaining_seconds=self.lab_run.remaining_seconds,
         )
 
@@ -221,7 +237,7 @@ class Progress:
                 for a in r.data["agents"]
             ),
             tasks=[self.brief(a) for a in latest.values()],
-            deliverable=self.deliverable(),
+            **self.delivery_view(latest),
             unfinished=[
                 self.brief(dev, record=old)
                 for key, (old, dev, _) in pending.items()
