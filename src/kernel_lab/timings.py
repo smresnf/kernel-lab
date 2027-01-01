@@ -85,7 +85,7 @@ def publish(folder, suite, rows):
     temp.replace(folder / (suite + ".json"))
 
 
-async def collect(files, manifest, destination, folder, result, *, passed=None):
+async def collect(files, manifest, destination, folder, result, *, passed=None, offers=None):
     rows = result["test_timings"] = []
     pending = {}
     comparisons = []
@@ -129,6 +129,8 @@ async def collect(files, manifest, destination, folder, result, *, passed=None):
         if kind == "ctest" and tests and all(r["status"] != "failed" for r in tests):
             pending[suite] = tests
     if result.get("exit") == 0:
+        if offers:
+            offers.include(destination, result)
         if count := result.get("reuse_count"):
             data = await files.read_bytes("/out/reused-tests.json", range_header=f"bytes=0-{available}")
             selected = json.loads(data)

@@ -2,7 +2,7 @@
 
 import time
 
-from . import context, feedback, reviews
+from . import context, delivery, feedback, reviews
 
 
 class Progress:
@@ -182,7 +182,11 @@ class Progress:
         """Describe the scope of each approved combination without choosing one."""
         run = self.lab_run
         rows = run.data["agents"]
-        ready = [a for a in rows if run.delivery.approved(run.data, a)]
+        ready = [
+            a
+            for a in rows
+            if run.delivery.approved(run.data, a) and run.delivery.extends_tip(run.data, a)
+        ]
         coverage = {}
         if ready:
             versions = {a["id"]: a for a in rows if a["role"] == "dev"}
@@ -196,7 +200,9 @@ class Progress:
                     includes=[key for key in versions if key in included],
                     accepted_not_included=[key for key in accepted if key not in included],
                 )
-        return dict(deliverable=list(coverage), delivery_coverage=coverage)
+        return dict(
+            deliverable=list(coverage), delivery_coverage=coverage, published=delivery.latest(run.data)
+        )
 
     def update(self, lanes, available):
         finished = []

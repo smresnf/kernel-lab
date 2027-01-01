@@ -441,24 +441,29 @@ class Run:
         (self.directory / key).mkdir()
         return item
 
+    def finalize(self, state):
+        if current := delivery.latest(self.data):
+            self.data["integration"] = current["task"]
+        finish_record(self.data, state)
+
     async def run(self):
         try:
             async with self.timeout:
                 await self.work()
             failed = any(a["state"] in {"failed", "timeout", "interrupted"} for a in self.data["agents"])
             if self.coordinator and not self.draining:
-                failed = not self.data.get("integration")
+                failed = not (self.data.get("integration") or delivery.latest(self.data))
                 if failed:
                     self.data["error"] = "本轮未交付通过整体验收的提交，请查看主 Agent 和验收记录"
-            finish_record(self.data, "failed" if failed else "drained" if self.draining else "completed")
+            self.finalize("failed" if failed else "drained" if self.draining else "completed")
         except Exception as exc:
             if self.timeout.expired():
                 self.data.update(error="整轮总时限已到", budget_exhausted=True)
             else:
                 self.data["error"] = self.error(exc)
-            finish_record(self.data, "failed")
+            self.finalize("failed")
         except asyncio.CancelledError:
-            finish_record(self.data, "interrupted")
+            self.finalize("interrupted")
             raise
         finally:
             await self.workspaces.close()
@@ -467,17 +472,42 @@ class Run:
             if self.projection:
                 await asyncio.to_thread(self.projection.close)
 
-    async def accept_delivery(self, task):
-        """Publish the exact checked object. A concurrent round cannot replace a newer tip."""
+    async def publish(self, task):
+        """Publish an exact reviewed descendant. Leave the round and its pinned base alone."""
+        current = delivery.latest(self.data)
+        if current and current["task"] == task:
+            return current
         sha = await asyncio.to_thread(self.delivery.stage, self.data, task)
+        candidate = next(a for a in self.data["agents"] if a["id"] == task)
+        if not self.delivery.extends_tip(self.data, candidate):
+            raise ValueError("新交付必须包含已发布的全部任务并继承其提交，请重新整合并独立验收")
         if self.draining:
-            return
-        expected = self.data["delivery_base"]
-        self.data["publication"] = dict(task=task, sha=sha, expected=expected)
+            raise ValueError("正在排空，未交付")
+        previous = current["sha"] if current else None
+        expected = previous or self.data["delivery_base"]
+        intent = dict(task=task, sources=candidate["sources"], sha=sha, expected=expected, at=now())
+        self.data["publication"] = intent
         self.save()
-        self.delivery.advance(sha, expected, run=self.data["id"])
-        self.data["integration"] = task
+        try:
+            self.delivery.advance(sha, expected, run=self.data["id"], previous=previous)
+        except Exception:
+            if current:
+                self.data["publication"] = current
+            else:
+                self.data.pop("publication")
+            self.save()
+            raise
+        self.data.setdefault("publications", []).append(intent)
         self.save()
+        return intent
+
+    def finish_delivery(self):
+        current = delivery.latest(self.data)
+        if not current:
+            raise ValueError("本轮尚未发布通过整体验收的版本")
+        self.data["integration"] = current["task"]
+        self.save()
+        return current
 
     async def work(self):
         if self.project.shared:

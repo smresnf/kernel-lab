@@ -203,7 +203,7 @@ function tabs(d) {
           const cases = checks(r);
           const label = !d.replay && a.role === "integration" && r?.state === "completed" &&
             r.verdict === "pass" && r.sha === hash
-            ? (d.integration === a.id ? "已交付" : "验收通过 · 未交付") : null;
+            ? (d.integration === a.id || d.publications?.some(p => p.task === a.id) ? "已交付" : "验收通过 · 未交付") : null;
           return `<tr><td>${mono(hash?.slice(0, 9) || "…")}</td><td>${d.replay ? esc(a.integrated ? "整合版本" : a.candidate_of) : esc(a.name)}</td>
       <td>${cases.length ? `${cases.filter((c) => c.candidate === 0).length} / ${cases.length} 通过` : "—"}</td>
       <td>${badge(r?.verdict || (r?.state === "completed" ? "uncertain" : r?.state) || "unreviewed", label)}</td>
@@ -245,7 +245,7 @@ function codeStatus(code) {
 }
 function coordination(d) {
   if (!d.spec.coordinated || d.replay) return "";
-  const final = byId(d.integration);
+  const final = byId(d.integration || d.publications?.at(-1)?.task);
   const jobs = new Map(d.agents.filter((a) => a.role === "dev").map((a) => [a.lane, a]));
   const leads = d.agents.filter((a) => a.role === "lead");
   const last = leads.at(-1);
@@ -412,7 +412,7 @@ async function showContext(key) {
 
 function decisionInfo({ request: req, result }) {
   const target = result.next || result.task || result.id || req.task;
-  const kind = { dispatch: "派发", retry: "返工", integrate: "整合", verify: "提交验收", deliver: "交付" }[req.kind];
+  const kind = { dispatch: "派发", retry: "返工", integrate: "整合", verify: "提交验收", publish: "交付并继续", finish: "结束本轮", deliver: "交付并结束" }[req.kind];
   const source = req.redesign_from || (req.kind === "retry" && result.next ? req.task : "");
   const title = [
     req.redesign_from ? "换人" : kind,
@@ -577,6 +577,9 @@ function testTimings(data) {
   const source = origin
     ? kv("单项测试来源", action("cmd", origin.review + "-" + origin.command, origin.review + " · #" + origin.command + " ↗"))
     : "";
+  const suites = Object.entries(data.reused_suites || {}).map(([name, src]) =>
+    kv(esc(name) + " · " + src.count + " 项", action("cmd", src.review + "-" + src.command, src.review + " · #" + src.command + " ↗"))
+  ).join("");
   const details = sorted.map(
     (r) => `${r.seconds.toFixed(3).padStart(9)} s  ${reused(r) ? "复用原记录" : labels[r.status] || r.status}  ${r.suite}  ${r.name}`,
   );
@@ -584,7 +587,7 @@ function testTimings(data) {
   if (fresh) summary.push(`最长 ${sorted[0].seconds.toFixed(2)} 秒`);
   if (fresh < rows.length) summary.push(`复用 ${rows.length - fresh} 项`);
   return (
-    error + source +
+    error + source + suites +
     `<details><summary>逐项测试耗时 · ${summary.join("，")}</summary><pre>${esc(details.join("\n"))}</pre></details>`
   );
 }

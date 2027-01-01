@@ -23,7 +23,7 @@ cache = "/home/USER/.local/share/kernel-lab/compile-cache"
 [projects.zm.inputs]
 # K3s Git image cache only
 # Optional independent builder. Pin inputs.image and pod_check.image to the same digest first.
-# baseline = {script="build", targets=["zmkernel/test/all"], new_sources=[".cpp", ".cu", ".c", ".cc", ".cxx"]}
+# baseline = {script="build", files=[], targets=["zmkernel/test/all"], new_sources=[".cpp", ".cu", ".c", ".cc", ".cxx"]}
 # frozen_refs = ["guidelines", "decisions", "todo", "build"]
 ccache_ref = "refs/heads/main"
 claim = "kernel-lab-zm-ro"
@@ -87,6 +87,7 @@ cuda = "/usr/local/cuda"
 
 [projects.zm.pod_check]
 test_timings = true
+reuse_native_suites = true
 compare_failures = true
 parallel_review = true
 build_snapshot = true

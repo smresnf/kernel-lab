@@ -5,7 +5,7 @@ import json
 import time
 from pathlib import Path
 
-from . import context, continuation, development, feedback, repo, reviews, samples
+from . import context, continuation, delivery, development, feedback, repo, reviews, samples
 from .progress import Progress
 
 DELIVERY_SKILL = (Path(__file__).parent / "skills/delivery-decision/SKILL.md").read_text()
@@ -202,9 +202,26 @@ class Coordinator:
             raise ValueError("需要选择已验收的任务")
         selected = self.accepted(tasks)
         ids = [a["id"] for a in selected]
-        for a in self.lab_run.data["agents"]:
-            if a["role"] == "integration" and a.get("sources") == ids and a.get("candidate"):
+        current = delivery.latest(r.data)
+        if current and not delivery.extends(r.data, ids):
+            if set(current["sources"]) == set(ids):
+                return self.progress.describe(self.progress.lookup(current["task"]))
+            raise ValueError("请保留已发布版本的全部来源任务")
+        for a in r.data["agents"]:
+            if (
+                a["role"] == "integration"
+                and a.get("sources") == ids
+                and a.get("candidate")
+                and r.delivery.extends_tip(r.data, a)
+            ):
                 return self.progress.describe(a)
+        # Merge onto the last exact publication BEFORE review. Never re-parent an approved tree.
+        inputs = [(r.directory / current["task"] / "work", current["sha"])] if current else []
+        inputs.extend(
+            (r.directory / a["id"] / "work", a["candidate"]["sha"])
+            for a in selected
+            if not current or a["id"] not in current["sources"]
+        )
         self.sequence += 1
         row = r.new("integration", self.sequence)
         row.update(sources=ids, state="running", started=time.time())
@@ -216,7 +233,7 @@ class Coordinator:
                 repo.integrate,
                 r.base,
                 r.data["base"],
-                [(r.directory / a["id"] / "work", a["candidate"]["sha"]) for a in selected],
+                inputs,
                 r.directory / row["id"],
             )
             row["compacted"] = await asyncio.to_thread(
@@ -312,15 +329,15 @@ class Coordinator:
                 result = await self.integrate(data["tasks"])
             elif kind == "verify":
                 result = await self.verify(data["task"], reviewers)
-            elif kind == "deliver":
-                await r.accept_delivery(data["task"])
-                if not r.data.get("integration"):
-                    return {"error": "正在排空，未交付"}
-                # Close admission at publication, before the lead writes its final report.
-                for job in self.jobs.values():
-                    if not job.done():
-                        job.cancel()
-                result = dict(task=r.data["integration"], sha=r.data["publication"]["sha"])
+            elif kind in ("publish", "deliver", "finish"):
+                if kind != "finish":
+                    publication = await r.publish(data["task"])
+                if kind != "publish":
+                    publication = r.finish_delivery()
+                    for job in self.jobs.values():
+                        if not job.done():
+                            job.cancel()
+                result = dict(task=publication["task"], sha=publication["sha"])
             else:
                 raise ValueError("主 Agent 工具未授权")
         except (ValueError, RuntimeError) as exc:
@@ -352,7 +369,7 @@ class Coordinator:
 
 {DELIVERY_SKILL}
 并发上限 {r.spec.developers} 项。每次派工只做一版。默认送验，reviewers=0 可先保存提交，以后用 verify 送验。
-工具的 task 和 sources 使用精确版本编号，例如 d1v2。单项和整体默认分别需要 {reviews.minimum(r.data, False)}、{reviews.minimum(r.data, True)} 人。验收不发布，只有 deliver 成功才交付并停止其余工作。
+工具的 task 和 sources 使用精确版本编号，例如 d1v2。单项和整体默认分别需要 {reviews.minimum(r.data, False)}、{reviews.minimum(r.data, True)} 人。验收不发布。交付工具有两种用法。deliver(task, finish=false) 即 publish(task)，立即发布并继续其他工作，后续整合要包含全部已发布来源。finish() 用最近已发布版本结束。deliver(task) 等同于发布并立即结束。结束会停止剩余工作。
 结束回合后有在途任务会在完成时唤醒你，不要轮询。无在途任务则结束本轮。remaining_seconds 为 null 表示不限时。
 当前实际进度
 {json.dumps(initial, ensure_ascii=False)}"""

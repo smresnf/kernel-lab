@@ -509,6 +509,16 @@ def compiler_targets(graph, inputs):
     return targets
 
 
+def ninja_work(log):
+    """Count rules Ninja actually ran. ccache reports hits and misses separately."""
+    lines = log.read_text(errors="replace").splitlines()
+    objects = [
+        m[1] for line in lines if (m := re.match(r"^\[\d+/\d+\] Building \S+ object (.+)$", line))
+    ]
+    links = sum(bool(re.match(r"^\[\d+/\d+\] Linking ", line)) for line in lines)
+    print("KL_NINJA", json.dumps(dict(objects=len(objects), links=links, sample=objects[:8])))
+
+
 def compile_objects(mounts, suites, targets):
     """Build object targets under a pinned operator recipe, before linking or test discovery."""
     print("KL_COMPILING", time.time())
@@ -537,6 +547,7 @@ def compile_objects(mounts, suites, targets):
     # Never invoke a link/discovery target while the exportable cache is writable.
     objects = compiler_targets(graph, inputs)
     run(["ninja", *objects], BUILD, BUILD.parent / "compile.log", 100)
+    ninja_work(BUILD.parent / "compile.log")
     print("KL_COMPILED", time.time())
     print("KL_COMPILER_READY")
 
@@ -726,6 +737,46 @@ def replay_failures(mounts, selected):
         raise SystemExit(101)
 
 
+def runtime_key(binary, cwd, changes, libraries):
+    """Only the standalone, fixed-argument suites. Data and build-rule edits opt out."""
+    if not changes or not all(
+        re.fullmatch(r"zmkernel/(?:test|src|include)/[a-zA-Z0-9_/-]+\.(?:cpp|cc|cxx|hpp|h)", path)
+        for path in changes
+    ):
+        return None
+    try:
+        resolved = subprocess.run(
+            ["ldd", str(binary)], cwd=cwd, capture_output=True, text=True, timeout=10, check=True
+        ).stdout
+        paths = {binary.resolve(strict=True)}
+        for line in resolved.splitlines():
+            line = line.strip()
+            if line.startswith("linux-vdso"):
+                continue
+            item = line.split(" => ")[-1].rsplit(" (", 1)[0]
+            if not item.startswith("/"):
+                return None
+            path = Path(item).resolve(strict=True)
+            if path.is_relative_to(BUILD):
+                paths.add(path)
+            elif not any(path.is_relative_to(root) for root in ("/usr", "/lib", "/lib64")):
+                # An undeclared mount could be changed outside this run.
+                return None
+            elif not os.statvfs(path).f_flag & os.ST_RDONLY:
+                paths.add(path)
+        if (BUILD / "zmkernel/libzmkernel.so").resolve(strict=True) not in paths:
+            return None
+        for path in paths - libraries.keys():
+            with path.open("rb") as f:
+                libraries[path] = hashlib.file_digest(f, "sha256").hexdigest()
+        # Image, toolchain, command and verifier are pinned for the round. Include
+        # the invocation and actual linked build products, not the checkout tree.
+        inputs = [str(cwd), str(binary), sorted((str(p), libraries[p]) for p in paths)]
+        return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def main():
     changes = json.loads(Path("/tests/changes.json").read_bytes())
     mode = os.environ.get("KL_TEST_SCOPE", "full")
@@ -783,6 +834,7 @@ def main():
             build = ["bash", mounts["build"]["target"], *targets]
         costs = configure_costs(BUILD, suites, HISTORY)
         run(build, SOURCE, build_log, 100)
+        ninja_work(build_log)
         print("KL_BUILT", time.time())
         if cache and not expected:
             receipt = snapshot(BUILD, Path(cache))
@@ -816,6 +868,10 @@ def main():
     os.environ.update(OMP_NUM_THREADS="2", OMP_WAIT_POLICY="PASSIVE")
     if phase == "all":
         print("KL_TESTING", time.time())
+    offers = Path("/tests/suite-offers.json")
+    enabled = offers.is_file()
+    available = set(map(tuple, json.loads(offers.read_bytes()))) if enabled else set()
+    declarations, libraries = {}, {}
     for target in CORE:
         folder = "zmkernel/test/" + ("diagnostic" if target.startswith("diagnostic") else "simple")
         if folder in suites:
@@ -825,6 +881,14 @@ def main():
             if len(names) == len(previous[target]) and set(names) == previous[target]:
                 reused.extend((target, name) for name in names)
                 continue
+        if enabled:
+            key = runtime_key(BUILD / "bin/Release" / target, BUILD / folder, changes, libraries)
+            if key:
+                reuse = (target, key) in available
+                declarations[target] = [key, reuse]
+                if reuse:
+                    print("Reusing native report", target)
+                    continue
         print("Running", target)
         log = BUILD.parent / (target + ".log")
         xml = BUILD.parent / f"catch-{target}.xml"
@@ -877,6 +941,8 @@ def main():
         print("KL_COMPARED", time.time())
     if receipt:
         print(receipt)
+    if enabled:
+        print("KL_SUITE_INPUTS", json.dumps(declarations))
     if phase == "test":
         print("KL_TESTS_COMPLETE")
 

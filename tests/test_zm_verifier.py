@@ -333,3 +333,44 @@ def test_prelink_selection_includes_always_on_tests_and_cuda_but_no_hooks():
     paths = [line.split(":")[0] for line in graph.splitlines()]
     inputs = "\n".join([*paths[:3], f"'{paths[3]}'", *paths[5:], "vendor/source.c"])
     assert verifier["compiler_targets"](graph, inputs) == paths[:4]
+
+
+def test_standalone_evidence_follows_real_elf_inputs(tmp_path, monkeypatch):
+    runtime = verifier["runtime_key"]
+    build = tmp_path / "build"
+    libs = build / "zmkernel"
+    libs.mkdir(parents=True)
+    monkeypatch.setitem(runtime.__globals__, "BUILD", build)
+    binary = build / "native"
+    library = libs / "libzmkernel.so"
+    changes = {"zmkernel/test/other/case.cpp": []}
+
+    def link(value):
+        subprocess.run(
+            ["gcc", "-shared", "-fPIC", "-x", "c", "-", "-o", library],
+            input=f"int value(void){{return {value};}}",
+            text=True,
+            check=True,
+        )
+
+    def compile_main(value):
+        subprocess.run(
+            ["gcc", "-x", "c", "-", "-o", binary, f"-L{libs}", "-lzmkernel", f"-Wl,-rpath,{libs}"],
+            input=f"int value(void); int main(void){{return value()+{value};}}",
+            text=True,
+            check=True,
+        )
+
+    link(1)
+    compile_main(0)
+    initial = runtime(binary, build, changes, {})
+    assert initial and initial == runtime(binary, build, changes, {})
+    link(2)
+    linked = runtime(binary, build, changes, {})
+    assert linked and initial != linked
+    compile_main(1)
+    rebuilt = runtime(binary, build, changes, {})
+    assert rebuilt and rebuilt != linked
+    assert not runtime(binary, build, {"fixtures/model.step": []}, {})
+    library.unlink()
+    assert not runtime(binary, build, changes, {})

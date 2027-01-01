@@ -1047,3 +1047,74 @@ def test_requested_reviewers_respect_project_and_share_only_controlled_work(tmp_
             run.projection.close()
 
     asyncio.run(test())
+
+
+NATIVE = COMMAND.replace(
+    "ctest --no-tests=error --output-junit ctest-demo.xml",
+    """
+key=$(sha256sum build/probe CTestTestfile.cmake | sha256sum | cut -d' ' -f1)
+if test -f /tests/suite-offers.json && grep -q "$key" /tests/suite-offers.json; then
+    reused=true
+else
+    ctest --no-tests=error --output-junit ctest-demo.xml
+    reused=false
+fi
+printf 'KL_SUITE_INPUTS {"demo":["%s",%s]}\\n' "$key" "$reused"
+""",
+)
+
+
+@pytest.mark.parametrize("change", ["docs", "program", "damaged", "library"])
+def test_reuse_only_identical_native_inputs_across_commits(tmp_path, monkeypatch, change):
+    async def test():
+        monkeypatch.setitem(globals(), "COMMAND", NATIVE)
+        run, boxes, review = await simulation(tmp_path, monkeypatch)
+        run.project.pod_check.reuse_native_suites = True
+        first = await review(11)
+        assert first["verdict"] == "pass", first.get("answer")
+        entry = run.projection.results.entries[check_cache.key(first["sha"], "targeted")]
+        assert entry.suites
+        if change == "damaged":
+            (entry.directory / "ctest-demo.xml").write_bytes(b"damaged")
+        dev = run.new("dev", 12)
+        work = run.directory / "d12/work"
+        repo.branch(run.directory / "d11/work", work)
+        if change == "program":
+            (work / "test.c").write_text("int main(int n, char **v){ return n > 3; }")
+        else:
+            (work / "doc").write_text("no change to the executable")
+        repo.git(work, "add", "-A")
+        repo.git(work, "commit", "-qm", "next")
+        sha = repo.revision(work)
+        boxes.sources[sha] = work
+        dev.update(state="completed", candidate=dict(sha=sha))
+        if change == "library":
+            # A stale declaration must never hide a different exported library.
+            export = verification.export_library
+
+            async def changed(*args):
+                return (await export(*args)) | dict(sha256="0" * 64)
+
+            monkeypatch.setattr(verification, "export_library", changed)
+        second = await review(12, reviewers=2)
+        if change in ("damaged", "library"):
+            assert second.get("verdict") != "pass"
+            assert check_cache.key(sha, "targeted") not in run.projection.results.entries
+            return
+        assert second["verdict"] == "pass" and reviews.accepted(run.data, dev, second)
+        assert first["sha"] != second["sha"] and first["id"] != second["id"]
+        entry = run.projection.results.entries[check_cache.key(sha, "targeted")]
+        result = json.loads((entry.directory / "results.json").read_bytes())
+        assert ("smoke" in boxes.checks[-1]) == (change == "program")
+        if change == "docs":
+            assert result["reused_suites"]["demo"]["review"] == first["id"]
+            assert result["test_timings"][0]["reused"]
+            assert (entry.directory / "previous/ctest-demo.xml").is_file()
+            assert not entry.suites
+        else:
+            assert "reused_suites" not in result
+        assert len(boxes.probes) == 4
+        await run.workspaces.close()
+        run.projection.close()
+
+    asyncio.run(test())

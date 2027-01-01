@@ -30,7 +30,7 @@ def render(settings, project_id, history, state):
     return dict(
         plan=plan,
         new_sources=p.inputs.baseline.new_sources,
-        files={key: str(p.resources[key]) for key in p.inputs.frozen_refs},
+        files={key: str(p.resources[key]) for key in plan.get("files", p.inputs.frozen_refs)},
         refs=[
             dict(repo=str(p.repo), ref=ref),
             dict(repo=str(git.path), ref=delivery.REF, optional=True),

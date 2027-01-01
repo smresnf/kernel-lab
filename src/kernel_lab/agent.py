@@ -8,8 +8,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import models
-from .sandbox import capture, terminate
+from . import model_stream, models
+from .records import now
+from .sandbox import terminate
 
 REPAIR_SKILL = (Path(__file__).parent / "skills/root-cause-repair/SKILL.md").read_text()
 
@@ -143,8 +144,37 @@ def arguments(settings, socket, cwd, final, review, resume=None, *, lead=False):
 
 
 async def execute(settings, directory, instruction, review, handle, event, *, resume=None, lead=False):
+    for attempt in (1, 2):
+        response = model_stream.Response(event, attempt)
+        try:
+            return await _execute(
+                settings, directory, instruction, review, handle, event, resume, lead, response
+            )
+        except _SilentCLI as exc:
+            if not response.may_repeat():
+                raise RuntimeError("Codex 首次响应失败，已停止自动重试") from None
+            resume = exc.thread
+            response.recovered(None)
+
+
+class _SilentCLI(Exception):
+    def __init__(self, thread):
+        self.thread = thread
+
+
+async def _execute(settings, directory, instruction, review, handle, event, resume, lead, response):
+    # Local Codex has only this private MCP bridge. Close it and reap the CLI
+    # before resuming a silent thread. Never replay a call that reached a tool.
+    deadline = asyncio.timeout_at(response.started + model_stream.CHECK_AFTER)
+    monitoring = False
+
+    def activity():
+        response.activity()
+        if monitoring and not deadline.expired():
+            deadline.reschedule(None)
+
     cwd = directory / "client"
-    cwd.mkdir()
+    cwd.mkdir(exist_ok=response.metrics["attempt"] > 1)
     final = directory / "answer.txt"
     # Serialise separate calls so edits cannot race a running snapshot. parallel() fans out inside the lock.
     lock = asyncio.Lock()
@@ -154,6 +184,9 @@ async def execute(settings, directory, instruction, review, handle, event, *, re
         task = asyncio.current_task()
         inflight.add(task)
         try:
+            if deadline.expired():
+                return
+            activity()
             try:
                 data = json.loads(await asyncio.wait_for(reader.readline(), 10))
                 async with lock:
@@ -204,38 +237,104 @@ async def execute(settings, directory, instruction, review, handle, event, *, re
                 start_new_session=True,
                 limit=4 * 1024 * 1024,
             )
-            err = asyncio.create_task(capture(proc.stderr, 3000))
+            err = asyncio.create_task(model_stream.diagnostics(proc.stderr))
             try:
                 proc.stdin.write(instruction.encode())
                 await proc.stdin.drain()
                 proc.stdin.close()
                 last_error = ""
-                completed = False
+                completed = failed = False
                 thread = None
-                async for line in proc.stdout:
-                    try:
-                        item = json.loads(line)
-                    except ValueError:
-                        continue
-                    kind = item.get("type")
-                    if kind == "turn.completed":
-                        completed = True
-                        event("usage", item.get("usage"))
-                    if kind == "thread.started":
-                        thread = item.get("thread_id")
-                        event("thread", thread)
-                    if kind in ("error", "turn.failed"):
-                        last_error = str(item.get("message") or item.get("error") or "")[:1200]
+
+                def warn():
+                    if "first_activity" not in response.metrics:
+                        response.report(warning=now())
+
+                alarm = asyncio.get_running_loop().call_later(model_stream.WARN_AFTER, warn)
+                try:
+                    async with deadline:
+                        monitoring = True
+                        if "first_activity" in response.metrics:
+                            deadline.reschedule(None)
+                        async for line in proc.stdout:
+                            try:
+                                item = json.loads(line)
+                            except ValueError:
+                                continue
+                            kind = item.get("type")
+                            if kind in (
+                                "item.started",
+                                "item.completed",
+                                "turn.completed",
+                            ):
+                                activity()
+                            if kind == "turn.completed":
+                                completed = True
+                                event("usage", item.get("usage"))
+                            if kind == "thread.started":
+                                thread = item.get("thread_id")
+                                event("thread", thread)
+                            if kind in ("error", "turn.failed"):
+                                problem = item.get("error") if kind == "turn.failed" else item
+                                if not isinstance(problem, dict):
+                                    problem = {}
+                                failed = kind == "turn.failed"
+                                if not failed and str(problem.get("message", "")).startswith(
+                                    "Reconnecting..."
+                                ):
+                                    response.report(
+                                        error="reconnecting",
+                                        will_retry=True,
+                                        retries=response.metrics["retries"] + 1,
+                                        last_error=now(),
+                                    )
+                                else:
+                                    response.error(problem, False)
+                                last_error = "Codex " + kind + " · " + response.metrics["error"]
+                except TimeoutError:
+                    if not deadline.expired():
+                        raise
+                    server.close()
+                    await terminate(proc)
+                    if (
+                        not thread
+                        or (resume and thread != resume)
+                        or proc.returncode is None
+                        or response.blocked
+                        or inflight
+                        or "first_activity" in response.metrics
+                    ):
+                        raise RuntimeError("无法安全恢复 Codex，未重发") from None
+                    response.report(ended=now(), status="interrupted")
+                    raise _SilentCLI(thread) from None
+                finally:
+                    monitoring = False
+                    alarm.cancel()
                 rc = await proc.wait()
+                response.report(
+                    ended=now(),
+                    status="completed" if completed and not rc else "failed",
+                    will_retry=False,
+                )
                 event("exit", rc)
                 actual = await asyncio.to_thread(models.cli_receipt, directory, thread)
                 if actual:
                     for key, value in actual.items():
                         event(key, value)
                     event("reported_by", "turn_context")
-                stderr = await err
+                await err
+                if (
+                    rc
+                    and failed
+                    and not completed
+                    and thread
+                    and (not resume or thread == resume)
+                    and not inflight
+                    and response.may_repeat()
+                ):
+                    raise _SilentCLI(thread)
                 if rc or not completed or not final.is_file():
-                    raise RuntimeError(last_error or stderr[-1200:] or f"Codex 退出 {rc}，缺少最终结果")
+                    raise RuntimeError(last_error or f"Codex 退出 {rc}，缺少最终结果")
                 return final.read_text().strip()
             finally:
                 server.close()

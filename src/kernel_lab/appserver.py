@@ -8,6 +8,8 @@ import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+from . import model_stream
+from .records import now
 from .sandbox import terminate
 
 
@@ -89,6 +91,7 @@ class AppServer:
                 params = msg.get("params") or {}
                 queue = self.threads.get(params.get("threadId"))
                 if queue is not None and msg.get("method") in (
+                    "error",
                     "item/started",
                     "item/completed",
                     "thread/tokenUsage/updated",
@@ -176,26 +179,54 @@ class AppServer:
 
         observe(start, "thread/resume" if resume else "thread/start")
         event("instruction_sources", start.get("instructionSources") or [])
-        turn = None
+        request = dict(
+            **params,
+            threadId=tid,
+            **({"model": choice.model, "effort": choice.effort} if choice else {}),
+            input=[{"type": "text", "text": prompt}],
+            **({"outputSchema": schema} if schema else {}),
+            sandboxPolicy={"type": "externalSandbox", "networkAccess": "restricted"},
+        )
         try:
-            result = await self.call(
-                "turn/start",
-                **params,
-                threadId=tid,
-                **({"model": choice.model, "effort": choice.effort} if choice else {}),
-                input=[{"type": "text", "text": prompt}],
-                **({"outputSchema": schema} if schema else {}),
-                sandboxPolicy={"type": "externalSandbox", "networkAccess": "restricted"},
-            )
-            turn = result["turn"]["id"]
-            event("turn", turn)
-            answer = ""
+            for attempt in (1, 2):
+                result = await self.call("turn/start", **request)
+                turn = result["turn"]["id"]
+                event("turn", turn)
+                response = model_stream.Response(event, attempt)
+                answer = await self.receive(tid, turn, stream, event, observe, response)
+                if answer is not None:
+                    return answer
+                response.recovered(turn)
+        finally:
+            self.threads.pop(tid, None)
+
+    async def receive(self, tid, turn, stream, event, observe, response):
+        answer = ""
+        try:
             while True:
-                pair = await stream.get()
+                pair = await response.next(stream)
                 if pair is None:
                     raise Disconnected("Codex 会话意外中断")
                 method, data = pair
                 if data.get("turnId", turn) != turn:
+                    continue
+                if method == "check":
+                    current = await model_stream.inspect_turn(self.call, tid, turn)
+                    if not model_stream.empty_turn(current):
+                        response.activity()
+                        continue
+                    if not stream.empty():
+                        continue
+                    if current["status"] != "inProgress":
+                        raise Disconnected("Codex 回合已结束但缺少完成通知，未重发")
+                    if current.get("error") and not model_stream.transient(current["error"]):
+                        raise RuntimeError("模型服务拒绝请求，未重发")
+                    response.stopping = asyncio.get_running_loop().time()
+                    response.report(interrupt_requested=now())
+                    await self.call("turn/interrupt", threadId=tid, turnId=turn)
+                    continue
+                if method == "error":
+                    response.error(data.get("error"), bool(data.get("willRetry")))
                     continue
                 if method == "thread/settings/updated":
                     observe(data["threadSettings"], method)
@@ -208,9 +239,30 @@ class AppServer:
                     end = data["turn"]
                     if end["id"] != turn:
                         continue
-                    turn = None
+                    finished, turn = turn, None
+                    response.report(ended=now(), status=end["status"], will_retry=False)
                     if end["status"] != "completed":
-                        raise RuntimeError((end.get("error") or {}).get("message") or end["status"])
+                        error = end.get("error")
+                        if error:
+                            response.error(error, False)
+                        transport = end["status"] == "failed" and model_stream.transient(error)
+                        stopped = end["status"] == "interrupted" and response.stopping is not None
+                        if (transport or stopped) and response.may_repeat():
+                            current = await model_stream.inspect_turn(self.call, tid, finished)
+                            if (
+                                current["status"] == end["status"]
+                                and model_stream.empty_turn(current)
+                                and not any(
+                                    it.get("type") != "userMessage" for it in end.get("items", [])
+                                )
+                                and (
+                                    not current.get("error") or model_stream.transient(current["error"])
+                                )
+                            ):
+                                return None
+                        if stopped or transport:
+                            raise Disconnected("模型连接未恢复，已停止自动重试")
+                        raise RuntimeError("Codex 回合失败 · " + model_stream.failure(error)[0])
                     if not answer:
                         raise RuntimeError("Codex 未返回会话报告")
                     return answer
@@ -226,13 +278,14 @@ class AppServer:
                     )
                 else:
                     item = data["item"]
+                    if item["type"] != "userMessage":
+                        response.activity()
                     if item["type"] == "commandExecution":
                         event(method, item)
                     if item["type"] == "agentMessage" and method == "item/completed":
                         answer = item["text"]
         finally:
-            self.threads.pop(tid, None)
-            if turn and not self.reader.done():
+            if turn and response.stopping is None and not self.reader.done():
                 try:
                     async with asyncio.timeout(3):
                         await self.call("turn/interrupt", threadId=tid, turnId=turn)
@@ -331,10 +384,11 @@ async def connect(history=None):
             env=env,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
             limit=16 * 1024**2,
             start_new_session=True,
         )
+        diagnostics = asyncio.create_task(model_stream.diagnostics(proc.stderr))
         server = AppServer(proc, persistent=history is not None)
         try:
             await server.initialize()
@@ -342,4 +396,5 @@ async def connect(history=None):
         finally:
             await terminate(proc)
             server.reader.cancel()
-            await asyncio.gather(server.reader, return_exceptions=True)
+            diagnostics.cancel()
+            await asyncio.gather(server.reader, diagnostics, return_exceptions=True)

@@ -151,6 +151,8 @@ def resolve(settings, source, choice, data):
                 if k in resources and mounts[k].use_alias and mounts[k].target != v
             }
             frozen = [k for k in inputs.frozen_refs if k in resources and k not in external]
+            if inputs.baseline:
+                inputs.baseline.inputs(frozen)
             if any(
                 key in external
                 and mount.startswith("/work/")

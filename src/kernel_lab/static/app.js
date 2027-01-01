@@ -392,6 +392,17 @@ function message(key, value, limit = 680) {
 }
 const roleIcon = { lead: "team", dev: "code", review: "review", integration: "branch" };
 const hasWorkspace = (row) => row.role !== "integration" && !row.reused_candidate;
+function modelProgress(actor, command) {
+  if (!pending(actor)) return "";
+  const m = actor.model_response;
+  if (command) return command.kind === "verify" ? "正在运行受控测试" : "正在执行命令";
+  if (!m || m.ended) return "";
+  const wait = dur(time() - m.started);
+  const retry = m.will_retry ? "Codex 正在重连" : m.attempt > 1 ? "原会话已恢复" : "";
+  const stage = m.first_activity ? "模型处理中" : (m.warning ? "首条回复延迟 " : "等待模型首条回复 ") + wait;
+  return [retry, stage, m.error && m.error !== "other" ? m.error : ""].filter(Boolean).join(" · ");
+}
+
 function agentMessage(a) {
   const name = esc(a.name),
     brief = a.candidate;
@@ -429,6 +440,8 @@ function agentMessage(a) {
         ${state !== "completed" ? badge(state) : ""}${identity}
         <time>${a.started ? shortTime(a.ended || a.started) : ""}</time>
       </div>
+      ${busy && !a.peers?.length && modelProgress(a, cmd) ? `<div class="note">${esc(modelProgress(a,cmd))}</div>` : ""}
+      ${a.model_recovery ? `<div class="note">已在原线程恢复一次</div>` : ""}
       ${focus ? `<button class="focus" data-act="agent" data-id="${a.id}">${esc(focus)}</button>` : ""}
       ${decisions ? `<div class="decisions">${decisions}</div>` : ""}
       <div class="${a.error ? "trouble" : busy ? "working" : ""}">${message(a.id, note)}</div>
@@ -437,7 +450,7 @@ function agentMessage(a) {
           ? `<div class="reviewers">${a.peers
               .map(
                 (p, i) => `<button data-act="workspace" data-id="${contextKey(a, p)}">
-        ${icon("box")}验收人 ${i + 1} · ${esc(stateNames[pending(p) ? p.state : p.verdict || p.state])}</button>`,
+        ${icon("box")}验收人 ${i + 1} · ${esc(modelProgress(p, a.commands.find(c => c.peer === p.id && c.state === "running")) || stateNames[pending(p) ? p.state : p.verdict || p.state])}</button>`,
               )
               .join("")}</div>`
           : ""
@@ -464,7 +477,7 @@ function drawConversation(changed = false, keep = false) {
   const rows = d.agents.filter((a, i) => pending(a) || i >= d.agents.length - windowSize);
   const hidden = d.agents.length - rows.length;
   const summary = [titles[modeOf(d.spec)], stamp(d.created), dur((d.ended || time()) - d.created)];
-  const final = byId(d.integration);
+  const final = byId(d.integration || d.publications?.at(-1)?.task);
   const title = d.replay ? "独立复测" : summary[0];
   markup(
     $("#messages"),

@@ -109,6 +109,9 @@ async def run_checks(
                 # Later suites may fill the log buffer. Only the builder emits this receipt.
                 snapshot["build_snapshot"] = snapshot_receipt(workspace, build_key, result["output"])
             if name == "main":
+                declarations = re.findall(r"^KL_SUITE_INPUTS (.+)$", result["output"], re.MULTILINE)
+                if len(declarations) == 1:
+                    snapshot["suite_declaration"] = declarations[0]
                 if "KL_TESTS_COMPLETE" in result["output"].splitlines():
                     snapshot["tests_complete"] = True
                 if reuse := re.search(
@@ -379,7 +382,7 @@ async def read(executor, pod, path, limit):
     )
 
 
-async def archive_timings(box, executor, folder, destination, result, passed=None):
+async def archive_timings(box, executor, folder, destination, result, passed=None, offers=None):
     # The Pod disappears on stack exit. Keep completed reports even on cancellation.
     interrupted = "exit" not in result or result.get("timeout")
     logs = " -o -name 'ctest-*.log'" if interrupted else ""
@@ -393,12 +396,14 @@ async def archive_timings(box, executor, folder, destination, result, passed=Non
                 rf"find /out -maxdepth 1 -type f -links 1 \( -name 'ctest-*.xml' -o -name 'catch-*.xml' -o -name 'comparison-*.xml'{logs} \) "
                 f"-size -{timings.LIMIT + 1}c -exec sha256sum -- {{}} +",
             )
-            await timings.collect(box.files, manifest, destination, folder, result, passed=passed)
+            await timings.collect(
+                box.files, manifest, destination, folder, result, passed=passed, offers=offers
+            )
     except Exception as exc:
         result["timing_error"] = (result.get("timing_error", "") + (str(exc) or type(exc).__name__))[
             :300
         ]
-        if (passed or result.get("reuse_count")) and result.get("exit") == 0:
+        if (passed or offers or result.get("reuse_count")) and result.get("exit") == 0:
             result.update(exit=125, error="整体验收的用例证据不完整 " + result["timing_error"])
     if "exit" not in result:
         with suppress(OSError):
@@ -464,6 +469,9 @@ class ReviewTeam:
         if (path := check.baseline_library) and not result.get("artifact"):
             library = await export_library(box, settings.executor, path, root / "artifacts" / path)
             result["artifact"] = dict(path=path, **library)
+        for source in result.get("reused_suites", {}).values():
+            if source["library_sha256"] != result["artifact"]["sha256"]:
+                raise ValueError("复用测试的候选库与本次构建不一致")
         data = json.dumps(result, ensure_ascii=False).encode()
         result["results_sha256"] = hashlib.sha256(data).hexdigest()
         if report_dir:
@@ -522,10 +530,12 @@ async def prepare_inputs(executor, info, volumes, check, hashes):
     # The normal command check has a 60s deadline. This step also transfers
     # binaries, so use the artifact-read deadline.
     try:
-        inputs = hashes
+        inputs = hashes.copy()
         if digest := info.get("passed_tests_sha256"):
             # This is evidence from a previous command, not a new source input.
-            inputs = hashes | {"/tests/passed-tests.json": digest}
+            inputs["/tests/passed-tests.json"] = digest
+        if digest := info.get("suite_offers_sha256"):
+            inputs["/tests/suite-offers.json"] = digest
         await checked(executor, info["pod"], validate(info, volumes, check, inputs), seconds=120)
     except TimeoutError as exc:
         raise RuntimeError("验收 Pod 读取并校验只读输入超时") from exc
@@ -659,6 +669,7 @@ async def run(
             steps = (("control", "export KL_TEST_PHASE=control\n" + check.command),)
         workspace = None
         passed = None
+        offers = None
         options = {}
         identity = None
         scope = "full" if integrated or revision == base_sha else "targeted"
@@ -704,6 +715,9 @@ async def run(
                         )
                         if passed:
                             passed_digest = passed.stage(root)
+            if identity and check.reuse_native_suites and not passed:
+                offers = cache.suites(suite_lanes)
+                offered_digest = offers.stage(root)
         if isinstance(volumes, ImageInputs) and (not check or (workspace and workspace.prior)):
             volumes = replace(volumes, build=None, compiler=None)
         compiler = volumes.compiler if isinstance(volumes, ImageInputs) else None
@@ -718,6 +732,8 @@ async def run(
             info.update(created=round(time.time(), 3), revision=revision)
             if passed:
                 info["passed_tests_sha256"] = passed_digest
+            if offers:
+                info["suite_offers_sha256"] = offered_digest
             if on_start:
                 on_start(info)
             await prepare_inputs(executor, info, volumes, check, hashes)
@@ -795,6 +811,7 @@ async def run(
                     report_dir,
                     result,
                     passed,
+                    offers,
                 )
         if team and team.flow and result.get("timing_error") and result.get("exit") == 0:
             result.update(exit=125, error="分阶段验收的测试证据不完整")

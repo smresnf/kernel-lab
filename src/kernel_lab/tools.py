@@ -109,11 +109,21 @@ def lead_tools():
         return await call(kind="verify", task=task, reviewers=reviewers)
 
     @mcp.tool()
-    async def deliver(task: str) -> dict:
-        """Publish one exact integration ID from list().deliverable and end the round.
-        Only this call advances the private delivery branch. It stops any remaining work.
+    async def publish(task: str) -> dict:
+        """Deliver one exact approved integration to the private branch and KEEP working.
+        Subsequent integrations must include all list().published.sources and pass independent review.
         """
-        return await call(kind="deliver", task=task)
+        return await call(kind="publish", task=task)
+
+    @mcp.tool()
+    async def finish() -> dict:
+        """End with the latest publication, stopping remaining work without publishing again."""
+        return await call(kind="finish")
+
+    @mcp.tool()
+    async def deliver(task: str, finish: bool = True) -> dict:
+        """Publish and end by default. With finish=False this is publish(task), keeping work active."""
+        return await call(kind="deliver" if finish else "publish", task=task)
 
 
 if __name__ == "__main__":

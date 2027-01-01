@@ -314,3 +314,94 @@ def test_patch_reference_only_closes_a_goal_if_reviewed_and_shipped(tmp_path, in
         assert bool(lab.continuation_error(record)) == include
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["advance", "reject", "idle"])
+def test_publish_during_development_and_continue_on_exact_approved_tip(tmp_path, outcome):
+    running = asyncio.Event()
+    released = asyncio.Event()
+
+    async def execute(settings, directory, prompt, review, handle, event, *, lead=False, resume=None):
+        event("thread", resume or uuid4().hex)
+        key = directory.name
+        if lead:
+
+            async def call(kind, **arguments):
+                result = await handle(dict(kind=kind, **arguments))
+                assert "error" not in result, result
+                return result
+
+            status = await call("list")
+            if key == "l1":
+                assert "error" in await handle(dict(kind="finish"))
+                await call("dispatch", goal="first")
+                await call("dispatch", goal="second")
+            elif key == "l2":
+                await asyncio.wait_for(running.wait(), timeout=10)
+                version = await call("integrate", tasks=["d1"])
+                await call("verify", task=version["id"])
+            elif key == "l3":
+                try:
+                    assert status["deliverable"] == ["d3"]
+                    first = await call("publish", task="d3")
+                    assert first == await call("publish", task="d3")
+                    assert first["sha"] == lab.deliveries["sample"].head()
+                    assert not record.get("integration")
+                    assert (await call("list"))["published"]["sources"] == ["d1"]
+                    assert not released.is_set()
+                finally:
+                    released.set()
+            elif key == "l4":
+                assert status["published"]["task"] == "d3"
+                assert "error" in await handle(dict(kind="integrate", tasks=["d2"]))
+                if outcome != "idle":
+                    version = await call("integrate", tasks=["d2", "d1"])
+                    assert "error" in await handle(dict(kind="publish", task=version["id"]))
+                    await call("verify", task=version["id"])
+            else:
+                if outcome == "advance":
+                    assert status["deliverable"] == ["d4"]
+                    await call("publish", task="d4")
+                    assert "error" in await handle(dict(kind="publish", task="d3"))
+                else:
+                    assert not status["deliverable"]
+                    assert "error" in await handle(dict(kind="publish", task="d4"))
+                await call("finish")
+            return "done"
+        if review:
+            await handle(dict(kind="bash", command="ls"))
+            verdict = "reject" if key == "r4" and outcome == "reject" else "pass"
+            return json.dumps(dict(verdict=verdict, summary="tested", reproduction="ls"))
+        if key == "d2":
+            running.set()
+            await asyncio.wait_for(released.wait(), timeout=20)
+        assert (await handle(dict(kind="bash", command=f"echo ok >{key}")))["exit"] == 0
+        return "done"
+
+    lab = Lab(configuration(tmp_path), tmp_path / "runs", execute)
+    record = None
+
+    async def run():
+        nonlocal record
+        record = lab.start(launch())
+        await asyncio.wait_for(lab.active[record["id"]].task, timeout=45)
+        store = lab.deliveries["sample"]
+        assert record["state"] == "completed", [(a["id"], a.get("error")) for a in record["agents"]]
+        rows = {a["id"]: a for a in record["agents"]}
+        history = record["publications"]
+        assert rows["d2"]["started"] <= history[0]["at"] <= rows["d2"]["ended"]
+        assert rows["d2"]["state"] == "completed"
+        assert [p["task"] for p in history] == (["d3", "d4"] if outcome == "advance" else ["d3"])
+        assert store.head() == rows[record["integration"]]["candidate"]["sha"] == history[-1]["sha"]
+        assert not any(a.get("error") for a in rows.values() if a["role"] == "lead")
+        crash = {key: value for key, value in record.items() if key != "integration"}
+        if outcome == "advance":
+            repo.git(store.path, "merge-base", "--is-ancestor", history[0]["sha"], store.head())
+            crash["publications"] = history[:1]  # CAS succeeded, second receipt write interrupted
+        else:
+            crash["publication"] = {"sha": "f" * 40, "task": "d99"}  # interrupted before CAS
+        assert store.published(crash) == record["integration"]
+        assert crash["publications"] == history and crash["publication"] == history[-1]
+        assert len([a for a in rows.values() if a.get("candidate_of") == "d3"]) == 1
+
+    asyncio.run(run())

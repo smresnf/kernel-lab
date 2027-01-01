@@ -444,3 +444,27 @@ def test_layer_inherits_payloads_but_not_paths_modes_or_stale_files(tmp_path, co
     (volume / "build.parts").write_bytes(b"oops\n")
     with pytest.raises(RuntimeError, match="checksum"):
         git_checkout.extract(volume, manifest, tmp_path / "bad")
+
+
+def test_publisher_limits_files_to_build_recipe_and_keeps_required_inputs(config, tmp_path, monkeypatch):
+
+    recipe = BuildBaseline(script="build", targets=["all"], files=[])
+    config["plan"]["files"] = recipe.inputs(["guidance", "build"])
+    config["files"]["guidance"] = str(tmp_path / "removed.md")
+    key, files = publisher.profile(config)
+    assert files == {"build": b"script"}
+    monkeypatch.setattr(baseline, "plan", lambda p: config["plan"])
+    projection = SimpleNamespace(ref_hashes={"build": publisher.sha(b"script"), "guidance": "ignored"})
+    assert baseline.profile(projection) == key
+    config["plan"]["aliases"]["guidance"] = "guide.md"
+    with pytest.raises(ValueError, match="Missing required"):
+        publisher.profile(config)
+    recipe.files = ["guidance"]
+    with pytest.raises(ValueError, match="移除"):
+        recipe.inputs(["build"])
+    config["plan"]["files"] = recipe.inputs(config["files"])
+    with pytest.raises(FileNotFoundError):
+        publisher.profile(config)
+    config["plan"].pop("files")
+    with pytest.raises(FileNotFoundError):
+        publisher.profile(config)

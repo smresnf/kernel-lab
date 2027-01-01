@@ -42,7 +42,7 @@ python3 -I baseline/publish.py "$HOME/.config/ci/zm.json"
 在已有的 [Git 镜像缓存](../deploy/k3s/README.md#开发和验收共用-git-增量缓存) 上，开发和验收使用相同的、由 `@sha256:...` 固定的镜像。把构建脚本列入 `frozen_refs`，在项目 `inputs` 表加入以下配置。下面的目标名及扩展名由 ZMProject 自行指定。
 
 ```toml
-baseline = {script="build", targets=["zmkernel/test/all"], new_sources=[".cpp", ".cu", ".c", ".cc", ".cxx"]}
+baseline = {script="build", files=[], targets=["zmkernel/test/all"], new_sources=[".cpp", ".cu", ".c", ".cc", ".cxx"]}
 ```
 
 ```bash
@@ -53,6 +53,8 @@ history="$HOME/.local/share/kernel-lab/runs"
 .venv/bin/python deploy/k3s/build_profile.py "$config" zm "$history" \
   "$HOME/.local/state/oci-baseline/zm" > "$HOME/.config/ci/zm.json"
 ```
+
+可用 `files` 列出除构建脚本外必需的固定文件名。空列表表示只需要脚本，未配置时保留所有固定文件。构建不会读取未选中的说明文档，必需文件被移除时会报错。首次启用或改变构建输入后需重新导出并安装。
 
 导出器从项目授权的资源生成配置，默认监听本地 `refs/heads/main` 与独立裸仓库的 `refs/heads/lab/delivery`。后者只在交付通过整体验收后前移。若更换了依赖层、镜像、挂载、构建目标或更改资源路径，需要重新导出配置并再次安装。只修改固定文件内容时服务会自行识别新摘要。
 

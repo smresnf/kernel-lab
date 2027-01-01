@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -49,6 +50,7 @@ class Receipt:
     digest: str
     library: Path | None
     size: int
+    suites: tuple = ()
 
 
 class Results:
@@ -98,7 +100,16 @@ class Results:
                         library.unlink(missing_ok=True)
                         os.link(source, library)
                 self.entries[identity] = Receipt(
-                    directory, origin, result["results_sha256"], library, size
+                    directory,
+                    origin,
+                    result["results_sha256"],
+                    library,
+                    size,
+                    tuple(
+                        (name, key)
+                        for name, key in result.get("suite_inputs", {}).items()
+                        if name not in result.get("reused_suites", {})
+                    ),
                 )
                 while len(self.entries) > MAX_ENTRIES or self._bytes() > MAX_BYTES:
                     self._drop(next(iter(self.entries)))
@@ -108,6 +119,18 @@ class Results:
     def restore(self, identity, root):
         with self.lock:
             return self._read(identity, root)
+
+    def suites(self, lanes):
+        """Only original executions are donors. Lanes with different commands never mix."""
+        with self.lock:
+            return SuiteOffers(
+                {
+                    pair: entry
+                    for identity, entry in self.entries.items()
+                    if identity.split(":")[2:] == list(lanes)
+                    for pair in entry.suites
+                }
+            )
 
     def passed(self, revision, lanes, snapshot):
         """Offer only native successes from the builder of this exact snapshot."""
@@ -190,3 +213,77 @@ class Passed:
             result.setdefault("report_sha256", {})["targeted/" + name] = digest
         rows.extend(dict(row, reused=True) for key, row in self.cases.items() if key in reused)
         result["reused_tests"] = dict(source.origin, results_sha256=source.digest, count=len(reused))
+
+
+@dataclass(frozen=True)
+class SuiteOffers:
+    """A controlled verifier can reuse an entire native suite with the same runtime inputs."""
+
+    entries: dict
+
+    def stage(self, root):
+        path = root / "suite-offers.json"
+        data = json.dumps(sorted(self.entries)).encode()
+        path.write_bytes(data)
+        path.chmod(0o444)
+        return hashlib.sha256(data).hexdigest()
+
+    def include(self, destination, result):
+        # The verifier must explicitly account for every suite it chose to skip.
+        declared = json.loads(result.pop("suite_declaration", "null"))
+        if not isinstance(declared, dict):
+            raise ValueError("受控脚本未声明测试依赖")
+        rows = result["test_timings"]
+        for suite, declaration in declared.items():
+            digest, reused = declaration
+            if (
+                not re.fullmatch(r"[a-zA-Z0-9_.-]{1,140}", suite)
+                or not re.fullmatch(r"[a-f0-9]{64}", digest)
+                or type(reused) is not bool
+            ):
+                raise ValueError("无效的原生测试依赖")
+            selected = [r for r in rows if r["suite"] == suite]
+            if reused:
+                entry = self.entries.get((suite, digest))
+                if not entry or selected:
+                    raise ValueError("没有匹配的独立测试证据或存在重复执行")
+                self.restore(entry, suite, digest, destination, result)
+            elif not selected or any(r.get("reused") for r in selected):
+                raise ValueError("缺少本次原生测试报告")
+            result.setdefault("suite_inputs", {})[suite] = digest
+
+    @staticmethod
+    def restore(entry, suite, digest, destination, result):
+        raw = (entry.directory / "results.json").read_bytes()
+        if hashlib.sha256(raw).hexdigest() != entry.digest:
+            raise ValueError("原受控回执已变化")
+        prior = json.loads(raw)
+        rows = [r for r in prior["test_timings"] if r["suite"] == suite]
+        reports = [
+            name
+            for name in (f"ctest-{suite}.xml", f"catch-{suite}.xml")
+            if name in prior["report_sha256"]
+        ]
+        if (
+            len(reports) != 1
+            or not rows
+            or len({r["name"] for r in rows}) != len(rows)
+            or any(r.get("reused") or r["status"] != "passed" for r in rows)
+            or prior["suite_inputs"][suite] != digest
+        ):
+            raise ValueError("缺少完整且通过的原生测试")
+        name = reports[0]
+        sha = prior["report_sha256"][name]
+        folder = destination / "previous"
+        folder.mkdir(parents=True, exist_ok=True)
+        os.link(entry.directory / name, folder / name)
+        if not matches(folder / name, sha):
+            raise ValueError("原生测试报告已变化")
+        result.setdefault("report_sha256", {})["previous/" + name] = sha
+        result["test_timings"].extend(dict(r, reused=True) for r in rows)
+        result.setdefault("reused_suites", {})[suite] = dict(
+            entry.origin,
+            results_sha256=entry.digest,
+            count=len(rows),
+            library_sha256=prior["artifact"]["sha256"],
+        )

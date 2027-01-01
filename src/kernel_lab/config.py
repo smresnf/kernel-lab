@@ -64,6 +64,8 @@ class PodCheck(Strict):
     live_libraries: set[Literal["baseline", "candidate"]] = {"baseline", "candidate"}
     # Opt out when the main command still mixes ordinary and live tests.
     reuse_test_results: bool = True
+    # Explicit operator protocol for complete, hermetic suites with declared runtime inputs.
+    reuse_native_suites: bool = False
     suites: dict[
         Slug, Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=16384)]
     ] = {}
@@ -72,6 +74,10 @@ class PodCheck(Strict):
 
     @model_validator(mode="after")
     def source_mode(self):
+        if self.reuse_native_suites and not (
+            self.reuse_test_results and self.test_timings and self.verifier and self.baseline_library
+        ):
+            raise ValueError("跨提交测试复用需要受控脚本、候选库和逐项测试记录")
         if self.compare_failures and not (self.verifier and self.test_timings):
             raise ValueError("失败对照需要受控脚本和逐项测试记录")
         if self.phased_review and not (self.verifier and self.test_timings and self.baseline_library):
@@ -130,10 +136,22 @@ Claim = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9.-]{0,62}$")]
 
 class BuildBaseline(Strict):
     script: Slug
+    # Additional frozen files needed by the independent build. None keeps the legacy full set.
+    files: list[Slug] | None = None
     new_sources: list[Annotated[str, StringConstraints(pattern=r"^\.[a-zA-Z0-9_+-]+$")]] = []
     targets: list[Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_./+-]+$")]] = Field(
         min_length=1
     )
+
+    def inputs(self, frozen):
+        if self.script not in frozen:
+            raise ValueError("基线构建需要固定构建脚本")
+        if self.files is None:
+            return sorted(frozen)
+        required = {self.script, *self.files}
+        if not required.issubset(frozen):
+            raise ValueError("基线构建依赖的固定文件未授权或已移除")
+        return sorted(required)
 
 
 class PodInputs(Strict):
@@ -345,6 +363,7 @@ class Project(Strict):
             ):
                 raise ValueError("固定资料需要 Git 镜像缓存和已授权的文件")
             if recipe := self.inputs.baseline:
+                recipe.inputs(self.inputs.frozen_refs)
                 if not (
                     self.inputs.image_inputs
                     and self.inputs.image_inputs.git_cache

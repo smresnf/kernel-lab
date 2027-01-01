@@ -22,6 +22,17 @@ def verified_patch(folder, base, sha):
     return patch
 
 
+def latest(record):
+    """Only committed publications, never an in-flight intent."""
+    history = record.get("publications")
+    return history[-1] if history else None
+
+
+def extends(record, sources):
+    current = latest(record)
+    return not current or set(sources) > set(current["sources"])
+
+
 class Delivery:
     def __init__(self, root, key, project):
         self.root = root
@@ -115,11 +126,30 @@ class Delivery:
         repo.git(self.path, "merge-base", "--is-ancestor", base, sha)
         return sha
 
-    def advance(self, sha, expected, *, run=None):
+    def extends_tip(self, record, candidate):
+        current = latest(record)
+        if not current:
+            return True
+        if not extends(record, candidate["sources"]):
+            return False
+        work = self.root / record["id"] / candidate["id"] / "work"
+        try:
+            repo.git(work, "merge-base", "--is-ancestor", current["sha"], candidate["candidate"]["sha"])
+        except RuntimeError:
+            return False
+        return True
+
+    def advance(self, sha, expected, *, run=None, previous=None):
         """Publish the tip and proof of this run's successful CAS in one Git transaction."""
         commands = f"update {REF} {sha} {expected or '0' * len(sha)}\n"
         if run:
-            commands += f"create {PUBLICATIONS}{run} {sha}\n"
+            if previous:
+                if previous != expected or sha == previous:
+                    raise ValueError("交付版本没有前进")
+                repo.git(self.path, "merge-base", "--is-ancestor", previous, sha)
+                commands += f"update {PUBLICATIONS}{run} {sha} {previous}\n"
+            else:
+                commands += f"create {PUBLICATIONS}{run} {sha}\n"
         try:
             repo.git(self.path, "update-ref", "--stdin", data=commands.encode())
         except RuntimeError as exc:
@@ -134,14 +164,25 @@ class Delivery:
         sha = repo.git(self.path, "for-each-ref", "--format=%(objectname)", ref)
         if not sha:
             return None
+        # The worker may have died on either side of the second (or later) CAS.
+        history = list(record.get("publications", []))
+        if not history or history[-1] != intent:
+            if intent["sha"] == sha:
+                history.append(intent)
+        expected = record.get("delivery_base")
+        for publication in history:
+            if publication["expected"] != expected:
+                raise ValueError("交付历史不连续")
+            expected = publication["sha"]
         if (
-            sha != intent["sha"]
-            or intent["expected"] != record.get("delivery_base")
-            or self.verified(record, intent["task"], published=True) != sha
+            not history
+            or expected != sha
+            or self.verified(record, history[-1]["task"], published=True) != sha
         ):
             raise ValueError("交付记录与 Git 发布引用不一致")
         repo.git(self.path, "merge-base", "--is-ancestor", sha, REF)
-        return intent["task"]
+        record.update(publication=history[-1], publications=history)
+        return history[-1]["task"]
 
     def transplant(self, original, prior, sha, base, dest, protected=()):
         """Three-way merge a saved delta onto this round's immutable delivery."""

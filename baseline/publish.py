@@ -46,7 +46,10 @@ def sha(data):
 
 def profile(config):
     plan = config["plan"]
-    files = {name: Path(path).read_bytes() for name, path in config["files"].items()}
+    required = set(plan.get("files", config["files"]))
+    if not {plan["script"], *plan["aliases"]} <= required or not required <= config["files"].keys():
+        raise ValueError("Missing required build input. Re-export the build plan.")
+    files = {name: Path(config["files"][name]).read_bytes() for name in sorted(required)}
     key = sha(json.dumps([plan, {k: sha(v) for k, v in files.items()}], sort_keys=True).encode())
     if not DIGEST.fullmatch(plan["dependencies"]) or not DIGEST.fullmatch(plan["image"].split("@")[-1]):
         raise ValueError("Pin the compiler and dependency images by digest")

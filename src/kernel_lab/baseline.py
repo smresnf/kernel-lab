@@ -23,10 +23,11 @@ def plan(projection):
         str(p): repo.git(projection.base, "rev-parse", projection.revisions["baseline"] + ":" + str(p))
         for p in projection.roots
     }
+    files = config.inputs(projection.ref_hashes)
     aliases = {
         k: path.removeprefix("/work/")
         for k, path in inputs.aliases.items()
-        if k in projection.ref_hashes and path.startswith("/work/")
+        if k in files and path.startswith("/work/")
     }
     return dict(
         dependencies=inputs.image_inputs.base,
@@ -38,12 +39,18 @@ def plan(projection):
         mounts=mounts,
         roots=roots,
         aliases=aliases,
-        manifest=project.mount_manifest(),
+        manifest={
+            key: item
+            for key, item in project.mount_manifest().items()
+            if key not in projection.ref_hashes or key in files
+        },
+        **({"files": files} if config.files is not None else {}),
     )
 
 
 def profile(projection):
-    spec = [plan(projection), projection.ref_hashes]
+    recipe = plan(projection)
+    spec = [recipe, {k: projection.ref_hashes[k] for k in recipe.get("files", projection.ref_hashes)}]
     return hashlib.sha256(json.dumps(spec, sort_keys=True).encode()).hexdigest()
 
 
