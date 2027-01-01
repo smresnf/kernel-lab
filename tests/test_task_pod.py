@@ -1,6 +1,7 @@
 """Native Git handoff, independent evidence, and lifetime of a K3s task."""
 
 import asyncio
+import json
 import os
 import subprocess
 import tarfile
@@ -10,6 +11,7 @@ import pytest
 
 from kernel_lab import (
     acceptance,
+    agent,
     git_checkout,
     local_inputs,
     pods,
@@ -108,6 +110,97 @@ def actor(name):
         revision="sha",
         baseline="base",
     )
+
+
+@pytest.fixture
+def task(tmp_path):
+    project = SimpleNamespace(
+        pod_check=SimpleNamespace(parallel_review=True, baseline_library="bin/app")
+    )
+    pod = task_pod.TaskPod(
+        SimpleNamespace(executor=None),
+        SimpleNamespace(root=tmp_path, project=project),
+        SimpleNamespace(revision="sha"),
+        "f" * 32,
+    )
+    pod.root.mkdir()
+    pod.published.mkdir()
+    return pod
+
+
+def test_task_shares_only_frozen_results_and_exported_artifact(task):
+    for name in ("prior.zip", "change.patch", "verify.py", "samples.json"):
+        (task.root / name).write_text("private")
+    app = task.root / "artifacts/bin/app"
+    app.parent.mkdir(parents=True)
+    app.write_bytes(b"candidate")
+    (task.root / "results.json").write_text("original")
+    (task.root / "live-results.json").write_text("fresh")
+    result = dict(
+        executor=actor("tests"),
+        exit=0,
+        reused_check=dict(review="previous"),
+        live_checks=dict(exit=0),
+        artifact=dict(path="bin/app"),
+    )
+    task_review.publish(task, result)
+    assert task.published_revision == "sha"
+    assert {p.name for p in task.published.iterdir()} == {
+        "results.json",
+        "live-results.json",
+        "artifacts",
+    }
+    for name in ("results.json", "live-results.json", "artifacts/bin/app"):
+        assert (task.root / name).samefile(task.published / name)
+    task_review.withdraw(task)
+    assert not list(task.published.iterdir()) and task.published_revision is None
+    assert app.read_bytes() == b"candidate"
+    with pytest.raises(ValueError):
+        task_review.publish(task, dict(result, artifact=dict(path="../private")))
+    assert not list(task.published.iterdir())
+    with pytest.raises(RuntimeError):
+        task_review.publish(task, dict(result, executor=dict(revision="other")))
+    assert not list(task.published.iterdir())
+
+
+@pytest.mark.parametrize("role,code", [("builder", 100), ("tests", 101), ("tests", 124)])
+def test_failure_never_offers_a_stale_success_or_partial_library(task, role, code):
+    (task.root / "results.json").write_text("passed")
+    task_review.publish(task, dict(exit=0, executor=actor("tests")))
+    task_review.withdraw(task)
+    result = dict(exit=code, executor=actor(role), output="error", timeout=code == 124)
+    task_review.publish(task, result)
+    assert [p.name for p in task.published.iterdir()] == ["failure.json"]
+    assert json.loads((task.published / "failure.json").read_text()) == result
+
+
+def test_development_receives_shared_check_for_matching_revision_only(task):
+    async def healthy():
+        pass
+
+    task.check = healthy
+    task.identity = dict(uid="uid", pod="pod")
+    task.ids = {"developer": "dev"}
+    task.images = {"developer": "tools"}
+    task.dev_claim = "private"
+    (task.root / "results.json").write_text("passed")
+    task_review.publish(task, dict(exit=0, executor=actor("tests")))
+    project = SimpleNamespace(
+        name="demo", inputs=None, instructions=lambda: "", resource_names=[], pod_check=True
+    )
+    spec = SimpleNamespace(goal="demo", reviewers=1)
+
+    async def run():
+        for sha in ("sha", "other"):
+            async with task.development(sha) as (box, _):
+                assert box.info["shared_check"]
+                row = dict(executor=box.info, name="dev", base=sha)
+                prompt = agent.pod_prompt(project, spec, row)
+                assert "统一构建" in prompt and "再增量构建" not in prompt
+                assert ("/tests/results.json" in prompt) == (sha == "sha")
+                assert (task.published / "results.json").exists() == (sha == "sha")
+
+    asyncio.run(run())
 
 
 def test_shared_uid_requires_different_verified_containers_and_a_fresh_execution():

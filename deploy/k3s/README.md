@@ -86,7 +86,7 @@ release="$conf/${KERNEL_LAB_PROJECT}-cache-$(date +%Y%m%d-%H%M%S).json"
 
 开发卷持有 `/work` 和 `/out`。受控构建卷仅供独立构建容器写入 `/out`。通过运营方提供的 `verifier` 和 `compiler_inputs` 配置 [构建协议](../../README.md#复验时复用哪些内容)，再启用 `pod_check.build_workspace = true`。构建命令接收 `KL_TEST_PHASE=compile`，完成后输出单行 `KL_COMPILER_READY`。只有原生构建工具确认没有重编或重链接时才可额外输出 `KL_BUILD_UNCHANGED`。
 
-受控测试容器只读挂载该卷的 `build` 子目录，路径由 `KL_BUILD_WORKSPACE` 提供。测试报告和测试发现的输出写入该容器私有的 `/out`。验收 Agent 只读取受控回执和导出的候选产物。没有该变量时，项目脚本仍须能在临时目录独立完成构建和测试。
+受控测试容器只读挂载该卷的 `build` 子目录，路径由 `KL_BUILD_WORKSPACE` 提供。测试报告和测试发现的输出写入该容器私有的 `/out`。启用独立验收工作区后，开发和验收容器都以只读方式取得同一份受控回执和导出的候选产物。开发容器只挂载发布目录，无需挂载基线构建镜像或访问构建卷。没有该变量时，项目脚本仍须能在临时目录独立完成构建和测试。
 
 框架不会复制或发布 ccache。项目按需在私有工作卷内设置容量。旧配置中的 `ccache_seed`、`ccache_ref`、`node_ccache`、`build_snapshot` 仅保留读取兼容。旧缓存卷和归档不自动删除。
 

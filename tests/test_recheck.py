@@ -11,7 +11,7 @@ import os
 import shutil
 import subprocess
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -27,6 +27,7 @@ from kernel_lab import (
     pods,
     repo,
     reviews,
+    task_pod,
     verification,
 )
 from kernel_lab.acceptance import Acceptance
@@ -575,6 +576,74 @@ LIVE = """echo LIVE
 test -s /out/base/probe && test -s /out/build/probe || exit 27
 grep -qx ok /models/status || { echo 'new counterexample'; exit 26; }
 """
+
+
+@pytest.mark.parametrize("damaged", [False, True])
+def test_one_task_check_feeds_both_readers_and_rechecks_live_data(tmp_path, monkeypatch, damaged):
+    async def test():
+        run, boxes, _, models = await simulation_with_share(tmp_path, monkeypatch)
+        check = run.project.pod_check
+        check.live_checks = {"data": "grep -qx ok /models/status || exit 26"}
+        if damaged:
+            check.command += "\necho '<broken>' >ctest-demo.xml"
+        pr = run.projection
+        settings = run.lab.settings.development_settings(run.project)
+        volumes = pr.verification(run.directory / "d11/work", "r11")
+
+        def container(settings, ttl, inputs, task, role, workspace=None):
+            return boxes.allocate(settings, ttl, inputs, role="review", workspace=workspace)
+
+        monkeypatch.setattr(verification, "review_box", container)
+        async with local_inputs.localize(settings.executor, pr, volumes, receipt={}) as inputs:
+            task = task_pod.TaskPod(settings, pr, inputs, run.workspaces.owner)
+            task.root.mkdir()
+            task.published.mkdir()
+            task.build_claim = await run.workspaces.create("build")
+            for attempt, status in enumerate(("ok", "failed", "ok")):
+                (models / "status").write_text(status)
+                team = verification.ReviewTeam()
+                async with AsyncExitStack() as owner:
+                    result = await verification.run(
+                        settings,
+                        check,
+                        pr,
+                        inputs,
+                        "d11",
+                        revision=inputs.revision,
+                        origin=dict(review="r11", command=attempt + 1),
+                        report_dir=tmp_path / f"attempt-{attempt}",
+                        task=task,
+                        team=team,
+                        workspaces=run.workspaces,
+                        live=owner,
+                    )
+                    assert bool(result.get("reused_check")) == bool(attempt)
+                    receipt = task.published / "results.json"
+                    library = task.published / "artifacts/build/probe"
+                    failure = task.published / "failure.json"
+                    if damaged:
+                        assert result["exit"] == 125 and result["timing_error"]
+                        assert not receipt.exists() and not library.exists()
+                        assert json.loads(failure.read_bytes())["exit"] == 125
+                        assert not pr.results.entries
+                        return
+                    if status == "failed":
+                        assert result["exit"] == 26 and not receipt.exists() and not library.exists()
+                        assert json.loads(failure.read_bytes())["live_checks"]["exit"] == 26
+                        continue
+                    assert result["exit"] == 0 and not failure.exists()
+                    assert receipt.samefile(team.root / "results.json")
+                    assert library.samefile(team.root / "artifacts/build/probe")
+                    assert (task.published / "live-results.json").samefile(
+                        team.root / "live-results.json"
+                    )
+                    async with team.member(60, None) as peer:
+                        assert peer["input_sha256"]["/tests/results.json"] == result["results_sha256"]
+                        probe = "test ! -w /tests/results.json && chmod +x /out/build/probe && /out/build/probe"
+                        assert (await boxes.execute(None, peer["pod"], probe))["exit"] == 0
+            assert len(boxes.builds) == 1 and len(boxes.checks) == 4
+
+    asyncio.run(test())
 
 
 @pytest.mark.parametrize("libraries", [set(), {"candidate"}, {"baseline"}])

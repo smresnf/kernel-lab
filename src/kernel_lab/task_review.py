@@ -1,6 +1,8 @@
 """Hand off a committed tree inside a task Pod, never the developer's working files."""
 
 import asyncio
+import json
+import os
 import re
 import shutil
 import time
@@ -8,7 +10,6 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 
 from . import baseline, git_cache, repo
-from .workspaces import Mount
 
 
 def clear(root):
@@ -18,6 +19,41 @@ def clear(root):
             shutil.rmtree(child)
         else:
             child.unlink()
+
+
+def withdraw(task):
+    task.published_revision = None
+    clear(task.published)
+
+
+def publish(task, result):
+    """Expose just this submission's controlled outputs, never the verifier or private inputs."""
+    revision = result["executor"]["revision"]
+    if revision != task.revision:
+        raise RuntimeError("受控结果与当前任务提交不符")
+    target = task.published
+    try:
+        if result.get("live_checks"):
+            os.link(task.root / "live-results.json", target / "live-results.json")
+        if result["exit"] or result.get("timing_error") or result.get("timeout"):
+            # A failed compile has no test receipt. Never present a partial build as reusable.
+            failure = target / "failure.json"
+            failure.write_text(json.dumps(result, ensure_ascii=False))
+            failure.chmod(0o444)
+        else:
+            if artifact := result.get("artifact"):
+                path = task.projection.project.pod_check.baseline_library
+                if not path or path != artifact["path"]:
+                    raise ValueError("受控产物与项目配置不符")
+                dest = target / "artifacts" / path
+                dest.parent.mkdir(parents=True)
+                os.link(task.root / "artifacts" / path, dest)
+            # Both agents read the exact receipt written by the trusted runner.
+            os.link(task.root / "results.json", target / "results.json")
+        task.published_revision = revision
+    except Exception:
+        withdraw(task)
+        raise
 
 
 def checkout(base, head, tree):
@@ -95,6 +131,8 @@ async def select(task, label, revision, receipt=None):
 @asynccontextmanager
 async def build(task, added):
     """A failed compile and removed inputs both invalidate the incremental tree."""
+    from .workspaces import Mount
+
     prior = task.build_prior
     if prior and not set(prior["added"]).issubset(added):
         prior = None

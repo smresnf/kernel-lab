@@ -497,9 +497,6 @@ class ReviewTeam:
     @asynccontextmanager
     async def member(self, ttl, on_start, *, live_only=False):
         role = "tests" if live_only else "reviewer"
-        if self.task and not live_only:
-            task_review.clear(self.task.peer)
-            shutil.copytree(self.root, self.task.peer, dirs_exist_ok=True, copy_function=os.link)
         async with review_box(self.settings, ttl, self.volumes, self.task, role) as box:
             info = box.info
             info.update(created=round(time.time(), 3), revision=self.revision, baseline=self.baseline)
@@ -637,6 +634,14 @@ async def run(
         raise ValueError("自主验收需要独立的候选 Pod")
     if team:
         team.task = task
+        if task:
+            task_review.withdraw(task)
+
+    def finish(result):
+        if task and team:
+            task_review.publish(task, result)
+        return result
+
     async with AsyncExitStack() as producers, AsyncExitStack() as stack:
         owner = live if team is not None else stack
         if projection:
@@ -694,7 +699,7 @@ async def run(
                         await team.flow.start(live, team)
                         team.flow.library(team.root, result["artifact"])
                     if not check.live_checks:
-                        return result
+                        return finish(result)
                     # Only live tests need a Pod. The ordinary result and exported
                     # library are already staged in this submission's private root.
                     if team.flow:
@@ -702,9 +707,10 @@ async def run(
                     async with team.member(ttl, on_start, live_only=True) as info:
                         if team.flow:
                             team.flow.permit()
-                        return await run_live_checks(
+                        current = await run_live_checks(
                             executor, info, check, candidate, result, team, report_dir
                         )
+                    return finish(current)
             if check.build_workspace and workspaces and origin:
                 added = await asyncio.to_thread(
                     review_compiler.eligible, projection, check, volumes, origin["review"]
@@ -734,7 +740,7 @@ async def run(
                     task=task,
                 )
                 if compiled["exit"]:
-                    return compiled
+                    return finish(compiled)
                 builder = compiled["executor"]
                 if not task:
                     await workspaces.wait_release(builder["pod"])
@@ -824,8 +830,9 @@ async def run(
                     passed,
                     offers,
                 )
-        if team and team.flow and result.get("timing_error") and result.get("exit") == 0:
-            result.update(exit=125, error="分阶段验收的测试证据不完整")
+        if team and (task or team.flow) and result.get("timing_error") and result.get("exit") == 0:
+            # Never issue a passing receipt to one reader and a failure to the other.
+            result.update(exit=125, error="受控测试的用例证据不完整 " + result["timing_error"])
         result["executor"] = info
         result["scope"] = scope
         if control_cases:
@@ -858,8 +865,8 @@ async def run(
                     await asyncio.to_thread(cache.remember, identity, origin, report_dir, root, result)
             else:
                 await live.enter_async_context(stack.pop_all())
-            return current
-        return result
+            return finish(current)
+        return finish(result)
 
 
 async def compare_baseline(

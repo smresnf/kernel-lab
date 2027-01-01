@@ -152,7 +152,7 @@ class Round:
             ):
                 volumes = replace(volumes, build=None)
             try:
-                async with task.development() as (box, mount):
+                async with task.development(row["base"]) as (box, mount):
                     yield box, volumes, mount, task.tokens["developer"]
             finally:
                 if not task.dev_prior:

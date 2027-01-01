@@ -482,7 +482,7 @@ PY""",
             )[-2000:]
         if projection.inputs.hooks:
             await run(box, "git config core.hooksPath " + shlex.quote(projection.inputs.hooks))
-    if build and not previous:
+    if build and not previous and not identity.get("shared_check"):
         receipt = await run(box, restore_command(build, "developer"), seconds=180)
         identity["baseline_build"] = dict(reference=build.reference, **json.loads(receipt))
     if not identity.get("container"):
@@ -518,6 +518,7 @@ async def collect(box, identity, sha, inputs=None, *, independent_check=False):
         if await run(box, 'git diff --cached --quiet || { test "$?" = 1 && echo changed; }'):
             if inputs.before_commit:
                 script = f"set -eo pipefail\nexport KL_INDEPENDENT_CHECK={int(independent_check)}\n"
+                script += f"export KL_SHARED_CHECK={int(bool(identity.get('shared_check')))}\n"
                 output = await run(box, script + inputs.before_commit, seconds=900)
                 identity["before_commit"] = output[-3000:]
             hooks = inputs.hooks or "/dev/null"

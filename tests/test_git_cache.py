@@ -456,7 +456,8 @@ def test_task_pod_private_volumes_and_one_resource_budget(tmp_path, project):
     settings = SimpleNamespace(executor=SimpleNamespace(image="dev"), pod_cpu=4, pod_memory_mb=4096)
     with closing(Projection(config, tmp_path / "round", config.repo, {})) as pr:
         key, mounts, _ = git_cache.layout(pr, True)
-        image = oci.ImageInputs([], mounts, key, "test@sha256:" + "1" * 64, head)
+        seed = oci.BuildArtifact("build@sha256:" + "2" * 64, head, "release")
+        image = oci.ImageInputs([], mounts, key, "test@sha256:" + "1" * 64, head, build=seed)
         task = task_pod.TaskPod(settings, pr, image, "f" * 32)
         task.dev_claim, task.build_claim = "dev-pvc", "review-pvc"
         manifest = task_pod.template(task)
@@ -469,7 +470,13 @@ def test_task_pod_private_volumes_and_one_resource_budget(tmp_path, project):
         assert all("resources" not in c for c in spec["containers"])
         mounts = {c["name"]: {v["mountPath"]: v for v in c["volumeMounts"]} for c in spec["containers"]}
         assert not mounts["developer"]["/work"]["readOnly"]
-        assert "/tests" not in mounts["developer"]
+        assert mounts["developer"]["/tests"]["readOnly"]
+        assert mounts["developer"]["/tests"]["subPath"].endswith("/" + task.published.name)
+        assert mounts["developer"]["/tests"] != mounts["reviewer"]["/tests"]
+        assert mounts["reviewer"]["/tests"] == mounts["tests"]["/tests"]
+        assert {"/kl-build", "/kl-baseline"}.isdisjoint(mounts["developer"])
+        assert "artifacts" not in {m["name"] for m in mounts["developer"].values()}
+        assert mounts["builder"]["/kl-baseline"]["readOnly"]
         assert not mounts["source"]["/stage"]["readOnly"]
         assert set(mounts["source"]) == {"/stage", "/base.pack"}
         assert not mounts["builder"]["/out"]["readOnly"]

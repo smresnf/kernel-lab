@@ -3,8 +3,8 @@ name = "ZMProject"
 pod_development = true
 repo = "/home/USER/projects/ZMProject"
 brief = """先读 /work/AGENTS.md 和 guidelines（本轮固定的 .codex/AGENTS.md），按需查 decisions、todo。委派时写清要修的行为和完成条件，勿重复项目规范。
-开发自测用 ctest --test-dir /out/build -R '<相关用例>' --no-tests=error --output-on-failure 或 Catch2 过滤器。检查实际运行的用例和退出码。
-挂载位置看下方工作区清单。models 为真实模型库，occt、occtSdk、parasolid 为参考内核。用 source 加载 env 下的 linux.sh，开发 Pod 用 bash 调用 build 脚本并指定目标。验收 Pod 的基线库在 /out/base，候选库在 /out/build/zmkernel，编译探针时选择对应头文件，通过 LD_LIBRARY_PATH 分别加载。"""
+任务共享构建时，编写回归测试后交给受控容器构建和测试。需要单独自测时用 ctest --test-dir /out/build -R '<相关用例>' --no-tests=error --output-on-failure 或 Catch2 过滤器。检查实际运行的用例和退出码。
+挂载位置看下方工作区清单。models 为真实模型库，occt、occtSdk、parasolid 为参考内核。用 source 加载 env 下的 linux.sh，单独构建可用 bash 调用 build 脚本并指定目标。验收容器的基线库在 /out/base，候选库在 /out/build/zmkernel，编译探针时选择对应头文件，通过 LD_LIBRARY_PATH 分别加载。"""
 [projects.zm.resources]
 guidelines = "/home/USER/projects/ZMProject/.codex/AGENTS.md"
 occt = "/home/USER/projects/ZMProject/.codex/tool/OCCT-7.9.3"
@@ -56,7 +56,9 @@ before_commit = '''
 set -eo pipefail
 source "$(python3 -I -c 'import json; print(json.load(open("/tmp/lab-inputs.json"))["mounts"]["build"]["target"])')"
 targets=()
-if [[ ${KL_INDEPENDENT_CHECK:-0} == 1 ]]; then
+if [[ ${KL_SHARED_CHECK:-0} == 1 ]]; then
+  echo "The task runs core checks once after submission."
+elif [[ ${KL_INDEPENDENT_CHECK:-0} == 1 ]]; then
   echo "Core tests run in the independent verification Pod."
 else
   targets=(diagnostic_contract_tests diagnostic_detect_tests diagnostic_repair_tests vector_length_test)

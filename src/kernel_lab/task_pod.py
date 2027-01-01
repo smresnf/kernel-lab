@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
-from . import git_cache, git_checkout, local_inputs, oci, pods, sandbox
+from . import git_cache, git_checkout, local_inputs, oci, pods, sandbox, task_review
 from .config import POD_START_SECONDS
 from .records import now
 
@@ -63,7 +63,7 @@ def template(task):
     shared = []
     tests = []
     by_claim = {}
-    dirs = [(f"inputs/{pr.root.name}/{folder.name}", "/tests") for folder in (task.root, task.peer)]
+    dirs = [(f"inputs/{pr.root.name}/{folder.name}", "/tests") for folder in (task.root, task.published)]
     for v in [*frozen.shared, *pr._volumes(dirs)]:
         if not v["readOnly"]:
             raise ValueError("任务输入必须只读")
@@ -120,8 +120,10 @@ def template(task):
         mount("development", "/out", "out", write=True),
         *frozen.mounts,
         *shared,
-        *seed,
     ]
+    # The controlled runner owns the only build tree. The developer sees only the
+    # exported result, never the writable build, verifier inputs or peer's scratch.
+    dev.extend([tests[1]] if check.parallel_review else seed)
     containers = [
         container("developer", dev),
         container(
@@ -140,7 +142,7 @@ def template(task):
         compiled.append(mount("artifacts", "/kl-build", "build"))
     if check.parallel_review:
         containers.append(container("tests", [*review, tests[0], *compiled, *seed]))
-        containers.append(container("reviewer", [*review, tests[1]]))
+        containers.append(container("reviewer", [*review, tests[0]]))
     else:
         containers.append(container("reviewer", [*review, tests[0], *seed]))
     selector = {
@@ -306,7 +308,8 @@ class TaskPod:
         self.owner = owner
         self.name = "kl-task-" + uuid4().hex
         self.root = projection.root / self.name
-        self.peer = projection.root / (self.name + "-reader")
+        self.published = projection.root / (self.name + "-results")
+        self.published_revision = None
         self.tokens = {name: secrets.token_hex(32) for name in PORTS}
         self.revision = frozen.revision
         self.dev_prior = self.build_prior = None
@@ -324,7 +327,7 @@ class TaskPod:
             else None
         )
         self.root.mkdir()
-        self.peer.mkdir()
+        self.published.mkdir()
         manifest = template(self)
         self.spec = manifest["spec"]["template"]["spec"]
         await self.api(
@@ -473,7 +476,7 @@ class TaskPod:
         for name in ("dev_claim",) if keep_build else ("dev_claim", "build_claim"):
             if claim := getattr(self, name, None):
                 await local_inputs.remove(self.executor, "pvc", claim)
-        for path in self.root, self.peer:
+        for path in self.root, self.published:
             shutil.rmtree(path, ignore_errors=True)
 
     @asynccontextmanager
@@ -490,13 +493,19 @@ class TaskPod:
         await self.check()
 
     @asynccontextmanager
-    async def development(self):
+    async def development(self, revision=None):
         from .workspaces import Mount
 
         mount = Mount(self.dev_claim, "dev", self.dev_prior)
         self.dev_prior = None
         try:
             async with self.use("developer", mount) as box:
+                if self.projection.project.pod_check.parallel_review:
+                    box.info["shared_check"] = True
+                    if self.published_revision and self.published_revision != revision:
+                        task_review.withdraw(self)
+                    if self.published_revision:
+                        box.info["prior_check"] = self.published_revision
                 yield box, mount
         finally:
             self.dev_prior = mount.result

@@ -399,19 +399,25 @@ def test_zm_development_checks_avoid_only_duplicate_verification(tmp_path):
         setup.replace("/tmp/lab-inputs.json", str(manifest)) + 'printf "target=%s\\n" "${targets[@]}"'
     )
 
-    def targets(enabled):
+    def targets(enabled, *, shared=False):
         out = subprocess.check_output(
             ["bash", "-ec", shell],
             cwd=tmp_path,
-            env={**os.environ, "KL_INDEPENDENT_CHECK": str(enabled)},
+            env={
+                **os.environ,
+                "KL_INDEPENDENT_CHECK": str(enabled),
+                "KL_SHARED_CHECK": str(int(shared)),
+            },
             text=True,
         )
         return [s.split("=")[1] for s in out.splitlines() if s.startswith("target=")]
 
     assert not targets(1)
+    assert not targets(1, shared=True)
     assert len(targets(0)) == 4
     extra = tmp_path / "zmkernel/test/simple/tri_contact_degenerate_test.cpp"
     extra.parent.mkdir(parents=True)
     extra.touch()
     assert targets(1) == ["tri_contact_degenerate_test"]
+    assert targets(1, shared=True) == ["tri_contact_degenerate_test"]
     assert len(targets(0)) == 5
