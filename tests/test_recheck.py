@@ -1,7 +1,7 @@
 """Exercise the real review pipeline without a cluster, network or model.
 
-Replace Pod transport with ephemeral, isolated bubblewrap roots. Ninja, GCC, snapshot
-capture/restore, CTest, JUnit collection and the reviewer probes are real.
+Replace Pod transport with ephemeral, isolated bubblewrap roots. Ninja, GCC, private
+workspace reuse, CTest, JUnit collection and the reviewer probes are real.
 """
 
 import asyncio
@@ -38,13 +38,12 @@ IMAGE = "tools@sha256:" + "1" * 64
 VERIFY = Path(__file__).resolve().parents[1] / "examples/zmproject/verify.py"
 COMMAND = """
 cd /out
-snapshot() {
-    python3 -I -c 'import runpy,sys; from pathlib import Path
-print(runpy.run_path("/tests/verify.py")["snapshot"](Path("build"),Path("/kl-build"),sys.argv[1]))' "$1"
-}
-if test -n "${KL_BUILD_RESTORE:-}"; then
-    snapshot "$KL_BUILD_RESTORE"
+if test -n "${KL_BUILD_WORKSPACE:-}"; then
+    test ! -w /kl-build
+    cp -a /kl-build build
+    echo PRIVATE_TEST_COPY
 else
+    if test ! -d build; then
     mkdir build
     cat >build/build.ninja <<'NINJA'
 rule cc
@@ -57,10 +56,13 @@ rule link
 build test.o: cc /work/test.c
 build probe: link test.o
 NINJA
-fi
-ninja -C build probe
-if test -n "${KL_BUILD_CACHE:-}" && test -z "${KL_BUILD_RESTORE:-}"; then
-    snapshot ""
+    fi
+    ninja -C build probe | tee compile.log
+    if test "${KL_TEST_PHASE:-}" = compile; then
+        grep -q 'no work to do' compile.log && echo KL_BUILD_UNCHANGED
+        echo KL_COMPILER_READY
+        exit 0
+    fi
 fi
 echo 'add_test(smoke /out/build/probe)' > CTestTestfile.cmake
 if test "$KL_TEST_SCOPE" = full; then
@@ -75,12 +77,20 @@ class Boxes:
         self.root = root
         self.active = {}
         self.checks = []
+        self.builds = []
+        self.claims = {}
         self.probes = []
         self.interrupt = set()
 
     async def kubectl(self, executor, *args, body=None):
         if args[0] == "create":
-            (self.root / body["metadata"]["name"]).mkdir()
+            name = body["metadata"]["name"]
+            self.claims[name] = dict(metadata=body["metadata"], status=dict(phase="Bound"))
+            (self.root / name).mkdir()
+        elif args[:2] == ("get", "pvc"):
+            return self.claims[args[2]] if (self.root / args[2]).is_dir() else None
+        elif args[:2] == ("get", "node"):
+            return dict(spec={}, status=dict(conditions=[dict(type="Ready", status="True")]))
         elif args[0] == "delete":
             paths = self.root.glob("kl-build-*") if args[2] == "-l" else [self.root / args[2]]
             for path in paths:
@@ -149,11 +159,16 @@ class Boxes:
             path = self.root / "staging" / v["subPath"].removeprefix("inputs/")
             args.extend(["--ro-bind", path, v["mountPath"]])
         if workspace:
-            assert workspace.kind == "build"
-            info["workspace"] = dict(claim=workspace.claim, previous=workspace.prior)
-            args.extend(
-                ["--ro-bind" if workspace.prior else "--bind", self.root / workspace.claim, "/kl-build"]
+            info["workspace"] = dict(
+                claim=workspace.claim, kind=workspace.kind, previous=workspace.prior
             )
+            (mount,) = workspace.volumes(role)
+            src = self.root / workspace.claim / mount.get("subPath", "")
+            if mount["readOnly"]:
+                args.extend(["--ro-bind", src, mount["mountPath"]])
+            else:
+                assert mount["mountPath"] == "/out"
+                args[args.index(out)] = src
         self.active[uid] = [*args, "--chdir", "/work", "bash", "-ec"]
 
         async def read_bytes(path, **kwargs):
@@ -169,7 +184,9 @@ class Boxes:
         result = await asyncio.to_thread(
             subprocess.run, [*self.active[pod], command], text=True, capture_output=True, timeout=seconds
         )
-        if "export WORK_OUTPUT" in command:
+        if "export KL_TEST_PHASE=compile" in command:
+            self.builds.append(result.stdout)
+        elif "export WORK_OUTPUT" in command:
             self.checks.append(result.stdout)
         return dict(exit=result.returncode, output=result.stdout + result.stderr, timeout=False)
 
@@ -224,7 +241,8 @@ async def simulation(tmp_path, monkeypatch):
                     verifier=VERIFY,
                     test_timings=True,
                     parallel_review=True,
-                    build_snapshot=True,
+                    build_workspace=True,
+                    compiler_inputs=[r"test\.c"],
                     baseline_library="build/probe",
                 ),
             )
@@ -344,9 +362,9 @@ def test_same_commit_after_two_model_interruptions(tmp_path, monkeypatch):
         assert [r["verdict"] for r in (first, second, last)] == ["uncertain", "uncertain", "pass"]
         assert reviews.valid_team(run.data, last)
         assert len(boxes.checks) == 3  # baseline, targeted and full
-        assert sum("COMPILED" in log for log in boxes.checks) == 2
-        assert "KL_BUILD_RESTORED" in boxes.checks[-1]
-        assert "no work to do" in boxes.checks[-1]
+        assert sum("COMPILED" in log for log in boxes.builds + boxes.checks) == 2
+        assert "KL_BUILD_UNCHANGED" in boxes.builds[-1]
+        assert "no work to do" in boxes.builds[-1]
         assert len(boxes.probes) == 4
         assert first["commands"][0]["scope"] == "full"
         for retry in second, last:
@@ -379,7 +397,7 @@ def test_corruption_forces_real_tests_instead_of_reusing_success(tmp_path, monke
         another = await review()
         assert another["verdict"] == "pass"
         assert not any("reused_check" in c for c in another["commands"])
-        assert len(boxes.checks) == 3 and "KL_BUILD_RESTORED" in boxes.checks[-1]
+        assert len(boxes.checks) == 3 and "KL_BUILD_UNCHANGED" in boxes.builds[-1]
         retry = await review()
         assert retry["commands"][0]["reused_check"]["review"] == another["id"]
         assert len(boxes.checks) == 3
@@ -489,19 +507,19 @@ def test_verifier_cannot_claim_unproven_cases(tmp_path, monkeypatch, names):
     asyncio.run(test())
 
 
-def test_bad_check_and_broken_snapshot_cannot_produce_a_pass(tmp_path, monkeypatch):
+def test_broken_build_cannot_produce_a_pass(tmp_path, monkeypatch):
     async def test():
         run, boxes, review = await simulation(tmp_path, monkeypatch)
         targeted = await review(11)
         assert targeted["verdict"] == "pass"
-        (archive,) = boxes.root.glob("kl-build-*/build.tar")
+        (archive,) = boxes.root.glob("kl-build-*/build/build.ninja")
         archive.write_bytes(b"corrupt")
         interrupted = await review()
-        assert interrupted["verdict"] == "uncertain" and "peers" not in interrupted
+        assert interrupted["verdict"] != "pass" and not interrupted.get("peers")
         assert not archive.exists()
         assert len(run.projection.results.entries) == 1
         recovered = await review()
-        assert "COMPILED" in boxes.checks[-1]
+        assert "COMPILED" in boxes.builds[-1]
         assert recovered["verdict"] == "pass" and "executor" in recovered
         assert len(run.projection.results.entries) == 2
 
@@ -611,8 +629,8 @@ def test_live_checks_see_current_data_even_after_interrupted_review(tmp_path, mo
         assert current["reused_check"]["review"] == first["id"]
         assert current["live_checks"]["uid"] != command["live_checks"]["uid"]
         assert "/tests/live-results.json" in recovered["peers"][0]["executor"]["input_sha256"]
-        assert sum("COMPILED" in log for log in boxes.checks) == 2
-        assert sum("KL_BUILD_RESTORED" in log for log in boxes.checks) == 1
+        assert sum("COMPILED" in log for log in boxes.builds + boxes.checks) == 2
+        assert sum("KL_BUILD_UNCHANGED" in log for log in boxes.builds) == 1
         assert sum("LIVE" in log for log in boxes.checks) == 4
         assert len(boxes.checks) == 7 and not boxes.active
         current["live_checks"] = first["commands"][0]["live_checks"]
@@ -670,15 +688,15 @@ def test_new_binary_after_incremental_build_gets_fresh_full_review(tmp_path, mon
         # Change the link options on a restored build. Ninja should relink, and the
         # review must cover the binary that the full test actually used.
         command = COMMAND.replace("gcc $in", "gcc $flags $in").replace(
-            'snapshot "$KL_BUILD_RESTORE"',
-            'snapshot "$KL_BUILD_RESTORE"\necho "  flags = -s" >>build/build.ninja',
+            "if test ! -d build; then",
+            'if test -d build; then echo "  flags = -s" >>build/build.ninja; else',
         )
         monkeypatch.setitem(globals(), "COMMAND", command)
         run, boxes, review = await simulation(tmp_path, monkeypatch)
         targeted = await review(11)
         full = await review()
         assert targeted["verdict"] == full["verdict"] == "pass"
-        assert "KL_BUILD_RESTORED" in boxes.checks[-1] and "gcc -s" in boxes.checks[-1]
+        assert "KL_BUILD_UNCHANGED" not in boxes.builds[-1] and "gcc -s" in boxes.builds[-1]
         assert "reused_review" not in full and len(full["peers"]) == 1
         assert reviews.valid_team(run.data, full)
 
@@ -707,11 +725,11 @@ def test_live_failure_on_first_attempt_does_not_discard_ordinary_tests(tmp_path,
     asyncio.run(test())
 
 
-@pytest.mark.parametrize("snapshots", [False, True])
-def test_unrelated_files_on_shared_mount_do_not_trigger_work(tmp_path, monkeypatch, snapshots):
+@pytest.mark.parametrize("persistent", [False, True])
+def test_unrelated_files_on_shared_mount_do_not_trigger_work(tmp_path, monkeypatch, persistent):
     async def test():
         run, boxes, review, models = await simulation_with_share(tmp_path, monkeypatch)
-        run.project.pod_check.build_snapshot = snapshots
+        run.project.pod_check.build_workspace = persistent
         first = await review()
         assert first["verdict"] == "pass"
         (models / "unrelated").write_text("unrelated")
@@ -821,19 +839,17 @@ def test_missing_baseline_library_is_replaced_once(tmp_path, monkeypatch):
     asyncio.run(test())
 
 
-def test_snapshot_eviction_keeps_exact_result_and_does_not_retain_new_disk_copies(tmp_path, monkeypatch):
-    from kernel_lab import workspaces
-
-    monkeypatch.setattr(workspaces, "MAX_SNAPSHOT_BYTES", 1)
-
+def test_lost_workspace_keeps_exact_result_without_another_build(tmp_path, monkeypatch):
     async def test():
         run, boxes, review = await simulation(tmp_path, monkeypatch)
         first = await review()
         assert first["verdict"] == "pass"
-        assert first["executor"]["workspace"]["bytes"] > 1
+        assert len(boxes.builds) == 1
+        shutil.rmtree(tmp_path / first["executor"]["workspace"]["claim"])
         assert not list(tmp_path.glob("kl-build-*"))
         retry = await review()
         assert retry["verdict"] == "pass" and "executor" not in retry
+        assert len(boxes.builds) == 1
         assert len(boxes.checks) == 2 and len(list(run.projection.root.glob("checked-*"))) == 1
         run.project.pod_check.reuse_test_results = False
         repeat = await review()
@@ -880,7 +896,7 @@ fi
         initial = boxes.execute
 
         async def execute(executor, pod, cmd, seconds=60):
-            if "export KL_TEST_PHASE=build " in cmd:
+            if "export KL_TEST_PHASE=compile" in cmd or "export KL_TEST_PHASE=build " in cmd:
                 await started.wait()
             if "export KL_TEST_PHASE=test " in cmd:
                 check_started.set()
@@ -1119,5 +1135,19 @@ def test_reuse_only_identical_native_inputs_across_commits(tmp_path, monkeypatch
         assert len(boxes.probes) == 2
         await run.workspaces.close()
         run.projection.close()
+
+    asyncio.run(test())
+
+
+@pytest.mark.parametrize("marker", ["", "echo KL_COMPILER_READY; echo KL_COMPILER_READY"])
+def test_require_one_builder_receipt_before_running_tests(tmp_path, monkeypatch, marker):
+    async def test():
+        run, boxes, review = await simulation(tmp_path, monkeypatch)
+        run.project.pod_check.command = COMMAND.replace("echo KL_COMPILER_READY", marker)
+        row = await review(11)
+        assert row["verdict"] == "uncertain" and not boxes.probes
+        assert len(boxes.builds) == 1 and len(boxes.checks) == 1  # Only the baseline
+        assert not list(tmp_path.glob("kl-build-*"))
+        assert not run.projection.results.entries
 
     asyncio.run(test())

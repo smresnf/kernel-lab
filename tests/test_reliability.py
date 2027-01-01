@@ -3,7 +3,6 @@
 import asyncio
 import hashlib
 import json
-import os
 import time
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
@@ -12,7 +11,6 @@ from types import SimpleNamespace
 import pytest
 
 from kernel_lab import (
-    ccache,
     context,
     feedback,
     inputs,
@@ -213,30 +211,6 @@ def test_only_verified_image_mounts_can_reuse_input_validation():
     pr.inputs.image_inputs.cache_sha256 = "other"
     assert not pr.fixed_dependencies
     assert "dependency_image" not in json.loads(pr.manifest([v]))
-
-
-def test_cache_budget_preserves_active_and_linked_readers(tmp_path, monkeypatch):
-    root = tmp_path / "project"
-    monkeypatch.setattr(ccache, "REVIEW_BUDGET", 20)
-    dirs = [root / (c * 64) for c in "abcde"]
-
-    def package(d):
-        return d / "entries.zip"
-
-    for i, d in enumerate(dirs):
-        d.mkdir(parents=True)
-        package(d).write_bytes(b"1234567890")
-        os.utime(d, (i, i))
-    os.link(package(dirs[1]), tmp_path / "reader")
-    unowned = root / "evidence"
-    unowned.write_bytes(b"kept")
-    with ccache.review_archive(dirs[0]):
-        with ccache.inventory(root):
-            ccache.trim(root)
-        assert package(dirs[0]).is_file() and package(dirs[1]).is_file()
-        assert not any(d.exists() for d in dirs[2:])
-    assert unowned.read_bytes() == b"kept"
-    assert sum(f.stat().st_size for f in root.glob("*/entries.zip")) == 20
 
 
 def test_historical_transport_failure_is_narrowly_recoverable():

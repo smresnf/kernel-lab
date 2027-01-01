@@ -602,6 +602,9 @@ async function commandDetail(id) {
  ${c.job ? kv("历史作业", mono(c.job)) + (c.rollout ? kv("执行 ID", mono(c.rollout)) : "") : c.sandbox ? kv("沙箱 ID", mono(c.sandbox)) : ""}
  ${kv("等待时间", mono(((c.started || c.ended || time()) - c.queued).toFixed(2) + " s"))}
  ${kv("执行时间", mono(c.started ? ((c.ended || time()) - c.started).toFixed(2) + " s" : "—"))}
+ ${c.build_workspace ? kv("受控构建卷", mono(c.build_workspace.claim)) : ""}
+ ${c.executor?.builder ? kv("构建 Pod", mono(c.executor.builder.pod) + " · " +
+   (c.executor.builder.workspace?.resumed ? "续用工作区" : "新工作区")) : ""}
  ${c.ccache_entries != null ? kv("本次更新的 ccache 条目", mono(fmt(c.ccache_entries))) : ""}
  ${c.ccache_error ? kv("ccache 更新失败", esc(c.ccache_error)) : ""}
  ${c.failure_control ? kv("同名用例基线对照", esc(c.failure_control.error ||

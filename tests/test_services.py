@@ -62,9 +62,6 @@ def test_release_and_cache_ownership(inputs, tmp_path, monkeypatch, code):
             log.append("release")
 
     async def execute(executor, pod, command, *args, **kw):
-        if kw.get("binary_limit"):
-            log.append("export")
-            return b"invalid archive"
         if "os.ST_RDONLY" in command:
             log.append("guard")
             return {"exit": 0, "output": ""}
@@ -78,20 +75,18 @@ def test_release_and_cache_ownership(inputs, tmp_path, monkeypatch, code):
     monkeypatch.setattr(verification, "execute", execute)
 
     async def run():
-        result = await verification.run(settings, check, pr, volumes, cache_dir=tmp_path)
+        result = await verification.run(settings, check, pr, volumes)
         assert result["executor"]["input_sha256"].keys() == {
             "/tests/mounts.json",
             "/tests/changes.json",
             "/tests/change.patch",
         }
         assert result["exit"] == code and result["timeout"] == (code == 124)
-        assert ("ccache_error" in result) == (code == 0)
-        assert log == ["start", "guard", "test"] + (["export"] if not code else []) + ["release"]
+        assert "ccache_error" not in result
+        assert log == ["start", "guard", "test", "release"]
         log.clear()
         async with AsyncExitStack() as stack:
-            result = await verification.run(
-                settings, check, pr, volumes, "d2", live=stack, cache_dir=tmp_path
-            )
+            result = await verification.run(settings, check, pr, volumes, "d2", live=stack)
             assert result["exit"] == code
             assert ("release" in log) == bool(code)
             assert "export" not in log

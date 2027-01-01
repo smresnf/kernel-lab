@@ -98,13 +98,9 @@ class Flow:
     async def reserve(self, stack):
         return not self.stopping and await spare(stack, self.gates)
 
-    async def controlled(
-        self, team, box, steps, candidate, lanes, workspace, compiler, deadline, report_dir
-    ):
+    async def controlled(self, team, box, steps, candidate, lanes, workspace, deadline, report_dir):
         self.permit()
-        return await phased.run(
-            team, box, steps, candidate, lanes, workspace, compiler, deadline, report_dir
-        )
+        return await phased.run(team, box, steps, candidate, lanes, workspace, deadline, report_dir)
 
     async def start(self, live, team):
         self.permit()

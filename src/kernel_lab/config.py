@@ -50,8 +50,9 @@ class PodCheck(Strict):
     compare_failures: bool = False
     # Existing project key for a review Pod separate from the controlled builder.
     parallel_review: bool = False
-    # Operator verifier can export a pre-test build for an identical integration.
-    build_snapshot: bool = False
+    # Builder protocol is opt-in. Old snapshot-only verifiers run normally without a PVC.
+    build_workspace: bool = False
+    build_snapshot: bool = Field(default=False, exclude=True)
     # Explicit operator protocol. Older one-shot checks keep their current behavior.
     phased_review: bool = False
     test_shards: int = Field(default=1, ge=1, le=8)
@@ -83,15 +84,17 @@ class PodCheck(Strict):
             raise ValueError("失败对照需要受控脚本和逐项测试记录")
         if self.phased_review and not (self.verifier and self.test_timings and self.baseline_library):
             raise ValueError("分阶段验收需要受控脚本、逐项测试记录和候选库")
-        if (self.test_shards > 1 or self.compiler_inputs) and not self.phased_review:
-            raise ValueError("测试分片和可信编译需要分阶段验收")
+        if self.test_shards > 1 and not self.phased_review:
+            raise ValueError("测试分片需要分阶段验收")
         for pattern in self.compiler_inputs:
             try:
                 re.compile(pattern)
             except re.error as exc:
                 raise ValueError("无效的编译输入路径表达式") from exc
-        if self.build_snapshot and not self.verifier:
-            raise ValueError("复用受控构建需要支持快照的验收脚本")
+        if self.build_workspace and not (
+            self.parallel_review and self.verifier and self.compiler_inputs
+        ):
+            raise ValueError("持久构建需要独立验收、受控脚本和允许增量编译的输入范围")
         if self.verifier and not self.verifier.is_absolute():
             raise ValueError("验收脚本需要绝对路径")
         if self.baseline_library is not None:
@@ -161,11 +164,12 @@ class PodInputs(Strict):
     # A dedicated PVC exposes exactly the export root, never the staging share.
     export_claims: dict[Slug, Claim] = {}
     manage_layouts: bool = False
-    ccache_seed: Slug | None = None
+    # Parse stored project settings without re-enabling the retired cache transports.
+    ccache_seed: Slug | None = Field(default=None, exclude=True)
     frozen_refs: list[Slug] = []
     node_cache: Path | None = None
-    ccache_ref: str | None = Field(default=None, pattern=r"^refs/heads/[a-zA-Z0-9_./-]+$")
-    node_ccache: bool = True
+    ccache_ref: str | None = Field(default=None, exclude=True)
+    node_ccache: bool = Field(default=False, exclude=True)
     image_inputs: ImageCache | None = None
     claim: Claim
     staging: Path
@@ -374,8 +378,6 @@ class Project(Strict):
                     and re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", self.inputs.image)
                 ):
                     raise ValueError("基线构建需要 Git 缓存、固定构建脚本和相同的摘要固定镜像")
-            if self.inputs.ccache_ref and not self.pod_check:
-                raise ValueError("编译缓存需要非特权 Pod 快照验收")
             if channel := self.inputs.image_inputs:
                 if not self.inputs.node_cache or not self.pod_check:
                     raise ValueError("镜像卷需要已发布的依赖和 Pod 快照")
@@ -461,7 +463,6 @@ class Settings(Strict):
             or self.default_inputs.node_cache
             or self.default_inputs.aliases
             or self.default_inputs.baseline
-            or self.default_inputs.ccache_ref
             or self.default_inputs.frozen_refs
             or self.default_inputs.image_inputs
         ):

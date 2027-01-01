@@ -5,7 +5,7 @@ import tempfile
 from contextlib import closing
 from pathlib import Path
 
-from . import git_cache, git_checkout, node_ccache, oci, repo
+from . import git_cache, git_checkout, oci, repo
 from .inputs import Projection
 
 HAS_BUILD = "('kl-build-a' in object.metadata.labels && 'kl-build-b' in object.metadata.labels)"
@@ -50,11 +50,13 @@ def git_patches(projection, path, options):
     mounts = cel(oci.init_mounts())
     if options.get("build_baseline") and not options["developer"]:
         mounts += f" + ({HAS_BUILD} ? {cel([oci.BUILD_MOUNT])} : [])"
-    if options.get("snapshot_times"):
-        # Follow the build lease, including its read-only flag on restore.
+    if options.get("build_workspace"):
+        # Only the controlled builder has a writable /out claim. Test Pods
+        # see the build subdirectory read-only and never enter this branch.
         mounts += (
             " + variables.pod.containers[variables.index].volumeMounts"
-            ".filter(m, m.mountPath == '/kl-build')"
+            ".filter(m, m.mountPath == '/out' && (!has(m.readOnly) || !m.readOnly))"
+            ".map(m, {'name':dyn(m.name),'mountPath':dyn('/kl-private')})"
         )
     if options["developer"]:
         # Match the private /work PVC by its actual OpenSandbox volume name.
@@ -115,14 +117,6 @@ def policy(projection, developer=False, namespace="opensandbox"):
     if projection.git_cache:
         extra, selector = git_patches(projection, path, options)
         patches.extend(extra)
-        if options.get("node_ccache"):
-            role = "developer" if developer else "review"
-            selector += (
-                f" + ('kl-compiler' in object.metadata.labels && object.metadata.labels['kl-compiler'] == '{role}' ? ["
-                f"JSONPatch{{op:'add',path:'{path}/volumes/-',value:{cel(node_ccache.VOLUME)}}},"
-                f"JSONPatch{{op:'add',path:'{path}/containers/' + string(variables.index) + "
-                f"'/volumeMounts/-',value:{cel(node_ccache.MOUNT)}}}] : [])"
-            )
         if options.get("build_baseline"):
             artifact = (
                 f"{source} + object.metadata.labels['kl-build-a'] + object.metadata.labels['kl-build-b']"

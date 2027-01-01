@@ -11,7 +11,6 @@ from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
 
-from . import node_ccache
 from .baseline import restore_command
 from .config import POD_START_SECONDS
 from .inputs import VERIFY
@@ -93,7 +92,7 @@ def kubectl(executor, *args):
     ]
 
 
-def verify_volumes(spec, expected, private=(), *, initialize=False, snapshot_times=False):
+def verify_volumes(spec, expected, private=(), *, initialize=False, builder=False):
     # OpenSandbox folds identical PVCs into one Kubernetes volume name.
     claims = {}
     for v in spec.get("volumes", []):
@@ -116,11 +115,11 @@ def verify_volumes(spec, expected, private=(), *, initialize=False, snapshot_tim
             for v in private
             if v["mountPath"] == "/work"
         )
-    if snapshot_times:
+    if builder:
         wanted.extend(
-            (CHECKOUT, v["pvc"]["claimName"], "", "/kl-build", v["readOnly"])
+            (CHECKOUT, v["pvc"]["claimName"], "", "/kl-private", False)
             for v in private
-            if v["mountPath"] == "/kl-build"
+            if v["mountPath"] == "/out"
         )
     actual = []
     for container in spec["containers"] + spec.get("initContainers", []):
@@ -295,11 +294,7 @@ async def allocate(settings, seconds, volumes=(), *, role="developer", workspace
     pool = settings.pool
     expected = volumes
     metadata = {"client": "kernel-lab", "role": role}
-    compiler = None
     if isinstance(volumes, ImageInputs):
-        compiler = volumes.compiler
-        if compiler and compiler.role != role:
-            raise ValueError("编译缓存角色与 Pod 不一致")
         metadata.update(volumes.labels())
         volumes = volumes.shared
     private = workspace.volumes(role) if workspace else []
@@ -307,7 +302,6 @@ async def allocate(settings, seconds, volumes=(), *, role="developer", workspace
     box = await connect(
         Sandbox.create,
         settings.executor.image,
-        env={"CCACHE_REMOTE_STORAGE": node_ccache.STORAGE} if compiler and role == "developer" else None,
         volumes=[Volume(**v) for v in (*private, *volumes)],
         resource={"cpu": str(settings.pod_cpu), "memory": f"{settings.pod_memory_mb}Mi"},
         network_policy=NetworkPolicy(defaultAction="deny", egress=[]),
@@ -334,12 +328,8 @@ async def allocate(settings, seconds, volumes=(), *, role="developer", workspace
             )
             if workspace.prior:
                 info["workspace"]["previous"] = workspace.prior
-        if compiler:
-            await compiler.sync(settings.executor, info, "load")
         async with services(settings.executor, box, info) as session:
             yield session
-        if compiler and role == "developer":
-            await compiler.sync(settings.executor, info, "save")
     finally:
         if renewal:
             renewal.cancel()
@@ -466,15 +456,14 @@ PY""",
     if build and not previous:
         receipt = await run(box, restore_command(build, "developer"), seconds=180)
         identity["baseline_build"] = dict(reference=build.reference, **json.loads(receipt))
-    await run(box, executor_command(token, compiler="node_ccache" in identity), background=True)
+    await run(box, executor_command(token), background=True)
     await run(box, WAIT_EXECUTOR)
 
 
-def executor_command(token, *, compiler=False):
+def executor_command(token):
     digest = hashlib.sha256(token.encode()).hexdigest()
-    storage = f"CCACHE_REMOTE_STORAGE={shlex.quote(node_ccache.STORAGE)} " if compiler else ""
     return f"""exec env -i HOME=/home/runner PATH=/usr/local/bin:/usr/bin:/bin SHELL=/bin/bash \
-LANG=C.UTF-8 WORK_OUTPUT=/out {storage}codex-exec-server --listen ws://127.0.0.1:{PORT} \
+LANG=C.UTF-8 WORK_OUTPUT=/out codex-exec-server --listen ws://127.0.0.1:{PORT} \
 --ws-auth capability-token --ws-token-sha256 {digest}"""
 
 

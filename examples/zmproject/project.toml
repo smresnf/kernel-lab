@@ -18,14 +18,12 @@ cuda = "/usr/local/cuda-12.8"
 todo = "/home/USER/projects/ZMProject/.codex/TODO.md"
 decisions = "/home/USER/projects/ZMProject/.codex/项目特性与决策.md"
 build = "/home/USER/.config/kernel-lab/zm-build.sh"
-cache = "/home/USER/.local/share/kernel-lab/compile-cache"
 
 [projects.zm.inputs]
 # K3s Git image cache only
 # Optional independent builder. Pin inputs.image and pod_check.image to the same digest first.
 # baseline = {script="build", files=[], targets=["zmkernel/test/all"], new_sources=[".cpp", ".cu", ".c", ".cc", ".cxx"]}
 # frozen_refs = ["guidelines", "decisions", "todo", "build"]
-ccache_ref = "refs/heads/main"
 claim = "kernel-lab-zm-ro"
 staging = "/home/USER/.local/share/kernel-lab/inputs"
 image = "localhost/kernel-lab-zm:0.177.3-r2"
@@ -90,7 +88,7 @@ test_timings = true
 reuse_native_suites = true
 compare_failures = true
 parallel_review = true
-build_snapshot = true
+build_workspace = true
 phased_review = true
 test_shards = 3
 compiler_inputs = ['zmkernel/(?:src|include|test)/[a-zA-Z0-9_/-]+\.(?:h|hpp|cpp|cc|cxx)']

@@ -369,11 +369,7 @@ def mounts(projection, volumes, roots, source, digest, node):
         sub = item["subPath"]
         if item["pvc"]["claimName"] != projection.inputs.claim:
             add(item, sub, item["pvc"]["claimName"])
-        elif (
-            item["mountPath"] == "/kl-ccache"
-            or sub in projection.staged_paths
-            and not sub.startswith("refs/")
-        ):
+        elif sub in projection.staged_paths and not sub.startswith("refs/"):
             add(item, sub, projection.inputs.claim)
         elif sub.startswith("refs/"):
             if sub.removeprefix("refs/") in cache.resources:

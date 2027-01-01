@@ -132,16 +132,15 @@ class Results:
                 }
             )
 
-    def passed(self, revision, lanes, snapshot):
-        """Offer only native successes from the builder of this exact snapshot."""
+    def passed(self, revision, lanes, workspace):
+        """Offer only native successes from this exact unchanged build."""
         identity = key(revision, "targeted", lanes)
         with self.lock:
             cached = self._read(identity, None)
             if not cached:
                 return None
             _, result = cached
-            build = result.get("build_snapshot")
-            if build != dict(key=revision, mode="saved", sha256=snapshot["sha256"]):
+            if not workspace or result.get("build_workspace") != workspace:
                 return None
             rows = result["test_timings"]
             cases = {(r["suite"], r["name"]): r for r in rows}

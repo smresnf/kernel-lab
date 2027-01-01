@@ -9,7 +9,7 @@
 - staging、运行目录、Git LFS 对象要在同一文件系统上，以便创建只读硬链接。工作站选用 UID 1000 的进程和容器。项目镜像中预建源码依赖的父目录并赋予该用户写权限，避免容器运行时在 /work 创建 root 拥有的中间目录。
 - `aliases` 让项目原有路径可以直接读取工具链和文档。仓库的 `linux.sh` 按相对路径查找 LLVM，请保留 `env` 和 `llvm` 的兼容挂载。使用 [K3s 节点缓存](../../deploy/k3s/README.md#节点本地缓存) 时，已选资源按发布时内容冻结，子模块和 LFS 按 Git 提交校验。其余参考目录挂载实时数据。对模型进行实验时记录相对路径、单位和实际读取字节的 SHA-256。
 - 模型库可通过面板把 `models` 换成已登记的只读共享目录或子目录，由 Pod 直接读取。启动探测检查目录非空。
-- 模型目录和 ccache 卷照常挂载。使用实时模型的固定测试请移到 [pod_check.live_checks](../../README.md#复验时复用哪些内容)，每次验收独立重跑。只检查原始文件时可设 `live_libraries = []`，调用内核时保留所需的库。示例的常规测试仅要求模型目录只读。
+- 模型目录继续只读挂载。使用实时模型的固定测试请移到 [pod_check.live_checks](../../README.md#复验时复用哪些内容)，每次验收独立重跑。只检查原始文件时可设 `live_libraries = []`，调用内核时保留所需的库。示例的常规测试仅要求模型目录只读。
 - 示例按资源名称查找路径。保留 `build`、`occt`、`occtSdk`、`parasolid`、`models` 等名称即可修改挂载点。开发读取 `/tmp/lab-inputs.json` 的 `mounts`，验收读取 `/tests/mounts.json`。已有实例要一起更新 `project.toml` 中的探测、钩子、提交前检查、验收命令和本机的 `build.sh`、`verify.py`。安装器不会覆盖私有配置。
 
 ## 编译与提交
@@ -22,11 +22,7 @@ docker build -f examples/zmproject/developer.Dockerfile -t localhost/kernel-lab-
 
 把镜像导入执行节点。将 [构建脚本](build.sh) 放到配置里 build 指向的位置。它使用仓库预设和 CUDA，关闭图形查看器。写入 /out/build，Ninja 编译池按 Pod 的 CPU 配额设置。GPU 运行和图形界面需另行验证。
 
-每个 Pod 首次构建时创建私有的 `/out/ccache`。构建脚本先复制带 ready 标记的只读缓存，再加载 `/kl-ccache/entries.zip` 中积累的编译结果。后续编译直接使用私有目录。Pod 的每个作业通过 `CCACHE_STATSLOG` 分别报告命中率，并在日志中标记构建和运行测试的起止时间。
-
-示例将 `ccache_ref` 设为 `refs/heads/main`。只有原版提交等于该本地分支的当前提交，并且 Pod 固定检查成功，控制端才会更新跨节点的共享归档。开发、候选、整合及其他版本无权发布该归档。
-
-使用 Git 镜像输入并以摘要固定相同的开发和验收镜像后，还会使用 [独立的节点缓存](../../deploy/k3s/README.md#节点编译缓存)。保留构建环境中的 `CCACHE_REMOTE_STORAGE`，让 ccache 先查 Pod 私有目录，未命中时查同节点上一次保存的条目。开发和验收的缓存互相隔离。设置 `node_ccache = false` 可只保留旧的只读归档。
+同轮返工沿用各自的 [K3s 私有工作卷](../../deploy/k3s/README.md#私有工作卷)。开发和受控构建分别在自己的 `/out/build` 运行 CMake 与 Ninja，使用各自的 `/out/ccache`，上限 512 MiB。无需准备 ccache 种子、节点传输卷或压缩包。
 
 在 [K3s Git 缓存](../../deploy/k3s/README.md#开发和验收共用-git-增量缓存) 上启用示例的 `frozen_refs`。每轮开始时固定规范、决策、待办和构建脚本，主 Agent、开发 Pod、验收 Agent 和 Pod 使用同一份内容。仓库内的根 `AGENTS.md` 随提交取得。更新这四份文件无需重发工具链。模型库和外部 SDK 仍按各自的挂载方式读取。
 
@@ -36,9 +32,9 @@ docker build -f examples/zmproject/developer.Dockerfile -t localhost/kernel-lab-
 
 启用 `reuse_native_suites` 后，仅对独立整组运行的基础用例提供跨提交复用。校验实际可执行文件、动态链接依赖和目录。更改数据、构建规则或无法解析依赖时重跑。按变更选择的 CTest 子集、模型库实测和验收人的反例不参加跨提交复用。`KL_NINJA` 统计实际执行的对象和链接步骤，ccache 命中另计。
 
-示例的多项整合启用[并行复核](../../README.md#多项整合时并行复核)。已有工作站升级时同步更新受控 `verify.py` 和 `pod_check` 配置，再启用 `phased_review`。默认上限 3 个测试 Pod，各用两个 CTest 执行位。按历史用时选择最适合拆分的长套件，把独立用例从慢到快分配给当前累计耗时最短的执行位。存在 fixture、依赖、资源锁、串行要求或已复用单项用例时保留整组运行。测试包只包含登记文件、可执行文件及库。每片用 CTest 序号选择，合并时按名称检查原始 XML，保留真实跳过项。
+示例的多项整合启用[分阶段验收](../../README.md#多项整合时分阶段验收)。已有工作站升级时同步更新受控 `verify.py` 和 `pod_check` 配置，再启用 `phased_review`。默认上限 3 个测试 Pod，各用两个 CTest 执行位。按历史用时选择最适合拆分的长套件，把独立用例从慢到快分配给当前累计耗时最短的执行位。存在 fixture、依赖、资源锁、串行要求或已复用单项用例时保留整组运行。测试包只包含登记文件、可执行文件及库。每片用 CTest 序号选择，合并时按名称检查原始 XML，保留真实跳过项。
 
-`compiler_inputs` 仅允许示例中已审定的普通 C++ 源码路径。用 `ninja -t inputs` 获取本次构建目标依赖的全部文件，再从 `ninja -t targets all` 中选择对应的 C、C++、CUDA 编译规则，覆盖间接依赖。预编译阶段只请求对象文件。收回缓存增量后，再正常链接并执行 CTest。若项目改用会运行候选程序的生成器或编译钩子，先清空该选项并重新审定构建过程。不同提交之间能否复用由 ccache 决定，公共头文件大范围变更仍可引起较多未命中。
+`compiler_inputs` 只包含本项目允许增量编译的普通 C++ 源码。受控构建只运行配置、编译和链接。Catch2 通过 CTest 在测试阶段发现用例。项目若改为链接后立即运行候选程序，须先关闭持久构建。
 
 把 [验收脚本](verify.py) 安装到本机配置中 `verifier` 指定的位置。每轮固定脚本内容，Pod 里从 `/tests` 读取。项目测试的选择规则只在这个脚本里维护。
 
@@ -51,8 +47,8 @@ docker build -f examples/zmproject/developer.Dockerfile -t localhost/kernel-lab-
 - 失败对照通过 CTest 已注册的完整用例名选择基线用例。对照单独使用干净的基线 Pod。用例缺失、重名、跳过或测试有依赖时，不推断基线结果。原版同样失败也会退回候选。对照与新增回归链接原版库的验证分别记录。
 - 每个项目、镜像、核数及验收命令使用各自的历史。每个模块最近一次成功全量测试中通过的 CTest 用例按模块和完整用例名匹配，只传入键的摘要和秒数。验收脚本在私有构建目录为发现的用例设置 [CTest COST](https://cmake.org/cmake/help/latest/prop_test/COST.html)，在 CMake 3.28 及以上也支持直接注册的子目录测试。保留项目显式指定的成本和依赖。无历史的用例按默认规则运行。单项及返工也保留逐项耗时，局部结果不覆盖全模块的调序历史。
 - 对新增或修改的 C++ 测试，核对 CMake 编译清单、CTest 命令和 JUnit 结果。Catch2 还会列出用例的文件、行号和名称。声明位于 Git 新增行的用例必须实际运行通过，其他用例跳过时会单列。未编入测试程序、未注册或整个文件都没运行会使验收失败。`Covered` 记录文件及实测用例数，不能证明每条代码路径都被覆盖。
-- `build_snapshot = true` 需要配套更新 `verify.py`。将两个角色的镜像都固定到摘要。受控构建在第一次执行测试前压缩保存 `/out/build`。保存与恢复均使用 GNU tar，保留 Ninja 依赖记录所需的纳秒时间戳。本轮整合提交与单项提交完全相同时，新 Pod 恢复构建目录，运行 `cmake --build` 让 Ninja 判断需要更新的目标，再执行整体验收。输出中的 `KL_SNAPSHOT` 标记保存时间，`KL_BUILD_RESTORED` 表示本次恢复成功。同轮重复验收同一提交时，按测试范围[复用常规测试](../../README.md#复验时复用哪些内容)。验收人仍在新 Pod 内核对证据和执行探针。
-- 整体恢复同一份单项构建且 Ninja 确认无需构建时，先重新列出 Catch2 和 CTest 用例。直接运行的 Catch2 程序只在整组用例与已通过清单一致时复用。CTest 按注册编号选择余下用例，保留带依赖或夹具的整套测试。已覆盖的回归和本次实跑的结果合在一起核对改动范围。没有可用证据或重新构建时执行完整范围。
+- `build_workspace = true` 需要配套的 `verify.py` 和挂载规则。受控测试 Pod 只读挂载 `/kl-build`，复制运行测试所需的文件到自己的 `/out/build`，跳过对象文件。测试报告和发现用例产生的文件随测试 Pod 释放。相同提交和范围的成功结果在本轮内可[直接复用](../../README.md#复验时复用哪些内容)，验收人仍在独立 Pod 内核对证据并执行探针。
+- 整体验收沿用同一份单项构建且 Ninja 确认无需构建时，先重新列出 Catch2 和 CTest 用例。直接运行的 Catch2 程序只在整组用例与已通过清单一致时复用。CTest 按注册编号选择余下用例，保留带依赖或夹具的整套测试。已覆盖的回归和本次实跑的结果合在一起核对改动范围。没有可用证据或重新构建时执行完整范围。
 - 启用 `parallel_review = true`，将受控构建 Pod 与验收 Agent 的 Pod 分开。每份提交每次只启动一个验收 Agent，单项、返工和整体验收均如此。验收人读取只读 `/tests/change.patch` 和 `/tests/results.json`，独立核对任务、正常行为、边界和整合影响。可以分别链接 `/out/base` 和 `/out/build/zmkernel` 中的 `libzmkernel.so`，用相同输入比较两版，复测相关反例。任务没完成或改动导致回归时退回，范围外的存量问题单列。证据不足时保留待核实结论。首次退回的附件保留 `review1-p1-` 前缀。
 
 附加的 `triangles` 在 `lane_suites` 中声明为按开发编号选择反例，两个编号分别保留其基线结果。

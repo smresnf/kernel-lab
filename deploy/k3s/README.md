@@ -62,7 +62,7 @@ done
 
 开启下文的 Git 增量缓存后，开发和验收都通过镜像卷读取源码及固定依赖。未开启时，[K3s 自带的 local-path](https://docs.k3s.io/add-ons/storage) 管理两类本地卷。工作 Pod 只读挂载经授权的子路径，编译和测试输出留在私有的 /out。
 
-1. 每个节点预热一份长期依赖卷。下方示例包含子模块、LFS、工具链、只读 ccache、项目文档、OCCT 和 Parasolid，模型库保留共享只读挂载。归档参考目录时排除宿主 .git。请只选已授权在所有目标节点存储的资料。
+1. 每个节点预热一份长期依赖卷。下方示例包含子模块、LFS、工具链、项目文档、OCCT 和 Parasolid，模型库保留共享只读挂载。归档参考目录时排除宿主 .git。请只选已授权在所有目标节点存储的资料。
 2. 开发用的 Git 包按需创建源码卷。未启用跨节点验收时，Pod 的只读快照也会单独创建源码卷。缓存按仓库、固定提交、依赖发布清单和挂载布局区分版本。开发 Pod 各自在私有工作区解包，候选提交使用自己的快照。首次准备时，Kubernetes 调度非特权解包 Job，[WaitForFirstConsumer](https://kubernetes.io/docs/concepts/storage/storage-classes/#volume-binding-mode) 将新卷绑定到该节点。Job 只读本次归档，验证 SHA-256 后解包。
 3. 命中时直接复用本地只读卷，跳过打包、上传和解包 Job。先核对节点可用性、Job 成功记录、PVC 归属、节点绑定和摘要。每次验收仍创建独立的新 Pod。完成的 Job 连同源码卷保留 24 小时，最后 11 分钟不再用于新请求，给调度和挂载留足时间。由 [Kubernetes Job TTL](https://kubernetes.io/docs/concepts/workloads/controllers/ttlafterfinished/) 级联回收，命中不续期。已完成的解包 Job 和 Pod 不代表仍有实验运行。local-path 的容量声明不限制目录真实用量，需监控剩余空间。
 
@@ -73,28 +73,22 @@ conf="$HOME/.config/kernel-lab"
 release="$conf/${KERNEL_LAB_PROJECT}-cache-$(date +%Y%m%d-%H%M%S).json"
 .venv/bin/python deploy/k3s/prewarm.py "$conf/config.toml" "$KERNEL_LAB_PROJECT" "$SHA" "$release" \
     --node lab-server --node lab-worker-2 --node lab-worker-3 \
-    --resource sdk --resource cache
+    --resource sdk --resource tools
 ```
 
-排空实验后，在配置的 `[projects.<ID>.inputs]` 下将 `node_cache` 设为上面生成的 JSON 清单绝对路径，再重启 kernel-lab.service。清单包含节点和 PVC 的对应关系、归档摘要及 Git 依赖指纹。不要在原卷上刷新。文档、参考资料、工具链、只读 ccache 或构建脚本变更后需发布新版本，切换前仍使用发布时的版本。子模块提交或 LFS 对象不匹配时会拒绝启动。只调整普通源码无需重发。新增节点要先为它准备缓存。恢复共享卷方式时，先移除已配置的 `image_inputs` 和 `node_cache`，再重启服务。旧版本的 PVC 等确认不再需要回退后按对应清单逐个回收。
+排空实验后，在配置的 `[projects.<ID>.inputs]` 下将 `node_cache` 设为上面生成的 JSON 清单绝对路径，再重启 kernel-lab.service。清单包含节点和 PVC 的对应关系、归档摘要及 Git 依赖指纹。不要在原卷上刷新。文档、参考资料、工具链 或构建脚本变更后需发布新版本，切换前仍使用发布时的版本。子模块提交或 LFS 对象不匹配时会拒绝启动。只调整普通源码无需重发。新增节点要先为它准备缓存。恢复共享卷方式时，先移除已配置的 `image_inputs` 和 `node_cache`，再重启服务。旧版本的 PVC 等确认不再需要回退后按对应清单逐个回收。
 
 使用镜像卷时，在对应项目的 `inputs` 设置 `manage_layouts = true` 可在面板保存时发布开发与验收两套挂载规则。服务端需要权限管理 MutatingAdmissionPolicy 及其绑定。手动管理规则的集群升级后，先按下文重新生成并应用规则。挂载按目录选择子路径，删除某项后其余资料不会把该项重新带进 Pod。新建的普通项目只需通用 PVC，无需镜像卷规则。
 
-## 跨 Pod 编译缓存
+## 私有工作卷
 
-上面两个资源名仅为示例。需要排除只读的初始编译缓存时，在项目输入表中设置 `ccache_seed = "cache"`，名称与实际资源一致。示例项目在 `[projects.<ID>.inputs]` 中设置 `ccache_ref = "refs/heads/main"` 后，开发和验收还会挂载一个按仓库、可信分支、验收镜像和依赖版本隔离的只读目录。它位于共享卷的 `inputs/ccache/<摘要>`，Pod 内路径为 `/kl-ccache`。使用新版 [构建脚本](../../examples/zmproject/build.sh) 并重新发布一次依赖即可启用。普通源码更新无需重新制作初始副本。
+默认使用 K3s 的 `local-path` 和 `ReadWriteOnce` PVC。设置 `executor.workspace_class = ""` 可停用。K3s 为首次使用的卷选节点，之后按卷的节点亲和性放置 Pod。同节点仍可能有多个挂载者，框架按任务和角色串行交接，等前一个 Pod 删除后再挂载。卷丢失或本地节点不可用时从固定提交重新建立环境。轮次结束或执行服务退出后按归属标签回收。
 
-每个 Pod 在自己的 `/out/ccache` 编译。控制端仅允许与指定分支头一致的基线在 Pod 固定检查成功后，通过验收产物提交新增的 ccache 清单和编译结果。开发者、候选和整合提交都不能写入共享目录。控制端检查归档大小、文件名与格式，对同一目录加锁后合并并原子替换 `entries.zip`，条目总大小最多 96 MiB，优先保留新条目。发布失败在原作业记录中显示，测试退出码仍取自验收进程。运行记录中的 `ccache_entries` 统计本次提交的条目数，编译命中率见固定命令输出中的 `ccache --show-log-stats`。
+开发卷持有 `/work` 和 `/out`。受控构建卷仅供独立构建 Pod 写入 `/out`。通过运营方提供的 `verifier` 和 `compiler_inputs` 配置 [构建协议](../../README.md#复验时复用哪些内容)，再启用 `pod_check.build_workspace = true`。构建命令接收 `KL_TEST_PHASE=compile`，完成后输出单行 `KL_COMPILER_READY`。只有原生构建工具确认没有重编或重链接时才可额外输出 `KL_BUILD_UNCHANGED`。
 
-## 节点编译缓存
+下一只受控测试 Pod 只读挂载该卷的 `build` 子目录，路径由 `KL_BUILD_WORKSPACE` 提供。测试报告和测试发现的输出写入这个 Pod 私有的 `/out`。验收 Agent 只读取受控回执和导出的候选产物。没有该变量时，项目脚本仍须能在临时目录独立完成构建和测试。
 
-在 K3s 上使用 Git 镜像输入、`ccache_ref` 和相同的摘要固定开发与验收镜像时，默认同时开启节点缓存。镜像需要 Python 3、支持 [文件存储的 ccache](https://ccache.dev/manual/4.9.1.html#_file_storage_backend) 和 `ccache --trim-dir`。升级后一起更新开发和验收的挂载规则。只需要跨节点的可信基线归档时，在项目的 `inputs` 中设置 `node_ccache = false`。
-
-K3s 先为工作 Pod 分配节点，再通过 `local-path` 临时卷在本机交换编译结果。构建命令应保留 `CCACHE_REMOTE_STORAGE`。短时复制 Pod 仅挂载临时卷与同节点、同项目、同工具链、同角色的长期 PVC。读取时长期卷只读，保存时临时卷只读。工作 Pod 不接触长期 PVC、宿主目录或缓存服务。复制过程不经过控制端。每个长期卷用 `ccache --trim-dir` 清理到 256 MiB 以内。
-
-开发 Pod 正常退出时保存开发缓存。受控验收的缓存按提交分目录，只有固定命令正常通过才保存，保存发生在实时测试和独立评审之前。完整 OCI 产物、轮内构建快照和单纯的评审不申请验收编译缓存。独立评审人不能向长期卷写入结果。节点缓存不更新 `/kl-ccache/entries.zip`，也不会发布 OCI。
-
-运行记录的 `executor.node_ccache` 列出角色、PVC、装入和保存的条目数、字节数、秒数或错误。编译命中以 `ccache --show-log-stats` 为准。可用 `kubectl -n opensandbox get pvc -l kernel-lab.dev/compiler -o wide` 查看长期卷。迁移或删除项目后，可在排空工作 Pod 后按名称释放已弃用的卷。
+框架不会复制或发布 ccache。项目按需在私有工作卷内设置容量。旧配置中的 `ccache_seed`、`ccache_ref`、`node_ccache`、`build_snapshot` 仅保留读取兼容。旧缓存卷和归档不自动删除。
 
 ## 跨节点验收
 

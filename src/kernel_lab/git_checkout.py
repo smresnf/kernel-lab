@@ -49,28 +49,29 @@ def source_times(root, files, revision, *, git=None, env=None):
     return count
 
 
-def snapshot_times(work, git, env, volume, revision):
-    """Keep the builder's input times, including files inherited from an older baseline."""
+def workspace_times(work, git, env, volume, revision):
+    """Use Git index identities to preserve mtimes only for unchanged regular files."""
     index = subprocess.check_output([*git, "ls-files", "--stage", "-z"], env=env)
-    # The same Git tree always supplies the same ordered regular files. Never
-    # take paths from the build volume, or descend into external mounts.
-    files = [
-        work / os.fsdecode(entry.split(b"\t", 1)[1])
-        for entry in index.split(b"\0")
-        if entry.startswith(b"100")
-    ]
-    record = volume / "source-times.json"
-    if not os.statvfs(volume).f_flag & os.ST_RDONLY:
-        with record.open("x") as stream:
-            json.dump([revision, [p.stat().st_mtime_ns for p in files]], stream)
-        return
-    if record.is_symlink() or not record.is_file() or record.stat().st_size > 128 + 24 * len(files):
-        raise RuntimeError("Invalid build input times")
-    saved, stamps = json.loads(record.read_bytes())
-    if saved != revision or len(stamps) != len(files) or any(type(t) is not int for t in stamps):
-        raise RuntimeError("Build input times do not match checkout")
-    for path, stamp in zip(files, stamps, strict=True):
-        os.utime(path, ns=(stamp, stamp), follow_symlinks=False)
+    record = volume / ".kl-source-times.json"
+    if record.is_symlink():
+        raise RuntimeError("Invalid workspace metadata")
+    previous = json.loads(record.read_bytes())["files"] if record.exists() else {}
+    current = {}
+    for entry in index.split(b"\0"):
+        if not entry.startswith(b"100"):
+            continue
+        identity, name = entry.split(b"\t", 1)
+        path = work / os.fsdecode(name)
+        token = identity.decode()
+        prior = previous.get(os.fsdecode(name))
+        if prior and prior[0] == token:
+            stamp = prior[1]
+            os.utime(path, ns=(stamp, stamp), follow_symlinks=False)
+        else:
+            stamp = path.stat().st_mtime_ns
+        current[os.fsdecode(name)] = [token, stamp]
+    # Only a successful builder may release its claim for the next version.
+    record.write_text(json.dumps(dict(revision=revision, files=current)))
 
 
 def metadata(directory, revision, *, target=None):
@@ -191,9 +192,9 @@ def checkout(image, stage, options, revision, baseline=None):
         if options.get("build_baseline") and seed.is_mount():
             artifact = metadata(seed, baseline, target=revision)
             source_times(work, artifact["files"], artifact["revision"], git=git, env=env)
-        volume = Path("/kl-build")
-        if options.get("snapshot_times") and volume.is_mount():
-            snapshot_times(work, git, env, volume, revision)
+        volume = Path("/kl-private")
+        if options.get("build_workspace") and volume.is_mount():
+            workspace_times(work, git, env, volume, revision)
         if baseline:
             # Candidate layers inherit the pinned baseline's objects. Never expose the bare repo.
             base = stage / "base"

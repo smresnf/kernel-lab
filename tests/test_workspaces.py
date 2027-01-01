@@ -3,7 +3,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from kernel_lab import git_checkout, local_inputs, oci, pods, verification, workspaces
+from kernel_lab import git_checkout, local_inputs, oci, pods, workspaces
+
+
+def ready(args, owner):
+    if args[:2] == ("get", "node"):
+        return dict(spec={}, status=dict(conditions=[dict(type="Ready", status="True")]))
+    if args[:2] == ("get", "pvc"):
+        return dict(metadata=dict(labels={workspaces.OWNER: owner.owner}), status=dict(phase="Bound"))
 
 
 def test_round_reuses_only_successfully_released_isolated_workspaces(tmp_path, monkeypatch):
@@ -13,13 +20,14 @@ def test_round_reuses_only_successfully_released_isolated_workspaces(tmp_path, m
 
     async def kubectl(executor, *args, body=None):
         calls.append((args, body))
+        return ready(args, owner)
 
     monkeypatch.setattr(local_inputs, "kubectl", kubectl)
 
     async def run():
         async with owner.lease("dev", "d1", restore=False) as first:
             assert not first.prior
-            first.result = dict(tree="tree", pod="pod1")
+            first.result = dict(tree="tree", pod="pod1", node="local")
             async with owner.lease("dev", "d2", restore=True) as other:
                 assert other.claim != first.claim
             assert calls[0][1]["spec"]["accessModes"] == ["ReadWriteOnce"]
@@ -33,21 +41,20 @@ def test_round_reuses_only_successfully_released_isolated_workspaces(tmp_path, m
             # A failed session cannot supply a later Pod.
         async with owner.lease("dev", "d1", restore=True) as third:
             assert third.claim != first.claim and not third.prior
-        async with owner.lease("build", "sha", restore=True, create=False) as miss:
-            assert miss is None
-        async with owner.lease("build", "sha", restore=False) as producer:
-            assert not producer.volumes("review")[0]["readOnly"]
-            producer.result = dict(sha256="f" * 64, pod="producer")
-        async with owner.lease("build", "sha", restore=True, create=False) as consumer:
-            assert consumer.volumes("review")[0]["readOnly"]
-            assert consumer.claim == producer.claim
+        async with owner.lease("build", "d1", restore=True) as producer:
+            assert producer.claim != first.claim
+            assert producer.volumes("review")[0]["mountPath"] == "/out"
+            producer.result = dict(added=["a.c"], pod="producer", node="local")
+        async with owner.lease("build", "d1", restore=True, added=["a.c", "b.c"]) as again:
+            assert again.claim == producer.claim and not again.volumes("review")[0]["readOnly"]
             with pytest.raises(ValueError):
-                consumer.volumes("developer")
-            consumer.result = dict(sha256="f" * 64, pod="consumer")
-        await owner.discard_build("sha", producer.claim)
-        assert calls[-1][0][:3] == ("delete", "pvc", producer.claim)
-        async with owner.lease("build", "sha", restore=True, create=False) as miss:
-            assert miss is None
+                again.volumes("developer")
+            reader = workspaces.Mount(again.claim, "tests").volumes("review")[0]
+            assert reader["readOnly"] and reader["subPath"] == "build"
+            again.result = dict(added=["a.c", "b.c"], pod="reader", node="local")
+        async with owner.lease("build", "d1", restore=True, added=["b.c"]) as fresh:
+            assert fresh.claim != producer.claim
+            assert calls[-1][0][:3] == ("delete", "pvc", producer.claim)
         await owner.close()
         assert calls[-1][0][:4] == ("delete", "pvc", "-l", f"{workspaces.OWNER}={owner.owner}")
         assert not owner.marker.exists()
@@ -113,23 +120,31 @@ def test_private_mount_is_the_only_writable_claim_and_only_for_its_owner():
         pods.verify_volumes(spec, [], dev, initialize=True)
 
 
-@pytest.mark.parametrize("restore", [False, True])
-def test_checkout_mount_tracks_the_build_lease_and_cannot_be_widened(restore):
-    claim = workspaces.Mount("build", "build", {"pod": "old"} if restore else None)
-    private = claim.volumes("review")
-    mount = dict(name="build", mountPath="/kl-build", readOnly=restore)
-    init = dict(name=oci.CHECKOUT, volumeMounts=[mount.copy()])
+@pytest.mark.parametrize("reader", [False, True])
+def test_only_builder_init_may_mount_private_root(reader):
+    private = workspaces.Mount("claim", "tests" if reader else "build").volumes("review")
+    mount = dict(
+        name="p",
+        mountPath=private[0]["mountPath"],
+        readOnly=reader,
+        subPath=private[0].get("subPath", ""),
+    )
+    init = dict(
+        name=oci.CHECKOUT, volumeMounts=[] if reader else [dict(name="p", mountPath="/kl-private")]
+    )
     spec = dict(
-        volumes=[dict(name="build", persistentVolumeClaim=dict(claimName="build", readOnly=restore))],
+        volumes=[dict(name="p", persistentVolumeClaim=dict(claimName="claim", readOnly=reader))],
         containers=[dict(name="sandbox", volumeMounts=[mount])],
         initContainers=[init],
     )
-    pods.verify_volumes(spec, [], private, snapshot_times=True)
+    pods.verify_volumes(spec, [], private, builder=True)
+    init["volumeMounts"].append(dict(name="p", mountPath="/extra", readOnly=reader))
     with pytest.raises(RuntimeError):
-        pods.verify_volumes(spec, [], private)
-    init["volumeMounts"][0]["readOnly"] = not restore
+        pods.verify_volumes(spec, [], private, builder=True)
+    init["volumeMounts"].pop()
+    mount["readOnly"] = not reader
     with pytest.raises(RuntimeError):
-        pods.verify_volumes(spec, [], private, snapshot_times=True)
+        pods.verify_volumes(spec, [], private, builder=True)
 
 
 def test_initialize_once_before_the_read_only_mounts(tmp_path):
@@ -144,17 +159,6 @@ def test_initialize_once_before_the_read_only_mounts(tmp_path):
         git_checkout.initialize(root, ["../outside"])
 
 
-def test_snapshot_requires_its_own_receipt():
-    key = "commit"
-    digest = "f" * 64
-    restored = workspaces.Mount("test", "build", dict(sha256=digest))
-    output = "KL_BUILD_RESTORED " + digest
-    assert verification.snapshot_receipt(restored, key, output)["sha256"] == digest
-    for bad in ("", output + "\n" + output, output[:-1] + "0", "KL_BUILD_SAVED " + digest):
-        with pytest.raises(RuntimeError):
-            verification.snapshot_receipt(restored, key, bad)
-
-
 @pytest.mark.parametrize("image", [False, True])
 def test_development_places_legacy_source_with_existing_work_volume(tmp_path, monkeypatch, image):
     from contextlib import asynccontextmanager
@@ -163,8 +167,8 @@ def test_development_places_legacy_source_with_existing_work_volume(tmp_path, mo
     projection = SimpleNamespace(git_cache=image)
     observed = []
 
-    async def kubectl(*args, **kwargs):
-        pass
+    async def kubectl(_, *args, **kwargs):
+        return ready(args, owner)
 
     @asynccontextmanager
     async def localize(executor, pr, volumes, **options):
@@ -196,35 +200,24 @@ def test_development_places_legacy_source_with_existing_work_volume(tmp_path, mo
     asyncio.run(run())
 
 
-def test_idle_snapshot_bound_protects_active_builds_and_private_workspaces(tmp_path, monkeypatch):
-    executor = SimpleNamespace(workspace_class="local-path")
-    owner = workspaces.Round(executor, tmp_path)
-    deleted = []
+@pytest.mark.parametrize("lost", ["node", "pvc", "cordoned"])
+def test_unavailable_local_workspace_starts_clean(tmp_path, monkeypatch, lost):
+    owner = workspaces.Round(SimpleNamespace(workspace_class="local-path"), tmp_path)
 
     async def kubectl(_, *args, **kwargs):
-        if args[0] == "delete":
-            deleted.append(args[2])
+        if args[:2] == ("get", lost):
+            return None
+        response = ready(args, owner)
+        if lost == "cordoned" and args[:2] == ("get", "node"):
+            response["spec"]["unschedulable"] = True
+        return response
 
     monkeypatch.setattr(local_inputs, "kubectl", kubectl)
-    monkeypatch.setattr(workspaces, "MAX_SNAPSHOTS", 2)
-
-    async def save(key):
-        async with owner.lease("build", key, restore=True) as build:
-            build.result = {"pod": key}
-            return build.claim
 
     async def run():
-        async with owner.lease("dev", "worker", restore=True) as dev:
-            dev.result = {"pod": "worker"}
-        first, second = await save("a"), await save("b")
-        async with owner.lease("build", "a", restore=True) as active:
-            assert active.claim == first
-            third = await save("c")
-            await save("d")
-            assert deleted == [second]
-            active.result = {"pod": "again"}
-        assert deleted == [second, third]
-        assert await save("a") == first
-        assert owner.saved["dev", "worker"][0] == dev.claim
+        async with owner.lease("build", "d1", restore=True) as first:
+            first.result = dict(pod="gone", node="worker")
+        async with owner.lease("build", "d1", restore=True) as second:
+            assert second.claim != first.claim and not second.prior
 
     asyncio.run(run())

@@ -125,7 +125,7 @@ async def shards(team, builder, count, bundle, candidate, deadline, report_dir, 
         )
 
 
-async def run(team, box, steps, candidate, lanes, workspace, compiler, deadline, report_dir):
+async def run(team, box, steps, candidate, lanes, workspace, deadline, report_dir):
     check = team.check
     executor = team.settings.executor
     info = box.info
@@ -134,7 +134,7 @@ async def run(team, box, steps, candidate, lanes, workspace, compiler, deadline,
     stages = steps or (("main", check.command),)
     main = stages[0][1]
 
-    async def invoke(name, command, *, building=False, extra=()):
+    async def invoke(name, command, *, extra=()):
         team.flow.permit()
         started = time.time()
         val = await verification.run_checks(
@@ -145,10 +145,8 @@ async def run(team, box, steps, candidate, lanes, workspace, compiler, deadline,
             candidate,
             lanes,
             "full",
-            workspace if building else None,
-            build_key=team.revision,
+            workspace,
             deadline=deadline,
-            compiler=building and bool(compiler),
         )
         val["stages"][0].update(name=name, started=started, ended=time.time())
         history.extend(val["stages"])
@@ -158,7 +156,7 @@ async def run(team, box, steps, candidate, lanes, workspace, compiler, deadline,
     def combined(result):
         return dict(result, stages=history, output="\n".join(output)[-sandbox.MAX_OUTPUT :])
 
-    built = await invoke("build", phase("build", main, KL_TEST_SHARDS=check.test_shards), building=True)
+    built = await invoke("build", phase("build", main, KL_TEST_SHARDS=check.test_shards))
     if built["exit"] != 0:
         return combined(built)
     if "KL_BUILD_READY" not in built["output"].splitlines():
@@ -192,7 +190,6 @@ async def run(team, box, steps, candidate, lanes, workspace, compiler, deadline,
             "test",
             main,
             KL_SHARD_REPORTS=json.dumps(digests),
-            KL_BUILD_RESTORE=workspace.prior["sha256"] if workspace and workspace.prior else "",
         ),
         extra=stages[1:],
     )
@@ -208,6 +205,4 @@ async def run(team, box, steps, candidate, lanes, workspace, compiler, deadline,
             + shlex.quote(artifact["sha256"] + "  -"),
         )
         final["artifact"] = artifact
-        if workspace:
-            final["build_snapshot"] = built["build_snapshot"]
     return combined(final)

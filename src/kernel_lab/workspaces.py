@@ -13,8 +13,6 @@ from .oci import ImageInputs
 
 OWNER = "kernel-lab.dev/workspaces"
 MARKER = ".workspace-owner"
-MAX_SNAPSHOTS = 3
-MAX_SNAPSHOT_BYTES = 2 * 1024**3
 
 
 @dataclass
@@ -28,7 +26,9 @@ class Mount:
         if self.kind == "dev" and role == "developer":
             paths = (("work", "/work"), ("out", "/out"))
         elif self.kind == "build" and role == "review":
-            paths = (("", "/kl-build"),)
+            paths = (("", "/out"),)
+        elif self.kind == "tests" and role == "review":
+            paths = (("build", "/kl-build"),)
         else:
             raise ValueError("工作卷与 Pod 角色不符")
         return [
@@ -37,7 +37,7 @@ class Mount:
                 pvc=dict(claimName=self.claim, createIfNotExists=False),
                 mountPath=dest,
                 **({"subPath": folder} if folder else {}),
-                readOnly=self.kind == "build" and self.prior is not None,
+                readOnly=self.kind == "tests",
             )
             for folder, dest in paths
         ]
@@ -107,27 +107,30 @@ class Round:
         except Exception:
             logging.getLogger(__name__).exception("回收 %s 失败，本轮结束时重试", claim)
 
-    async def discard_build(self, key, claim):
-        scope = "build", key
-        async with self.locks[scope]:
-            if scope in self.saved and self.saved[scope][0] == claim:
-                self.saved.pop(scope)
-                await self._remove(claim)
+    async def wait_release(self, pod):
+        # ReadWriteOnce is a node constraint, not a Pod mutex.
+        await local_inputs.kubectl(self.executor, "wait", "--for=delete", "pod/" + pod, "--timeout=15s")
 
-    async def _trim_builds(self):
-        # Entries are reinserted on release. Never evict a development
-        # workspace or a claim being reattached to a Pod.
-        count = used = 0
-        for scope in reversed(list(self.saved)):
-            if scope[0] != "build" or self.locks[scope].locked() or scope not in self.saved:
-                continue
-            claim, receipt = self.saved[scope]
-            size = receipt.get("bytes", 0)
-            if count >= MAX_SNAPSHOTS or used + size > MAX_SNAPSHOT_BYTES:
-                await self.discard_build(scope[1], claim)
-            else:
-                count += 1
-                used += size
+    async def available(self, name, prior):
+        claim = await local_inputs.kubectl(
+            self.executor, "get", "pvc", name, "--ignore-not-found", "-o", "json"
+        )
+        if not claim or claim["metadata"].get("deletionTimestamp"):
+            return False
+        if claim["metadata"].get("labels", {}).get(OWNER) != self.owner:
+            raise RuntimeError("工作卷归属与本轮不符")
+        if claim["status"]["phase"] != "Bound":
+            return False
+        if self.executor.workspace_class != "local-path":
+            return True
+        node = await local_inputs.kubectl(
+            self.executor, "get", "node", prior["node"], "--ignore-not-found", "-o", "json"
+        )
+        return bool(
+            node
+            and not node["spec"].get("unschedulable")
+            and any(c["type"] == "Ready" and c["status"] == "True" for c in node["status"]["conditions"])
+        )
 
     async def create(self, kind):
         if not self.marker.exists():
@@ -147,7 +150,7 @@ class Round:
         return name
 
     @asynccontextmanager
-    async def lease(self, kind, key, *, restore, create=True):
+    async def lease(self, kind, key, *, restore, added=None):
         """Only a successfully released producer can supply a later sandbox."""
         if not self.executor.workspace_class:
             yield None
@@ -157,17 +160,15 @@ class Round:
             previous = self.saved.get(scope) if restore else None
             if previous:
                 name, prior = previous
-                # ReadWriteOnce permits multiple users on one node. Wait for the
-                # old Pod to disappear before reattaching, even on the same node.
-                await local_inputs.kubectl(
-                    self.executor, "wait", "--for=delete", "pod/" + prior["pod"], "--timeout=15s"
-                )
+                if (
+                    added is not None and not set(prior["added"]).issubset(added)
+                ) or not await self.available(name, prior):
+                    previous = None
+            if previous:
+                await self.wait_release(prior["pod"])
                 mount = Mount(name, kind, prior)
-            elif create:
-                mount = Mount(await self.create(kind), kind)
             else:
-                yield None
-                return
+                mount = Mount(await self.create(kind), kind)
             old = self.saved.pop(scope, None)
             if old and old[0] != mount.claim:
                 await self._remove(old[0])
@@ -178,5 +179,3 @@ class Round:
             finally:
                 if scope not in self.saved:
                     await self._remove(mount.claim)
-        if kind == "build":
-            await self._trim_builds()

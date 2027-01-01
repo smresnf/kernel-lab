@@ -103,7 +103,7 @@ def test_layer_reconstructs_exact_shallow_tree_without_history(tmp_path, project
         stage = tmp_path / str(developer)
         stage.mkdir()
         opts = dict(
-            developer=developer, directories=[], files={"tool": "tools/extra"}, snapshot_times=True
+            developer=developer, directories=[], files={"tool": "tools/extra"}, build_workspace=True
         )
         command = [
             "bwrap",
@@ -159,7 +159,7 @@ def test_layer_reconstructs_exact_shallow_tree_without_history(tmp_path, project
                 json.dumps(dict(revision=first, files={"keep": ["same", 0o644, 100]}))
             )
             command[-1] = json.dumps(opts | {"build_baseline": True})
-            command[1:1] = ["--bind", str(volume), "/kl-build", "--ro-bind", str(seed), "/kl-baseline"]
+            command[1:1] = ["--bind", str(volume), "/kl-private", "--ro-bind", str(seed), "/kl-baseline"]
         subprocess.run([*command, last, *([] if developer else [first])], check=True)
         assert json.loads(log.read_text())["tree"] == repo.git(p.repo, "rev-parse", "HEAD^{tree}")
         assert (stage / "work/tools/extra").read_text() == "readonly"
@@ -181,7 +181,7 @@ def test_layer_reconstructs_exact_shallow_tree_without_history(tmp_path, project
             restored = tmp_path / "restore"
             restored.mkdir()
             command[command.index(str(stage))] = str(restored)
-            command[1:7] = ["--ro-bind", str(volume), "/kl-build"]
+            command[1:7] = ["--bind", str(volume), "/kl-private"]
             subprocess.run([*command, last, first], check=True)
             assert (restored / "work/keep").stat().st_mtime == 100
             assert (restored / "work/run").stat().st_mtime_ns == stamp
@@ -366,7 +366,7 @@ def test_changes_include_all_paths_hunks_and_prior_rounds(tmp_path):
     assert changes["binary"] == []
 
 
-def test_compiler_store_only_for_pinned_enabled_images(tmp_path, project, monkeypatch):
+def test_only_the_pinned_build_image_can_seed_private_workspaces(tmp_path, project, monkeypatch):
     from kernel_lab import baseline, volume_policy
     from kernel_lab.config import BuildBaseline
 
@@ -397,9 +397,8 @@ def test_compiler_store_only_for_pinned_enabled_images(tmp_path, project, monkey
 
     with closing(Projection(p, tmp_path / "round", root, {})) as pr:
         dev = asyncio.run(load(pr, pr.development(None), checkout=(p.repo, last)))
-        assert dev.compiler and dev.compiler.role == "developer"
-        assert dev.checkout_revision == last and dev.revision == first
-        assert dev.labels()["kl-compiler"] == "developer"
+        assert dev.build.revision == last and dev.checkout_revision == last and dev.revision == first
+        assert "kl-compiler" not in dev.labels()
         assert "kl-node" not in dev.labels()
 
         volumes = pr.verification(head, "d")
@@ -407,16 +406,40 @@ def test_compiler_store_only_for_pinned_enabled_images(tmp_path, project, monkey
         def candidate():
             return asyncio.run(load(pr, volumes))
 
-        assert candidate().compiler is None
+        assert candidate().build.revision == last
         hit = False
-        review = candidate()
-        assert review.compiler.revision == last
-        assert review.compiler.role == "review"
-        assert review.compiler.claim("worker") != dev.compiler.claim("worker")
-        assert "kl-compiler" in json.dumps(volume_policy.policy(pr))
-        pr.inputs.node_ccache = False
-        assert not candidate().compiler
-        assert "kl-compiler" not in json.dumps(volume_policy.policy(pr))
+        assert candidate().build is None
         pr.inputs.node_ccache = True
-        pr.inputs.image = pr.project.pod_check.image = "tools:latest"
-        assert not candidate().compiler
+        assert "kl-compiler" not in json.dumps(volume_policy.policy(pr))
+        pr.project.pod_check.build_workspace = True
+        spec = json.dumps(volume_policy.policy(pr))
+        assert "/kl-private" in spec and "/out" in spec
+        assert "kl-compiler" not in spec
+
+
+def test_two_checkouts_rebuild_only_the_changed_translation_unit(tmp_path):
+    """Use real Git and Ninja with the fresh checkout path mounted at the same location."""
+    import os
+    import shutil
+
+    src, output = tmp_path / "src", tmp_path / "out"
+    output.mkdir()
+    src.mkdir()
+    repo.git(src, "init", "-qb", "main")
+    graph = output / "build.ninja"
+    graph.write_text(
+        "rule cc\n  command = cc -c $in -o $out\nbuild a.o: cc ../src/a.c\nbuild b.o: cc ../src/b.c\n"
+    )
+    for index, expected in enumerate([2, 1, 0]):
+        if index:
+            shutil.rmtree(src)
+            src.mkdir()
+            repo.git(src, "init", "-qb", "main")
+        (src / "a.c").write_text("int a = 1;")
+        (src / "b.c").write_text(f"int b = {min(index, 1)};")
+        head = commit(src)
+        git_checkout.workspace_times(src, ["git", "-C", str(src)], os.environ, output, head)
+        built = subprocess.check_output(["ninja", "-C", output], text=True)
+        assert built.count("cc -c ") == expected
+        if index == 1:
+            assert "b.c" in built and "a.c" not in built

@@ -2,7 +2,6 @@
 
 import asyncio
 import hashlib
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -40,91 +39,13 @@ def config(tmp_path, **kwargs):
     )
 
 
-def test_precompile_key_does_not_depend_on_lane_or_candidate(monkeypatch, tmp_path):
+def test_persistent_build_requires_matching_pinned_sources(tmp_path):
     check = config(tmp_path)
-    projection = SimpleNamespace(
-        revisions={"r1": "1", "r1v2": "2"},
-        sources={"r1": "one", "r1v2": "two"},
-        project=SimpleNamespace(repo=tmp_path),
-        inputs=SimpleNamespace(staging=tmp_path),
-    )
-    build = oci.BuildArtifact(IMAGE, BASE, "profile")
-    volume = oci.ImageInputs([], [], "layout", IMAGE, "1", baseline=BASE, build=build)
-    monkeypatch.setattr(review_compiler, "compiler_only", lambda *args: True)
-    key = review_compiler.cache_scope(projection, check, volume, "r1")
-    assert key and key == review_compiler.cache_scope(
-        projection, check, replace(volume, revision="2"), "r1v2"
-    )
-    for wrong in (
-        replace(volume, reference="latest"),
-        replace(volume, revision="2"),
-        replace(volume, build=None),
-        replace(volume, build=replace(build, revision="1")),
-    ):
-        assert review_compiler.cache_scope(projection, check, wrong, "r1") is None
-    projection.revisions["baseline"] = BASE
-    projection.build_profile = "operator-profile"
-    clean = replace(volume, build=None)
-    fresh = review_compiler.cache_scope(projection, check, clean, "r1")
-    assert fresh and fresh != key
-    assert fresh == review_compiler.cache_scope(projection, check, replace(clean, revision="2"), "r1v2")
-    projection.build_profile = "changed"
-    assert fresh != review_compiler.cache_scope(projection, check, clean, "r1")
-    projection.build_profile = None
-    assert review_compiler.cache_scope(projection, check, clean, "r1") is None
-    check.verifier.write_text("# other recipe")
-    assert review_compiler.cache_scope(projection, check, volume, "r1") != key
-    monkeypatch.setattr(review_compiler, "compiler_only", lambda *args: False)
-    assert review_compiler.cache_scope(projection, check, volume, "r1") is None
-    projection.build_profile = "operator-profile"
-    assert review_compiler.cache_scope(projection, check, clean, "r1") is None
-
-
-@pytest.mark.parametrize("exit_code,marked", [(0, True), (0, False), (2, False)])
-@pytest.mark.parametrize("preprocess", [False, True])
-def test_compiler_seed_is_unlinked_before_candidate_execution(
-    monkeypatch, tmp_path, exit_code, marked, preprocess
-):
-    info = {"pod": "builder"}
-    directory = tmp_path / "archive"
-    directory.mkdir()
-    (directory / "entries.zip").write_bytes(b"prior")
-    saved = []
-
-    async def checks(*args, **kwargs):
-        assert args[3][0][1].startswith("export KL_TEST_PHASE=compile\n")
-        assert ("export CCACHE_NODIRECT=1\n" in args[3][0][1]) is preprocess
-        assert args[6] == "targeted" and args[7] is None and not kwargs.get("compiler")
-        assert (tmp_path / "compiler.zip").read_bytes() == b"prior"
-        return dict(
-            exit=exit_code, output="KL_COMPILER_READY" if marked else "", stages=[dict(exit=exit_code)]
-        )
-
-    async def save(*args):
-        saved.append(args[1])
-        return 2
-
-    monkeypatch.setattr(verification, "run_checks", checks)
-    monkeypatch.setattr(verification, "save_compiler_cache", save)
-    op = verification.precompile(
-        None,
-        info,
-        config(tmp_path),
-        tmp_path,
-        directory,
-        "build",
-        "d1",
-        "targeted",
-        33,
-        preprocess=preprocess,
-    )
-    if exit_code or marked:
-        assert asyncio.run(op)["exit"] == exit_code
-    else:
-        with pytest.raises(ValueError, match="编译"):
-            asyncio.run(op)
-    assert saved == (["builder"] if marked and not exit_code else [])
-    assert not (tmp_path / "compiler.zip").exists()
+    volumes = SimpleNamespace(baseline=BASE, revision="candidate")
+    projection = SimpleNamespace(revisions={"r1": "wrong", "baseline": BASE})
+    assert review_compiler.eligible(projection, check, volumes, "r1") is None
+    projection.revisions.update(r1="candidate", baseline="wrong")
+    assert review_compiler.eligible(projection, check, volumes, "r1") is None
 
 
 def test_failure_evidence_preserves_assertions_and_never_approves(tmp_path):

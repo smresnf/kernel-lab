@@ -6,13 +6,13 @@ import math
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-import zipfile
 from pathlib import Path
 
 SOURCE = Path("/work")
@@ -461,54 +461,6 @@ def run(cmd, cwd, log, failure):
         raise SystemExit(failure)
 
 
-def snapshot(build, directory, expected=""):
-    try:
-        return transfer(build, directory, expected)
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-        print("Build snapshot unavailable", exc, file=sys.stderr)
-        raise SystemExit(125) from exc
-
-
-def transfer(build, directory, expected):
-    """Freeze before any test. Restore into a fresh private build tree."""
-    archive = directory / "build.tar"
-    if expected:
-        if not os.statvfs(directory).f_flag & os.ST_RDONLY:
-            raise ValueError("Build snapshot must be read-only")
-    else:
-        # Ninja compares timestamps at sub-second resolution.
-        subprocess.run(
-            ["tar", "--format=posix", "-C", build, "-I", "gzip -1", "-cf", archive, "."], check=True
-        )
-    with archive.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    if expected:
-        if digest != expected:
-            raise ValueError("Build snapshot checksum mismatch")
-        # GNU tar preserves the exact PAX nanoseconds stored in .ninja_deps.
-        # A floating-point mtime conversion can invalidate every object.
-        build.mkdir()
-        subprocess.run(["tar", "--no-same-owner", "-xf", archive, "-C", build], check=True)
-    return f"KL_BUILD_{'RESTORED' if expected else 'SAVED'} {digest}"
-
-
-def compiler_targets(graph, inputs):
-    """Select only native compilation rules in the requested targets' dependency graph."""
-    required = set(shlex.split(inputs))
-    targets = []
-    for entry in graph.splitlines():
-        path, _, rule = entry.rpartition(": ")
-        if not rule.startswith(
-            ("CXX_COMPILER__", "C_COMPILER__", "CUDA_COMPILER__")
-        ) or not path.endswith(".o"):
-            continue
-        if path in required:
-            targets.append(path)
-    if not targets:
-        raise ValueError("No eligible object targets")
-    return targets
-
-
 def ninja_work(log):
     """Count rules Ninja actually ran. ccache reports hits and misses separately."""
     lines = log.read_text(errors="replace").splitlines()
@@ -519,37 +471,21 @@ def ninja_work(log):
     print("KL_NINJA", json.dumps(dict(objects=len(objects), links=links, sample=objects[:8])))
 
 
-def compile_objects(mounts, suites, targets):
-    """Build object targets under a pinned operator recipe, before linking or test discovery."""
-    print("KL_COMPILING", time.time())
-    configure_costs(BUILD, suites, HISTORY)
+def private_tests(source, destination):
+    """Catch2 discovery and CTest write next to the executables, so give them a private copy."""
+    if not os.statvfs(source).f_flag & os.ST_RDONLY:
+        raise ValueError("Writable build input")
+    shutil.copytree(source, destination, symlinks=True, ignore=shutil.ignore_patterns("*.o", "*.obj"))
+
+
+def build_targets(mounts, suites, targets, log):
     query = BUILD / ".cmake/api/v1/query"
     query.mkdir(parents=True, exist_ok=True)
     (query / "codemodel-v2").touch()
-    run(["bash", mounts["build"]["target"]], SOURCE, BUILD.parent / "configure.log", 100)
-    # This phase cannot read a candidate's remote cache, or export its entries.
-    cache = BUILD.parent / "compiler-cache"
-    cache.mkdir()
-    archive = Path("/tests/compiler.zip")
-    if archive.is_file():
-        try:
-            with zipfile.ZipFile(archive) as z:
-                if z.testzip() is None:
-                    z.extractall(cache)
-        except (OSError, zipfile.BadZipFile):
-            print("Compiler seed unavailable")
-    os.environ.update(CCACHE_DIR=str(cache), CCACHE_TEMPDIR="/out/tmp", CCACHE_COMPILERCHECK="content")
-    for key in ("LANG", "LANGUAGE", "LC_ALL", "LC_MESSAGES", "LC_CTYPE", "CCACHE_REMOTE_STORAGE"):
-        os.environ.pop(key, None)
-    graph = subprocess.check_output(["ninja", "-t", "targets", "all"], cwd=BUILD, text=True)
-    inputs = subprocess.check_output(["ninja", "-t", "inputs", *targets], cwd=BUILD, text=True)
-    # These project targets have no generated-code or test-execution prerequisites.
-    # Never invoke a link/discovery target while the exportable cache is writable.
-    objects = compiler_targets(graph, inputs)
-    run(["ninja", *objects], BUILD, BUILD.parent / "compile.log", 100)
-    ninja_work(BUILD.parent / "compile.log")
-    print("KL_COMPILED", time.time())
-    print("KL_COMPILER_READY")
+    costs = configure_costs(BUILD, suites, HISTORY)
+    run(["bash", mounts["build"]["target"], *targets], SOURCE, log, 100)
+    ninja_work(log)
+    return costs
 
 
 def coupled_tests(registered):
@@ -787,9 +723,7 @@ def main():
     print("KL_SCOPE", json.dumps(suites))
     mounts = json.loads(Path("/tests/mounts.json").read_bytes())
     paths = [mounts[key]["target"] for key in ("occt", "occtSdk", "parasolid", "models", "build")]
-    for path in ("/work", *paths, "/kl-ccache"):
-        if path == "/kl-ccache" and not Path(path).exists():
-            continue
+    for path in ("/work", *paths):
         if not os.statvfs(path).f_flag & os.ST_RDONLY:
             raise SystemExit(125)
     print("Read-only checkout and references verified")
@@ -797,16 +731,22 @@ def main():
     for suite in suites:
         targets.append("zmkernel_header_compile_test" if suite.endswith("/compile") else suite + "/all")
     phase = os.getenv("KL_TEST_PHASE", "all")
-    expected = os.environ.get("KL_BUILD_RESTORE")
-    cache = os.environ.get("KL_BUILD_CACHE")
+    workspace = os.environ.get("KL_BUILD_WORKSPACE")
     build_log = BUILD.parent / "build-test.log"
-    receipt = None
     os.environ.pop("LC_CTYPE", None)
     if phase == "control":
         replay_failures(mounts, json.loads(Path("/tests/control.json").read_bytes()))
         return
     if phase == "compile":
-        compile_objects(mounts, suites, targets)
+        # Only this phase sees the writable PVC. Do not discover or execute tests here.
+        if stats := os.environ.get("CCACHE_STATSLOG"):
+            Path(stats).unlink(missing_ok=True)
+        print("KL_COMPILING", time.time())
+        build_targets(mounts, suites, targets, build_log)
+        print("KL_COMPILED", time.time())
+        if build_log.read_bytes().rstrip().endswith(b"ninja: no work to do."):
+            print("KL_BUILD_UNCHANGED")
+        print("KL_COMPILER_READY")
         return
     if phase == "shard":
         os.environ.update(OMP_NUM_THREADS="2", OMP_WAIT_POLICY="PASSIVE")
@@ -820,28 +760,13 @@ def main():
         raise ValueError("Unknown verification phase")
     if phase != "test":
         print("KL_START", time.time())
-        # CPython may inject LC_CTYPE=C.UTF-8. Match the direct shell build's ccache key.
-        receipt = None
-        if expected:
-            receipt = snapshot(BUILD, Path(cache), expected)
-            # Reuse the configured tree and its compiler launchers. Let Ninja
-            # decide whether any target still needs work.
-            build = ["cmake", "--build", BUILD, "--target", *targets]
+        if workspace:
+            private_tests(Path(workspace), BUILD)
+            costs = json.loads(HISTORY.read_bytes()) if HISTORY.is_file() else {}
         else:
-            query = BUILD / ".cmake/api/v1/query"
-            query.mkdir(parents=True, exist_ok=True)
-            (query / "codemodel-v2").touch()
-            build = ["bash", mounts["build"]["target"], *targets]
-        costs = configure_costs(BUILD, suites, HISTORY)
-        run(build, SOURCE, build_log, 100)
-        ninja_work(build_log)
+            costs = build_targets(mounts, suites, targets, build_log)
         print("KL_BUILT", time.time())
-        if cache and not expected:
-            receipt = snapshot(BUILD, Path(cache))
-            print("KL_SNAPSHOT", time.time())
         if phase == "build":
-            if receipt:
-                print(receipt)
             plan_shards(suites, costs, int(os.environ["KL_TEST_SHARDS"]))
             print("KL_BUILD_READY")
             print("KL_TESTING", time.time())
@@ -858,11 +783,10 @@ def main():
     previous = {}
     reused = []
     evidence = Path("/tests/passed-tests.json")
-    if mode == "full" and expected and evidence.is_file():
-        # Fall back to the complete selection after any actual rebuild.
-        if build_log.read_bytes().rstrip().endswith(b"ninja: no work to do."):
-            for suite, name in json.loads(evidence.read_bytes()):
-                previous.setdefault(suite, set()).add(name)
+    if mode == "full" and workspace and evidence.is_file():
+        # The controller offers these cases only after a no-work build of the same revision.
+        for suite, name in json.loads(evidence.read_bytes()):
+            previous.setdefault(suite, set()).add(name)
     # Use the project's four cores for two concurrent CTest processes. Keep
     # explicit thread counts in tests intact and avoid spinning between regions.
     os.environ.update(OMP_NUM_THREADS="2", OMP_WAIT_POLICY="PASSIVE")
@@ -935,12 +859,10 @@ def main():
         (BUILD.parent / "reused-tests.json").write_text(json.dumps(reused))
         print("KL_REUSED_TESTS", len(reused))
     library = Path("/out/base/libzmkernel.so")
-    if plans and (not expected or mode == "targeted") and library.is_file():
+    if plans and not previous and library.is_file():
         pairs = comparisons(plans, library, BUILD)
         print("KL_COMPARISON", json.dumps(pairs, ensure_ascii=False))
         print("KL_COMPARED", time.time())
-    if receipt:
-        print(receipt)
     if enabled:
         print("KL_SUITE_INPUTS", json.dumps(declarations))
     if phase == "test":

@@ -9,8 +9,6 @@ import time
 from dataclasses import dataclass
 from uuid import uuid4
 
-from . import node_ccache
-
 VOLUME = "kernel-lab-snapshot"
 CHECKOUT = "kernel-lab-checkout"
 BUILD = "oci-build-baseline"
@@ -65,7 +63,6 @@ class ImageInputs:
     build: BuildArtifact | None = None
     # Development unpacks a private delta on top of the pinned source image.
     checkout_revision: str = ""
-    compiler: node_ccache.Cache | None = None
 
     def labels(self):
         digest = self.reference.split("@sha256:")[1]
@@ -77,8 +74,6 @@ class ImageInputs:
             labels.update({"kl-base-a": self.baseline[:32], "kl-base-b": self.baseline[32:]})
         if self.node:
             labels["kl-node"] = self.node
-        if self.compiler:
-            labels["kl-compiler"] = self.compiler.role
         if self.build:
             digest = self.build.reference.split("@sha256:")[1]
             labels.update({"kl-build-a": digest[:32], "kl-build-b": digest[32:]})
@@ -92,9 +87,10 @@ class ImageInputs:
             self.shared,
             private,
             initialize=bool(self.revision and not self.baseline),
-            snapshot_times=bool(self.revision and self.baseline),
+            builder=bool(self.revision and self.baseline),
         )
-        node_ccache.verify(spec, bool(self.compiler))
+        if any("ephemeral" in v for v in spec["volumes"]):
+            raise RuntimeError("禁止额外的临时工作卷")
         images = {VOLUME: self.reference}
         if self.build:
             target = self.revision if self.baseline else (self.checkout_revision or self.revision)
@@ -172,11 +168,7 @@ def shared_volumes(projection, volumes):
         if v["pvc"]["claimName"] != projection.inputs.claim:
             shared.append(v)
             continue
-        if (
-            v["mountPath"] != "/kl-ccache"
-            and not v["subPath"].startswith("refs/")
-            and v["subPath"] not in projection.staged_paths
-        ):
+        if not v["subPath"].startswith("refs/") and v["subPath"] not in projection.staged_paths:
             continue
         key = v["subPath"].removeprefix("refs/")
         if key in projection.cache.resources and (

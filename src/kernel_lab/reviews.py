@@ -94,6 +94,7 @@ def _controlled(review, scope, record=None, *, ordinary_only=False):
                     "test_lanes",
                     "artifact",
                     "build_snapshot",
+                    "build_workspace",
                 )
             )
         ):
@@ -208,6 +209,9 @@ def reusable(record, review):
         return None
     if any(targeted["executor"].get(k) != full["executor"].get(k) for k in ("input_sha256", "image")):
         return None
+    if targeted.get("build_workspace") != full.get("build_workspace"):
+        return None
+    # Existing rounds may have used the old immutable archive protocol.
     saved, restored = targeted.get("build_snapshot"), full.get("build_snapshot")
     if saved or restored:
         if not (saved and saved.get("key") and saved.get("sha256") and saved.get("mode") == "saved"):

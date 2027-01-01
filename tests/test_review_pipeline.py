@@ -142,19 +142,19 @@ def test_only_declared_plain_compilation_inputs_can_contribute(tmp_path):
     path.write_text("modified")
     safe = commit()
     allow = [r"[a-z]+\.c"]
-    assert review_compiler.compiler_only(tmp_path, start, safe, allow)
-    assert not review_compiler.compiler_only(tmp_path, start, start, allow)
+    assert review_compiler.changes(tmp_path, start, safe, allow) == []
+    assert review_compiler.changes(tmp_path, start, start, allow) is None
     assert list(review_probes.tree(tmp_path, safe)) == [b"ordinary.c"]
     path.chmod(0o755)
-    assert not review_compiler.compiler_only(tmp_path, start, commit(), allow)
+    assert review_compiler.changes(tmp_path, start, commit(), allow) is None
     path.unlink()
     path.symlink_to("anywhere")
-    assert not review_compiler.compiler_only(tmp_path, start, commit(), allow)
+    assert review_compiler.changes(tmp_path, start, commit(), allow) is None
     path.unlink()
-    assert not review_compiler.compiler_only(tmp_path, start, commit(), allow)
+    assert review_compiler.changes(tmp_path, start, commit(), allow) is None
     path.write_text("next")
     (tmp_path / "configure").write_text("hook")
-    assert not review_compiler.compiler_only(tmp_path, start, commit(), allow)
+    assert review_compiler.changes(tmp_path, start, commit(), allow) is None
 
 
 def test_history_cost_balancing_and_dependencies():
@@ -280,3 +280,20 @@ def test_failed_shard_must_match_its_own_xml():
     assert failures == [dict(suite="tests.math", name="bad", detail="actual 2")]
     result = dict(exit=101, stages=[dict(name="shard/2", exit=101)], failures=failures)
     assert failure_control.selection(result) == (("tests.math", "bad"),)
+
+
+def test_new_translation_unit_is_allowed_but_shadow_header_is_not(tmp_path):
+    repo.git(tmp_path, "init", "-qb", "main")
+
+    def commit():
+        repo.git(tmp_path, "add", ".")
+        repo.git(tmp_path, "commit", "-qm", "sources")
+        return repo.revision(tmp_path)
+
+    (tmp_path / "a.c").write_text("int main() {}")
+    base = commit()
+    rules = [r".+\.[ch]"]
+    (tmp_path / "b.c").write_text("int other() {}")
+    assert review_compiler.changes(tmp_path, base, commit(), rules, [".c"]) == ["b.c"]
+    (tmp_path / "stdio.h").write_text("/* shadows a system header */")
+    assert review_compiler.changes(tmp_path, base, commit(), rules, [".c"]) is None

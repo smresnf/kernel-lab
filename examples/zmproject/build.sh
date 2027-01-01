@@ -26,35 +26,8 @@ for tool in gcc g++ nvcc cmake ninja python3 clang-format; do
   "$tool" --version | sed -n '1p'
 done
 export CCACHE_DIR=/out/ccache CCACHE_TEMPDIR=/out/tmp
-mkdir -p /out/tmp
-# One private, writable cache per Pod. The immutable seed covers the toolchain's
-# original release. The optional shared archive contains only later entries.
-if [[ ! -d "$CCACHE_DIR" ]]; then
-  seed=$(mktemp -d /out/tmp/ccache.XXXXXXXX)
-  cache=$(mount_path cache)
-  if [[ -n $cache && -f $cache/ready ]]; then
-    cp -R "$cache/." "$seed/"
-    chmod -R u+w "$seed"
-  fi
-  if [[ -f /kl-ccache/entries.zip ]]; then
-    if cp /kl-ccache/entries.zip "$seed.zip"; then
-      python3 -I - "$seed" <<'PY'
-import sys, zipfile
-try:
-    with zipfile.ZipFile(sys.argv[1] + ".zip") as bundle:
-        if bundle.testzip():
-            raise zipfile.BadZipFile("failed CRC")
-        bundle.extractall(sys.argv[1])
-except zipfile.BadZipFile:
-    print("Invalid rolling ccache, using seed", file=sys.stderr)
-PY
-    else
-      echo "Rolling ccache unavailable, using seed" >&2
-    fi
-    rm -f "$seed.zip"
-  fi
-  mv -T "$seed" "$CCACHE_DIR" || { test -d "$CCACHE_DIR" && rm -rf "$seed"; }
-fi
+export CCACHE_MAXSIZE=512M
+mkdir -p "$CCACHE_DIR" "$CCACHE_TEMPDIR"
 # Match the compiler diagnostics locale used by the cold build and the verifier.
 unset LANG LANGUAGE LC_ALL LC_MESSAGES LC_CTYPE
 export CCACHE_COMPILERCHECK=content

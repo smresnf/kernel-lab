@@ -86,18 +86,10 @@ def test_image_snapshot_is_pinned_and_only_shared_inputs_use_pvc(tmp_path, monke
                 receipt = {}
                 async with local_inputs.localize(None, projection, baseline, receipt=receipt) as batch:
                     paths = ["/refs/models", "/refs/build"]
-                    if ref:
-                        paths.append("/kl-ccache")
-                        cache_mount = batch.shared[-1]
-                        assert cache_mount["readOnly"]
-                        assert cache_mount["pvc"]["claimName"] == inp.claim
-                        assert cache_mount["subPath"] == "inputs/ccache/" + projection.ccache.name
-                        dev_mounts = local_inputs.mounts(
-                            projection, development, [], "source", "sha", "node"
-                        )
-                        dev_cache = next(v for v in dev_mounts if v["mountPath"] == "/kl-ccache")
-                        assert dev_cache["subPath"] == cache_mount["subPath"]
-                        assert dev_cache["readOnly"] and dev_cache["pvc"] == cache_mount["pvc"]
+                    dev_mounts = local_inputs.mounts(
+                        projection, development, [], "source", "sha", "node"
+                    )
+                    assert all(v["mountPath"] != "/kl-ccache" for v in dev_mounts)
                     assert [v["mountPath"] for v in batch.shared] == paths
                     assert {v["mountPath"] for v in batch.mounts} == {
                         "/work",

@@ -108,18 +108,6 @@ class Projection:
         self.source_slots = {}
         self.source_uploads = Counter()
         self.active_nodes = Counter()
-        self.ccache = None
-        if ref := self.inputs.ccache_ref:
-            # Only this repository, trust ref and toolchain release share entries.
-            scope = [
-                str(project.repo.resolve()),
-                ref,
-                project.pod_check.image,
-                self.cache and self.cache.sha256,
-            ]
-            key = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
-            self.ccache = self.inputs.staging / "ccache" / key
-            self.ccache.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.root.mkdir(mode=0o700)
         try:
             # Publishing admission rules needs the mount layout, not a copy of every data set.
@@ -286,8 +274,6 @@ class Projection:
                 entries.append(("refs/" + key, path))
             else:
                 entries.append((self.paths[key], path))
-        if self.ccache:
-            entries.append((f"inputs/ccache/{self.ccache.name}", "/kl-ccache"))
         return entries
 
     def _volumes(self, entries):

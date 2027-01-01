@@ -17,12 +17,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import (
-    ccache,
     check_cache,
     failure_control,
     feedback,
     local_inputs,
-    node_ccache,
     pods,
     repo,
     review_compiler,
@@ -32,6 +30,7 @@ from . import (
 )
 from .baseline import restore_command
 from .oci import ImageInputs
+from .workspaces import Mount
 
 
 class EnvironmentStartError(RuntimeError):
@@ -65,21 +64,14 @@ async def run_checks(
     scope,
     workspace,
     *,
-    build_key=None,
     deadline=None,
-    compiler=False,
 ):
     """One isolated Bash per check in the same prepared Pod, with one shared deadline."""
     steps = steps or (("main", check.command),)
     receipts = []
     output = []
-    snapshot = {}
-    export = ""
-    if workspace:
-        digest = workspace.prior["sha256"] if workspace.prior else ""
-        export = f"export KL_BUILD_CACHE=/kl-build KL_BUILD_RESTORE={shlex.quote(digest)}\n"
-    if compiler:
-        export += f"export CCACHE_REMOTE_STORAGE={shlex.quote(node_ccache.STORAGE)}\n"
+    evidence = {}
+    export = "export KL_BUILD_WORKSPACE=/kl-build\n" if workspace else ""
     if deadline is None:
         deadline = time.monotonic() + check.seconds
     for name, command in steps:
@@ -105,72 +97,57 @@ async def run_checks(
             output.append(result["output"])
             if result["exit"] != 0 or result.get("timeout"):
                 return dict(result, output="".join(output)[-sandbox.MAX_OUTPUT :], stages=receipts)
-            if name == "main" and workspace:
-                # Later suites may fill the log buffer. Only the builder emits this receipt.
-                snapshot["build_snapshot"] = snapshot_receipt(workspace, build_key, result["output"])
             if name == "main":
                 declarations = re.findall(r"^KL_SUITE_INPUTS (.+)$", result["output"], re.MULTILINE)
                 if len(declarations) == 1:
-                    snapshot["suite_declaration"] = declarations[0]
+                    evidence["suite_declaration"] = declarations[0]
                 if "KL_TESTS_COMPLETE" in result["output"].splitlines():
-                    snapshot["tests_complete"] = True
+                    evidence["tests_complete"] = True
                 if reuse := re.search(
                     r"^KL_REUSED_TESTS ([1-9][0-9]*)$", result["output"], re.MULTILINE
                 ):
-                    snapshot["reuse_count"] = int(reuse[1])
-    return dict(result, output="".join(output)[-sandbox.MAX_OUTPUT :], stages=receipts, **snapshot)
+                    evidence["reuse_count"] = int(reuse[1])
+    return dict(result, output="".join(output)[-sandbox.MAX_OUTPUT :], stages=receipts, **evidence)
 
 
-async def save_compiler_cache(executor, pod, directory):
-    program = ccache.export(None, root="/out/compiler-cache", published="/tests/compiler.zip")
-    command = (
-        "set -o pipefail\npython3 -I -c " + shlex.quote(program) + f" | head -c {ccache.MAX_ARCHIVE + 1}"
-    )
-    data = await execute(executor, pod, command, 120, binary_limit=ccache.MAX_ARCHIVE)
-    return await asyncio.to_thread(ccache.publish_review, directory, data)
-
-
-async def precompile(
-    executor, info, check, root, directory, main, candidate, scope, deadline, *, preprocess=False
-):
-    """Publish only entries from the isolated object build, before link, discovery or tests."""
-    state = info["trusted_compiler"] = {"preprocess": preprocess}
-    if preprocess:
-        main = "export CCACHE_NODIRECT=1\n" + main
-    seed = root / "compiler.zip"
-    try:
-        try:
-            state["loaded_bytes"] = await asyncio.to_thread(
-                review_compiler.import_cache, directory, root
-            )
-        except OSError as exc:
-            state["error"] = str(exc)[:180]
-        started = time.time()
+async def build_only(settings, check, volumes, workspace, *, ttl, hashes, on_start, candidate, scope):
+    """Only the operator's build phase may write to this lane's private output."""
+    executor = settings.executor
+    if workspace.prior:
+        volumes = replace(volumes, build=None)
+    async with pods.allocate(settings, ttl, volumes, role="review", workspace=workspace) as box:
+        info = box.info
+        info.update(created=round(time.time(), 3), revision=volumes.revision, baseline=volumes.baseline)
+        if on_start:
+            on_start(info)
+        await prepare_inputs(executor, info, volumes, check, hashes)
+        await restore_build(executor, info, volumes)
+        info["build_started"] = time.time()
+        deadline = time.monotonic() + check.seconds
         result = await run_checks(
             executor,
             info["pod"],
             check,
-            (("compile", "export KL_TEST_PHASE=compile\n" + main),),
+            (("compile", "export KL_TEST_PHASE=compile\n" + check.command),),
             candidate,
             (),
             scope,
             None,
             deadline=deadline,
         )
-        step = result["stages"][0]
-        step.update(started=started, ended=time.time())
-        state.update(step)
-        if result["exit"] != 0:
-            return result
-        if "KL_COMPILER_READY" not in result["output"].splitlines():
-            raise ValueError("独立编译阶段没有完成回执")
-        try:
-            state["saved_entries"] = await save_compiler_cache(executor, info["pod"], directory)
-        except (ValueError, RuntimeError, TimeoutError, OSError) as exc:
-            state["error"] = str(exc)[:180]
-        return result
-    finally:
-        seed.unlink(missing_ok=True)
+        info["build_ended"] = time.time()
+        result.update(executor=info, scope=scope)
+        lines = result["output"].splitlines()
+        if not result["exit"] and lines.count("KL_COMPILER_READY") != 1:
+            raise ValueError("受控脚本未确认构建完成")
+    return result, deadline
+
+
+async def restore_build(executor, info, volumes):
+    if isinstance(volumes, ImageInputs) and volumes.build:
+        artifact = volumes.build
+        receipt = await checked(executor, info["pod"], restore_command(artifact, "review"), seconds=180)
+        info["baseline_build"] = dict(reference=artifact.reference, **json.loads(receipt))
 
 
 async def run_live_checks(
@@ -202,26 +179,6 @@ async def run_live_checks(
         timeout=fresh.get("timeout", False),
         output=output[-sandbox.MAX_OUTPUT :],
     )
-
-
-def snapshot_receipt(workspace, key, output):
-    marker = "RESTORED" if workspace.prior else "SAVED"
-    matches = re.findall(rf"^KL_BUILD_{marker} ([0-9a-f]{{64}})$", output, re.MULTILINE)
-    if len(matches) != 1 or (workspace.prior and matches[0] != workspace.prior["sha256"]):
-        raise RuntimeError("受控构建快照回执缺失或摘要不一致")
-    return dict(key=key, mode=marker.lower(), sha256=matches[0])
-
-
-async def snapshot_size(executor, pod, workspace):
-    """K3s local-path claims do not enforce requested PVC sizes."""
-    if workspace.prior:
-        return workspace.prior["bytes"]
-    try:
-        usage = await checked(executor, pod, "du -sx -B1 -- /kl-build", seconds=10)
-        return int(usage.split()[0])
-    except (RuntimeError, OSError, TimeoutError, ValueError, IndexError):
-        # A missing size prevents retention, never publication of the test receipt.
-        return None
 
 
 def materials(root, project, projection, check, changes, patch, baseline, attachments, manifest=None):
@@ -440,9 +397,7 @@ class ReviewTeam:
         self.hashes = hashes.copy()
         self.settings, self.check = settings, check
         self.root = root
-        self.volumes = (
-            replace(volumes, build=None, compiler=None) if isinstance(volumes, ImageInputs) else volumes
-        )
+        self.volumes = replace(volumes, build=None) if isinstance(volumes, ImageInputs) else volumes
 
     def stage_result(self, settings, check, volumes, root, result, data, *, hashes=None):
         info = result["executor"]
@@ -545,6 +500,9 @@ async def prepare_inputs(executor, info, volumes, check, hashes):
 def validate(info, volumes, check, hashes):
     mounts = [*volumes.shared, *volumes.mounts] if isinstance(volumes, ImageInputs) else volumes
     paths = [v["mountPath"] for v in mounts]
+    role = info.get("workspace", {}).get("kind")
+    if role == "tests":
+        paths.append("/kl-build")
     markers = {}
     if isinstance(volumes, ImageInputs) and volumes.revision:
         markers = {"/kl-revision": volumes.revision, "/kl-base": volumes.baseline}
@@ -570,12 +528,14 @@ for path in {paths!r}:
 for path, sha in {markers!r}.items():
     if Path(path).read_text().strip() != sha:
         sys.exit('Revision mismatch')
+# The builder never imports private probes or libraries into its persistent output.
+materialize = {role != "build"!r}
 actual = {{}}
 for path, digest in {hashes!r}.items():
     source = Path(path)
     # Read each shared file once. Hash the private bytes the agent will use.
     for prefix, output in (('/tests/base', '/out/base'), ('/tests/artifacts', '/out'), ('/tests/prior', '/out')):
-        if source.is_relative_to(prefix):
+        if materialize and source.is_relative_to(prefix):
             target = Path(output) / source.relative_to(prefix)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, target)
@@ -589,9 +549,12 @@ for path, digest in {hashes!r}.items():
             for name in archive.namelist():
                 if not name or Path(name).name != name or name in ('.', '..') or name in actual:
                     sys.exit('Invalid attachment name')
-                target = Path('/out') / name
-                target.write_bytes(archive.read(name))
-                actual[name] = hashlib.sha256(target.read_bytes()).hexdigest()
+                blob = archive.read(name)
+                if materialize:
+                    target = Path('/out') / name
+                    target.write_bytes(blob)
+                    blob = target.read_bytes()
+                actual[name] = hashlib.sha256(blob).hexdigest()
     del data
 if hashlib.sha256(json.dumps(actual, sort_keys=True).encode()).hexdigest() != {expected!r}:
     sys.exit('Attachment mismatch')
@@ -614,7 +577,7 @@ async def run(
     baseline=None,
     attachments=None,
     manifest=None,
-    cache_dir=None,
+    build_lane=None,
     report_dir=None,
     origin=None,
     on_start=None,
@@ -667,7 +630,7 @@ async def run(
             manifest_path.chmod(0o444)
             hashes["/tests/control.json"] = hashlib.sha256(data).hexdigest()
             steps = (("control", "export KL_TEST_PHASE=control\n" + check.command),)
-        workspace = None
+        workspace = compiled = deadline = None
         passed = None
         offers = None
         options = {}
@@ -703,24 +666,53 @@ async def run(
                         return await run_live_checks(
                             executor, info, check, candidate, result, team, report_dir
                         )
-            if check.build_snapshot and workspaces:
-                workspace = await stack.enter_async_context(
-                    workspaces.lease("build", revision, restore=True)
+            if check.build_workspace and workspaces and origin:
+                added = await asyncio.to_thread(
+                    review_compiler.eligible, projection, check, volumes, origin["review"]
                 )
-                if workspace:
-                    options["workspace"] = workspace
-                    if workspace.prior and identity and scope == "full":
-                        passed = await asyncio.to_thread(
-                            cache.passed, revision, suite_lanes, workspace.prior
-                        )
+                if added is not None:
+                    workspace = await stack.enter_async_context(
+                        workspaces.lease("build", build_lane or candidate, restore=True, added=added)
+                    )
+            if workspace:
+                if team.flow:
+                    team.prepare(settings, check, volumes, root, revision, base_sha, hashes)
+                    await team.flow.start(live, team)
+                compiled, deadline = await build_only(
+                    settings,
+                    check,
+                    volumes,
+                    workspace,
+                    ttl=ttl,
+                    hashes=hashes,
+                    on_start=on_start,
+                    candidate=candidate,
+                    scope=scope,
+                )
+                if compiled["exit"]:
+                    return compiled
+                builder = compiled["executor"]
+                await workspaces.wait_release(builder["pod"])
+                builder["released"] = time.time()
+                previous = workspace.prior and workspace.prior["build"]
+                if (
+                    previous
+                    and previous["revision"] == revision
+                    and "KL_BUILD_UNCHANGED" in compiled["output"].splitlines()
+                ):
+                    build = previous
+                    if identity and scope == "full":
+                        passed = await asyncio.to_thread(cache.passed, revision, suite_lanes, build)
                         if passed:
                             passed_digest = passed.stage(root)
+                else:
+                    build = dict(claim=workspace.claim, revision=revision, generation=uuid4().hex)
+                options["workspace"] = Mount(workspace.claim, "tests")
             if identity and check.reuse_native_suites and not passed:
                 offers = cache.suites(suite_lanes)
                 offered_digest = offers.stage(root)
-        if isinstance(volumes, ImageInputs) and (not check or (workspace and workspace.prior)):
-            volumes = replace(volumes, build=None, compiler=None)
-        compiler = volumes.compiler if isinstance(volumes, ImageInputs) else None
+        if isinstance(volumes, ImageInputs) and (not check or workspace):
+            volumes = replace(volumes, build=None)
         if team and team.flow:
             team.flow.permit()
         try:
@@ -730,6 +722,8 @@ async def run(
             info = box.info
             pod = info["pod"]
             info.update(created=round(time.time(), 3), revision=revision)
+            if workspace:
+                info["builder"] = builder
             if passed:
                 info["passed_tests_sha256"] = passed_digest
             if offers:
@@ -738,50 +732,23 @@ async def run(
                 on_start(info)
             await prepare_inputs(executor, info, volumes, check, hashes)
             info.update(baseline=base_sha)
-            if isinstance(volumes, ImageInputs) and volumes.build:
-                artifact = volumes.build
-                receipt = await checked(executor, pod, restore_command(artifact, "review"), seconds=180)
-                info["baseline_build"] = dict(reference=artifact.reference, **json.loads(receipt))
+            await restore_build(executor, info, volumes)
         except Exception as exc:
             raise EnvironmentStartError(str(exc)) from exc
         if not check:
             await live.enter_async_context(stack.pop_all())
             return {"executor": info}
         info["test_started"] = round(time.time(), 3)
-        deadline = time.monotonic() + check.seconds
+        deadline = deadline or time.monotonic() + check.seconds
         result = {}
         try:
             flow = team.flow if team else None
             if flow:
-                team.prepare(settings, check, volumes, root, revision, base_sha, hashes)
-                flow.permit()
-                await flow.start(live, team)
-            directory = None
-            if origin and check.compiler_inputs and not (workspace and workspace.prior):
-                directory = await asyncio.to_thread(
-                    review_compiler.cache_scope, projection, check, volumes, origin["review"]
-                )
-            compiled = None
-            if directory:
-                if flow:
-                    flow.permit()
-                compiled = await precompile(
-                    executor,
-                    info,
-                    check,
-                    root,
-                    directory,
-                    check.command,
-                    candidate,
-                    scope,
-                    deadline,
-                    preprocess=volumes.build is None,
-                )
-            if compiled and compiled["exit"] != 0:
-                result = compiled
-            elif flow:
+                if not workspace:
+                    team.prepare(settings, check, volumes, root, revision, base_sha, hashes)
+                    await flow.start(live, team)
                 result = await flow.controlled(
-                    team, box, steps, candidate, suite_lanes, workspace, compiler, deadline, report_dir
+                    team, box, steps, candidate, suite_lanes, workspace, deadline, report_dir
                 )
             else:
                 result = await run_checks(
@@ -793,14 +760,12 @@ async def run(
                     suite_lanes,
                     scope,
                     workspace,
-                    build_key=revision if workspace else None,
                     deadline=deadline,
-                    compiler=bool(compiler),
                 )
-            if compiled and result is not compiled:
-                if flow:
-                    result["stages"] = compiled["stages"] + result["stages"]
+            if workspace:
+                result["build_workspace"] = build
                 result["output"] = (compiled["output"] + "\n" + result["output"])[-sandbox.MAX_OUTPUT :]
+                workspace.result = dict(pod=pod, node=info["node"], build=build, added=added)
         finally:
             info["test_ended"] = round(time.time(), 3)
             if check.test_timings and report_dir:
@@ -819,10 +784,6 @@ async def run(
         result["scope"] = scope
         if control_cases:
             return result
-        # Only the controlled command can populate its own revision. No live
-        # test or reviewer has run in this Pod at this point.
-        if compiler and result["exit"] == 0 and not result.get("timing_error"):
-            await compiler.sync(executor, info, "save")
         if result["exit"] == 0 and revision == base_sha and live is None and check.baseline_library:
             path = check.baseline_library
             target = projection.root / ("lib-" + uuid4().hex) / Path(path).name
@@ -830,38 +791,11 @@ async def run(
                 path=str(target.relative_to(projection.root)),
                 **await export_library(box, executor, path, target),
             )
-        if result["exit"] == 0 and revision == base_sha and live is None and cache_dir:
-            try:
-                command = (
-                    "set -o pipefail\npython3 -I -c "
-                    + shlex.quote(
-                        ccache.export(
-                            projection.project.target(key)
-                            if (key := projection.inputs.ccache_seed)
-                            and key in projection.project.resources
-                            else None
-                        )
-                    )
-                    + f" | head -c {ccache.MAX_ARCHIVE + 1}"
-                )
-                payload = await execute(executor, pod, command, 120, binary_limit=ccache.MAX_ARCHIVE)
-                result["ccache_entries"] = await asyncio.to_thread(ccache.publish, cache_dir, payload)
-            except Exception as exc:
-                result["ccache_error"] = str(exc)[:300]
         if live is not None and result["exit"] == 0:
             if team is not None:
                 if identity:
                     result["check_key"] = identity
-                if workspace:
-                    size = await snapshot_size(executor, pod, workspace)
-                    info["workspace"]["bytes"] = size
                 await team.publish(settings, check, box, volumes, root, result, report_dir=report_dir)
-                if workspace and size is not None and size > 0:
-                    workspace.result = dict(
-                        pod=pod,
-                        bytes=size,
-                        sha256=result["build_snapshot"]["sha256"],
-                    )
             # Freeze the ordinary evidence before a live failure can affect the answer.
             current = result
             if check.live_checks:

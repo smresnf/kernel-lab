@@ -10,48 +10,40 @@ import pytest
 verifier = runpy.run_path(str(Path(__file__).parents[1] / "examples/zmproject/verify.py"))
 
 
-def test_build_snapshot_does_not_carry_test_writes(tmp_path):
+def test_test_writes_never_reach_the_persistent_builder(tmp_path):
     build = tmp_path / "build"
     build.mkdir()
     (build / "binary").write_text("original")
-    stamp = 1798477966582787211
-    os.utime(build / "binary", ns=(stamp, stamp))
-    archive = tmp_path / "cache"
-    archive.mkdir()
-    digest = verifier["snapshot"](build, archive).split()[-1]
-    (build / "binary").write_text("changed during testing")
-    (build / "result.xml").write_text("old output")
-    restored = tmp_path / "fresh"
-    with pytest.raises(SystemExit) as error:
-        verifier["snapshot"](restored, archive, digest)
-    assert error.value.code == 125
-
-    command = [
-        "bwrap",
-        "--ro-bind",
-        "/",
-        "/",
-        "--bind",
-        str(tmp_path),
-        str(tmp_path),
-        "--ro-bind",
-        str(archive),
-        str(archive),
-        "python3",
-        "-I",
-        "-c",
-        "import runpy, sys; from pathlib import Path; "
-        "runpy.run_path(sys.argv[1])['snapshot'](Path(sys.argv[2]),Path(sys.argv[3]),sys.argv[4])",
-        verifier["__file__"],
-        str(restored),
-        str(archive),
-    ]
-    assert subprocess.run([*command, "0" * 64], capture_output=True).returncode == 125
-    assert not restored.exists()
-    subprocess.run([*command, digest], check=True)
-    assert (restored / "binary").read_text() == "original"
-    assert (restored / "binary").stat().st_mtime_ns == stamp
-    assert not (restored / "result.xml").exists()
+    (build / "private.o").write_bytes(b"object")
+    out = tmp_path / "private"
+    with pytest.raises(ValueError, match="Writable"):
+        verifier["private_tests"](build, out)
+    script = "import runpy,sys; from pathlib import Path; runpy.run_path(sys.argv[1])['private_tests'](*map(Path,sys.argv[2:]))"
+    subprocess.run(
+        [
+            "bwrap",
+            "--ro-bind",
+            "/",
+            "/",
+            "--bind",
+            tmp_path,
+            tmp_path,
+            "--ro-bind",
+            build,
+            build,
+            "python3",
+            "-I",
+            "-c",
+            script,
+            verifier["__file__"],
+            build,
+            out,
+        ],
+        check=True,
+    )
+    assert (out / "binary").read_text() == "original" and not (out / "private.o").exists()
+    (out / "binary").write_text("test writes")
+    assert (build / "binary").read_text() == "original"
 
 
 def test_select_changed_modules_and_new_tests(tmp_path):
@@ -316,23 +308,6 @@ def test_control_resolves_only_exact_baseline_registration(tmp_path, monkeypatch
     for selection in [[("..", "wrong")], [(label, "missing")], [(label, "case [1]")] * 2]:
         with pytest.raises(ValueError):
             replay(mounts, selection)
-
-
-def test_prelink_selection_includes_always_on_tests_and_cuda_but_no_hooks():
-    graph = "\n".join(
-        [
-            "zmkernel/CMakeFiles/zmkernel.dir/src/gpu.cu.o: CUDA_COMPILER__kernel",
-            "zmkernel/test/diagnostic/CMakeFiles/diagnostic_detect_tests.dir/check.cpp.o: CXX_COMPILER__tests",
-            "zmkernel/test/simple/CMakeFiles/test.dir/sample.cpp.o: CXX_COMPILER__sample",
-            "vendor/CMakeFiles/dependency.dir/extra file.c.o: C_COMPILER__dependency",
-            "zmkernel/test/other/CMakeFiles/ignore.dir/ignore.cpp.o: CXX_COMPILER__ignore",
-            "zmkernel/test/simple/CMakeFiles/test.dir/side_effect.o: CUSTOM_COMMAND",
-            "zmkernel/test/simple/CMakeFiles/test.dir/link.o: CXX_EXECUTABLE_LINKER__sample",
-        ]
-    )
-    paths = [line.split(":")[0] for line in graph.splitlines()]
-    inputs = "\n".join([*paths[:3], f"'{paths[3]}'", *paths[5:], "vendor/source.c"])
-    assert verifier["compiler_targets"](graph, inputs) == paths[:4]
 
 
 def test_standalone_evidence_follows_real_elf_inputs(tmp_path, monkeypatch):

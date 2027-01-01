@@ -318,11 +318,9 @@ class Acceptance:
         elif keep is not None and result["exit"] == 0:
             await keep.enter_async_context(stack.pop_all())
         for key in (
-            "ccache_entries",
-            "ccache_error",
             "library",
             "artifact",
-            "build_snapshot",
+            "build_workspace",
             "check_key",
             "review_inputs_changed",
             "live_checks",
@@ -370,14 +368,7 @@ class Acceptance:
         volumes = await owner.enter_async_context(
             local_inputs.localize(run.lab.settings.executor, run.projection, volumes, receipt=meta)
         )
-        if is_base:
-            if (
-                run.projection
-                and run.projection.ccache
-                and repo.revision(run.project.repo, run.project.inputs.ccache_ref) == run.data["base"]
-            ):
-                inputs["cache_dir"] = run.projection.ccache
-        else:
+        if not is_base:
             inputs["changes"] = await asyncio.to_thread(
                 repo.changed_lines, source, run.data["base"], row["sha"]
             )
@@ -399,7 +390,7 @@ class Acceptance:
                 inputs["manifest"] = row["samples"]
             if (
                 check
-                and (team or check.compare_failures or check.compiler_inputs)
+                and (team or check.compare_failures)
                 and row["checks"][-1]["base"] == 0
                 and not row["checks"][-1].get("baseline_timing_error")
             ):
@@ -421,6 +412,7 @@ class Acceptance:
             live=None if is_base else owner,
             team=team,
             workspaces=run.workspaces,
+            build_lane=lanes[0] if len(lanes) == 1 else "integration",
             integrated=bool(row.get("integrated")),
             ttl=run.remaining_seconds,
             baseline=library,
