@@ -48,6 +48,7 @@ class PodCheck(Strict):
     test_timings: bool = False
     # Operator verifier can replay exact native cases on a clean baseline.
     compare_failures: bool = False
+    # Existing project key for a review Pod separate from the controlled builder.
     parallel_review: bool = False
     # Operator verifier can export a pre-test build for an identical integration.
     build_snapshot: bool = False
@@ -349,7 +350,7 @@ class Project(Strict):
                 or self.pod_check.parallel_review
                 or self.pod_check.test_timings
             ):
-                raise ValueError("验收脚本、共享产物、并行验收及逐项计时需要配置只读 PVC")
+                raise ValueError("验收脚本、共享产物、独立验收 Pod 及逐项计时需要配置只读 PVC")
         paths = [self.repo, *self.resources.values()]
         if self.inputs:
             if not self.pod_development or self.inputs.hooks in (".", "..", ".git"):
@@ -504,7 +505,7 @@ class Harness(Strict):
     check_suite: Slug | None = Field(
         default=None, validation_alias=AliasChoices("check_suite", "harbor_suite")
     )
-    developers: int = Field(ge=1, le=64, default=2)
+    developers: int = Field(ge=1, le=64, default=1)
     reviewers: int = Field(ge=0, le=64, default=1)
     minutes: Minutes | None = None
     slots: int = Field(ge=1, le=64, default=2)
@@ -513,7 +514,6 @@ class Harness(Strict):
     @classmethod
     def defaults(cls, settings: Settings, project: str):
         return cls(
-            developers=min(2, settings.max_agents),
             slots=settings.max_slots
             if settings.projects[project].pod_development
             else min(4, settings.max_slots),

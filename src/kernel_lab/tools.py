@@ -3,6 +3,7 @@
 import asyncio
 import json
 import sys
+from typing import Literal
 
 from mcp.server.fastmcp import FastMCP
 
@@ -52,12 +53,12 @@ def lead_tools():
     async def dispatch(
         goal: str,
         sources: list[str] | None = None,
-        reviewers: int | None = None,
+        reviewers: Literal[0, 1] | None = None,
         covers: list[str] | None = None,
     ) -> dict:
         """Start an independent task with optional accepted patches in /out/d1.patch etc.
         Only list exact source IDs in covers if this task must also deliver their full goals.
-        Set reviewers=0 to save without review, omit for project defaults, or request a larger team.
+        One independent reviewer checks the commit. Set reviewers=0 only to defer until verify.
         """
         return await call(
             kind="dispatch",
@@ -68,14 +69,14 @@ def lead_tools():
         )
 
     @mcp.tool()
-    async def redesign(task: str, reviewers: int | None = None) -> dict:
+    async def redesign(task: str, reviewers: Literal[0, 1] | None = None) -> dict:
         """Give an exact rejected version's goal and evidence to a fresh developer on this baseline.
         Review options are the same as dispatch. Does not transfer the rejected patch or thread.
         """
         return await call(kind="dispatch", redesign_from=task, reviewers=reviewers)
 
     @mcp.tool()
-    async def retry(task: str, direction: str = "", reviewers: int | None = None) -> dict:
+    async def retry(task: str, direction: str = "", reviewers: Literal[0, 1] | None = None) -> dict:
         """Resume the original thread for one revision of an exact unfinished or rejected ID.
         Optionally suggest a direction without changing the goal. Same review options as dispatch.
         """
@@ -99,14 +100,14 @@ def lead_tools():
         return await call(kind="integrate", tasks=tasks)
 
     @mcp.tool()
-    async def verify(task: str, reviewers: int | None = None) -> dict:
-        """Review a saved dev commit or integration without publishing. Optionally request more reviewers.
+    async def verify(task: str) -> dict:
+        """Send a saved commit or integration to one independent reviewer without publishing.
         For an unshipped development commit in list().unfinished, including a prior pass,
         verify its exact ID to reuse the patch and review it on this round's baseline without
         starting development. Only current-round passes can be integrated.
         Can also check missing or uncertain reviews. Never reroll a rejection or a current pass.
         """
-        return await call(kind="verify", task=task, reviewers=reviewers)
+        return await call(kind="verify", task=task)
 
     @mcp.tool()
     async def publish(task: str) -> dict:

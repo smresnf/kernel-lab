@@ -130,7 +130,7 @@ const layout = $("#layout"),
   goal = $("#goal"),
   transcript = $("#transcript");
 const mobile = matchMedia("(max-width: 800px)");
-const titles = { solo: "单会话", layers: "并行探索", team: "主 Agent 协调" };
+const titles = { solo: "单会话", layers: "开发与验收", team: "主 Agent 协调" };
 const efforts = { low: "低", medium: "中", high: "高", xhigh: "超高", max: "最高" };
 const modeOf = (s) => (s.coordinated ? "team" : +s.developers === 1 && !+s.reviewers ? "solo" : "layers");
 const shortTitle = (r) =>
@@ -140,7 +140,11 @@ function draft() {
   if (!drafts.has(project)) drafts.set(project, { text: "" });
   return drafts.get(project);
 }
-const harness = () => draft().harness || current().harness;
+function sessionHarness(h) {
+  if (h.coordinated) return h;
+  return { ...h, developers: 1, reviewers: h.reviewers ? 1 : 0 };
+}
+const harness = () => sessionHarness(draft().harness || current().harness);
 const choices = () => draft().models || current().role_models;
 const pending = (item) => item && ["waiting", "running"].includes(item.state);
 const shortTime = (t) =>
@@ -450,13 +454,13 @@ function agentMessage(a) {
           ? `<div class="reviewers">${a.peers
               .map(
                 (p, i) => `<button data-act="workspace" data-id="${contextKey(a, p)}">
-        ${icon("box")}验收人 ${i + 1} · ${esc(modelProgress(p, a.commands.find(c => c.peer === p.id && c.state === "running")) || stateNames[pending(p) ? p.state : p.verdict || p.state])}</button>`,
+        ${icon("box")}${a.peers.length > 1 ? "验收人 " + (i + 1) : "独立验收"} · ${esc(modelProgress(p, a.commands.find(c => c.peer === p.id && c.state === "running")) || stateNames[pending(p) ? p.state : p.verdict || p.state])}</button>`,
               )
               .join("")}</div>`
           : ""
       }
       <div class="replyTools">
-        ${a.reused_review ? `<button data-act="agent" data-id="${esc(a.reused_review)}">${icon("review")}沿用 ${esc(a.reused_review)} 的两份单项验收</button>` : ""}
+        ${a.reused_review ? `<button data-act="agent" data-id="${esc(a.reused_review)}">${icon("review")}查看 ${esc(a.reused_review)} 的单项证据</button>` : ""}
         ${hasWorkspace(a) ? `<button data-act="workspace" data-id="${a.id}">${icon("terminal")}${commands}</button>` : ""}
         ${brief ? `<button data-act="changes" data-id="${a.id}">${icon("branch")}${esc(brief.sha.slice(0, 8))}</button>` : ""}
         <button data-act="agent" data-id="${a.id}">${icon("files")}详情</button>
@@ -517,8 +521,8 @@ function report() {
   const desc = [
     stamp(run.created),
     run.replay ? "独立复测" : titles[modeOf(s)],
-    s.developers + " 开发",
-    s.reviewers + " 验收",
+    "开发并发 " + s.developers,
+    s.reviewers ? "验收并发 " + s.reviewers : "未启用验收",
     s.slots + " 沙盒",
     s.minutes ? s.minutes + (s.reviewers ? s.review_minutes || 0 : 0) + " 分钟" : "不限时",
   ];

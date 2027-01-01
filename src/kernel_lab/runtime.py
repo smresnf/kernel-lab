@@ -242,7 +242,7 @@ class Catalog:
                 checks=list(project.checks),
                 pod_check=bool(project.pod_check),
                 pod_review=bool(spec.reviewers and project.pod_development),
-                parallel_review=bool(project.pod_check and project.pod_check.parallel_review),
+                separate_review_pod=bool(project.pod_check and project.pod_check.parallel_review),
                 resources=project.resource_names,
                 pool=project.use_pool,
                 pod_development=project.pod_development,

@@ -242,7 +242,7 @@ async def simulation(tmp_path, monkeypatch):
         replay=None,
         agents=[],
         settings=dict(
-            parallel_review=True,
+            separate_review_pod=True,
             role_models={k: v.model_dump() for k, v in lab.role_models("x").items()},
         ),
     )
@@ -347,7 +347,7 @@ def test_same_commit_after_two_model_interruptions(tmp_path, monkeypatch):
         assert sum("COMPILED" in log for log in boxes.checks) == 2
         assert "KL_BUILD_RESTORED" in boxes.checks[-1]
         assert "no work to do" in boxes.checks[-1]
-        assert len(boxes.probes) == 5
+        assert len(boxes.probes) == 4
         assert first["commands"][0]["scope"] == "full"
         for retry in second, last:
             command = retry["commands"][0]
@@ -393,7 +393,7 @@ def test_concurrent_checks_share_only_the_producer(tmp_path, monkeypatch):
         rows = await asyncio.gather(review(), review())
         assert {r["verdict"] for r in rows} == {"pass"}
         assert len(boxes.checks) == 2  # one base, one combined
-        assert len(set(boxes.probes)) == 6
+        assert len(set(boxes.probes)) == 2
         assert len(run.projection.results.entries) == 1
         original, reused = sorted(rows, key=lambda r: "executor" not in r)
         (shared,) = (c for c in reused["commands"] if c.get("reused_check"))
@@ -423,7 +423,7 @@ def test_scopes_are_distinct_and_new_counterexamples_go_to_current_reviewers(tmp
         command = changed["commands"][0]
         assert command["reused_check"]["review"] == full["id"]
         assert command["review_inputs_changed"]
-        assert len(boxes.checks) == 3 and len(changed["peers"]) == 3
+        assert len(boxes.checks) == 3 and len(changed["peers"]) == 1
         for peer in changed["peers"]:
             assert "/tests/prior/new-probe.cpp" in peer["executor"]["input_sha256"]
         assert reviews.valid_team(run.data, changed)
@@ -624,7 +624,7 @@ def test_live_checks_see_current_data_even_after_interrupted_review(tmp_path, mo
 def test_single_reviewer_uses_the_checked_pod_after_live_tests(tmp_path, monkeypatch):
     async def test():
         run, boxes, review, _ = await simulation_with_share(tmp_path, monkeypatch)
-        run.project.pod_check.parallel_review = run.data["settings"]["parallel_review"] = False
+        run.project.pod_check.parallel_review = run.data["settings"]["separate_review_pod"] = False
         run.project.pod_check.live_checks = {"model": LIVE}
 
         async def probe(row, result):
@@ -679,7 +679,7 @@ def test_new_binary_after_incremental_build_gets_fresh_full_review(tmp_path, mon
         full = await review()
         assert targeted["verdict"] == full["verdict"] == "pass"
         assert "KL_BUILD_RESTORED" in boxes.checks[-1] and "gcc -s" in boxes.checks[-1]
-        assert "reused_review" not in full and len(full["peers"]) == 3
+        assert "reused_review" not in full and len(full["peers"]) == 1
         assert reviews.valid_team(run.data, full)
 
     asyncio.run(test())
@@ -702,7 +702,7 @@ def test_live_failure_on_first_attempt_does_not_discard_ordinary_tests(tmp_path,
         assert passed["commands"][0]["reused_check"]["review"] == first["id"]
         assert len(boxes.checks) == 5 and boxes.checks[-1].strip() == "NEXT"
         assert sum("LIVE" in log for log in boxes.checks) == 2
-        assert not boxes.active and len(boxes.probes) == 3
+        assert not boxes.active and len(boxes.probes) == 1
 
     asyncio.run(test())
 
@@ -718,7 +718,7 @@ def test_unrelated_files_on_shared_mount_do_not_trigger_work(tmp_path, monkeypat
         again = await review()
         assert again["commands"][0]["reused_check"]["review"] == first["id"]
         assert "executor" not in again and reviews.valid_team(run.data, again)
-        assert len(boxes.checks) == 2 and len(boxes.probes) == 6
+        assert len(boxes.checks) == 2 and len(boxes.probes) == 2
 
     asyncio.run(test())
 
@@ -909,8 +909,7 @@ fi
                     )
                     assert proof["exit"] == 0
                     plans.add(uid)
-                    if len(plans) == 3:
-                        started.set()
+                    started.set()
                 elif not final:
                     await check_started.wait()
                     cmd = (
@@ -930,8 +929,7 @@ fi
                         )
                     )
                     probes.add(uid)
-                    if len(probes) == 3:
-                        can_finish.set()
+                    can_finish.set()
                 else:
                     assert "/tests/results.json" in info["input_sha256"]
                     assert flow.checked.is_set()
@@ -943,7 +941,7 @@ fi
         monkeypatch.setattr(run.acceptance, "pod_review", judge)
         async with asyncio.timeout(20):
             row = await review()
-        assert len(probes) == 3 and probes == plans
+        assert len(probes) == 1 and probes == plans
         assert row["verdict"] == ("pass" if accept else "reject"), row.get("answer")
         assert not boxes.active
         if accept:
@@ -964,7 +962,7 @@ fi
             probes.clear()
             concluded.clear()
             repeat = await asyncio.wait_for(review(), 20)
-            assert len(plans) == 3 and plans == probes == concluded
+            assert len(plans) == 1 and plans == probes == concluded
             assert any(c.get("reused_check") for c in repeat["commands"])
             assert reviews.valid_team(run.data, repeat), repeat.get("answer")
             start = row["peers"][0]["phases"][-1]
@@ -1017,30 +1015,35 @@ def test_checkout_cleanup_error_does_not_override_review(tmp_path, monkeypatch, 
     asyncio.run(test())
 
 
-def test_requested_reviewers_respect_project_and_share_only_controlled_work(tmp_path, monkeypatch):
+def test_one_reviewer_per_submission_with_fresh_evidence(tmp_path, monkeypatch):
     async def test():
         run, boxes, review = await simulation(tmp_path, monkeypatch)
-        for count in [0, 1, 2, True, 3.0, run.lab.settings.max_agents + 1]:
-            with pytest.raises(ValueError):
-                reviews.team_size(run.data, count, integrated=True, limit=run.lab.settings.max_agents)
-        with pytest.raises(ValueError):
-            reviews.team_size(run.data, 1)
-        assert reviews.team_size(run.data, 3) == 3
-        assert reviews.team_size(run.data, 4, integrated=True) == 4
         try:
-            targeted = await review(11, reviewers=3)
-            full = await review(reviewers=4)
+            for count in [0, 2, 3, 4, True, 1.0, -1]:
+                with pytest.raises(ValueError):
+                    reviews.validate_request(count)
+            reviews.validate_request(0, defer=True)
+            for count in [2, 3, 4]:
+                with pytest.raises(ValueError):
+                    reviews.validate_request(count, defer=True)
+            with pytest.raises(ValueError):
+                await review(11, reviewers=2)
+            assert not boxes.checks and not boxes.probes
+            targeted = await review(11, reviewers=1)
+            full = await review(reviewers=1)
             assert targeted["verdict"] == full["verdict"] == "pass"
-            assert len(targeted["peers"]) == 3 and len(full["peers"]) == 4
-            assert len(set(boxes.probes)) == 7 and len(boxes.checks) == 3
-            assert reviews.accepted(run.data, run.candidate("d11"), targeted)
-            assert not reviews.accepted(
-                run.data, run.candidate("d11"), dict(targeted, peers=targeted["peers"][:-1])
-            )
-            assert "reused_review" not in full
+            assert len(targeted["peers"]) == len(full["peers"]) == 1
+            assert len(set(boxes.probes)) == 2 and len(boxes.checks) == 3
+            dev = run.candidate("d11")
+            assert reviews.accepted(run.data, dev, targeted)
             assert reviews.valid_team(run.data, full)
-            assert not reviews.valid_team(run.data, dict(full, peers=full["peers"][:-1]))
-            assert not reviews.valid_team(run.data, dict(full, reviewers=2, peers=full["peers"][:2]))
+            assert full["reused_review"] == targeted["id"]
+            for change in (dict(peers=[]), dict(reviewers=2), dict(commands=[])):
+                assert not reviews.accepted(run.data, dev, targeted | change)
+                assert not reviews.valid_team(run.data, full | change)
+            assert not reviews.accepted(run.data, dev, dict(targeted, peers=targeted["peers"] * 2))
+            assert not reviews.valid_team(run.data, dict(full, peers=full["peers"] * 2))
+            assert not reviews.valid_team(run.data, dict(full, peers=targeted["peers"]))
             assert not boxes.active
         finally:
             await run.workspaces.close()
@@ -1096,7 +1099,7 @@ def test_reuse_only_identical_native_inputs_across_commits(tmp_path, monkeypatch
                 return (await export(*args)) | dict(sha256="0" * 64)
 
             monkeypatch.setattr(verification, "export_library", changed)
-        second = await review(12, reviewers=2)
+        second = await review(12, reviewers=1)
         if change in ("damaged", "library"):
             assert second.get("verdict") != "pass"
             assert check_cache.key(sha, "targeted") not in run.projection.results.entries
@@ -1113,7 +1116,7 @@ def test_reuse_only_identical_native_inputs_across_commits(tmp_path, monkeypatch
             assert not entry.suites
         else:
             assert "reused_suites" not in result
-        assert len(boxes.probes) == 4
+        assert len(boxes.probes) == 2
         await run.workspaces.close()
         run.projection.close()
 

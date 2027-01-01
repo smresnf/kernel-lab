@@ -53,6 +53,12 @@ def test_project_harness_defaults_and_launch_snapshot(config, tmp_path):
             {"kind": "claude"},
         ]:
             assert client.post(path, json=saved | change, headers=POST).status_code in (400, 422)
+        for dev, review in [(2, 1), (1, 2), (2, 0)]:
+            invalid = dict(developers=dev, reviewers=review)
+            assert client.post(path, json=invalid, headers=POST).status_code == 400
+            spec = invalid | dict(request_id=str(uuid4()), project="one", goal="test")
+            assert client.post("/api/runs", json=spec, headers=POST).status_code == 400
+        assert client.get("/api/runs").json() == []
         assert client.post(path, json=saved, headers=POST).json() == saved
         assert client.post("/api/projects/unknown/harness", json=saved, headers=POST).status_code == 400
         assert client.get("/api/nodes").json() == dict(state="unconfigured", nodes=[])
@@ -60,7 +66,8 @@ def test_project_harness_defaults_and_launch_snapshot(config, tmp_path):
     with TestClient(create_app(config, root, execute=local), base_url=LOCAL) as client:
         first, second = client.get("/api/projects").json()["projects"]
         assert first["harness"] == saved
-        assert second["harness"]["developers"] == 2 and second["harness"]["minutes"] is None
+        assert second["harness"]["developers"] == second["harness"]["reviewers"] == 1
+        assert second["harness"]["minutes"] is None
         spec = saved | dict(request_id=str(uuid4()), project="one", goal="goal")
         run = client.post("/api/runs", json=spec, headers=POST).json()
         solo = dict(coordinated=False, developers=1, reviewers=0)
@@ -269,7 +276,19 @@ def test_chat_and_sandbox_in_chrome(tmp_path, config):
             )
             assert "实跑 1 项，最长 2.00 秒，复用 1 项" in timings and "单项测试来源" in timings
             page.click("#mode")
+            dev = page.locator('#panel input[name="developers"]')
+            review = page.locator('#panel input[name="reviewers"]')
+            assert dev.is_disabled() and review.is_disabled()
+            assert dev.input_value() == review.input_value() == "1"
+            page.click('input[value="team"]')
+            assert dev.is_enabled() and review.is_enabled()
+            dev.fill("3")
+            review.fill("2")
+            page.click('input[value="layers"]')
+            assert dev.is_disabled() and review.is_disabled()
+            assert dev.input_value() == review.input_value() == "1"
             page.click('input[value="solo"]')
+            assert dev.input_value() == "1" and review.input_value() == "0"
             page.click('#panel button[type="submit"]')
             page.click("#choice")
             page.select_option('[data-role="dev"] [data-value="effort"]', "low")

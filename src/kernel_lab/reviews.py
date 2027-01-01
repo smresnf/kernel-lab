@@ -1,21 +1,21 @@
-"""Project review sizes, independent receipts and reuse for an identical integration."""
+"""Validate a single independent review and previously issued multi-reviewer receipts."""
 
 
-def minimum(record, integrated):
-    if not record.get("settings", {}).get("parallel_review"):
-        return 1
-    return 3 if integrated else 2
+def validate_request(requested, *, defer=False):
+    """Zero only defers submission. It never qualifies as a review."""
+    if requested is None or (type(requested) is int and (requested == 1 or (defer and requested == 0))):
+        return
+    raise ValueError("每份提交由 1 个验收 Agent 独立验收")
 
 
-def team_size(record, requested=None, *, integrated=False, limit=64, defer=False):
-    """Zero may defer a submission. It cannot count as a completed review."""
-    floor = minimum(record, integrated)
-    if requested is None:
-        return floor
-    maximum = max(floor, limit) if floor > 1 else 1
-    if type(requested) is int and (floor <= requested <= maximum or (defer and requested == 0)):
-        return requested
-    raise ValueError(f"本项目此次验收需要 {floor} 至 {maximum} 人，留空按项目默认配置")
+def _recorded_count(record, review, *, integrated=False):
+    """Only historical parallel reviews allowed a configurable number of opinions."""
+    legacy = record.get("settings", {}).get("parallel_review")
+    minimum = (3 if integrated else 2) if legacy else 1
+    count = review.get("reviewers", minimum)
+    if type(count) is int and minimum <= count <= (64 if legacy else 1):
+        return count
+    return None
 
 
 def _controlled(review, scope, record=None, *, ordinary_only=False):
@@ -119,6 +119,7 @@ def _passed(review, command, count):
             or not pod.get("sandbox")
             or (peer["id"], pod["sandbox"]) not in successful
             or not pod.get("uid")
+            or pod["uid"] == command["executor"].get("uid")
             or not pod.get("readonly")
             or pod.get("revision") != review["sha"]
             or pod.get("baseline") != review["base"]
@@ -130,7 +131,7 @@ def _passed(review, command, count):
 
 
 def accepted(record, dev, review):
-    """Check the selected version, including any explicitly requested independent votes."""
+    """Check the selected version and the evidence of its independent reviewer."""
     if not (
         dev["role"] == "dev"
         and dev["state"] == "completed"
@@ -141,14 +142,14 @@ def accepted(record, dev, review):
         and dev["candidate"]["sha"] == review.get("sha")
     ):
         return False
-    if "reviewers" not in review:
-        return True
-    try:
-        count = team_size(record, review["reviewers"])
-    except ValueError:
+    count = _recorded_count(record, review)
+    if not count:
         return False
-    if count == 1:
-        return True
+    if not record.get("settings", {}).get("separate_review_pod"):
+        if "reviewers" not in review or count == 1:
+            return True
+    elif review.get("candidate_of") != dev["id"] or review.get("base") != record["base"]:
+        return False
     command = _controlled(review, "targeted", record)
     return bool(command and _passed(review, command, count))
 
@@ -175,12 +176,13 @@ def single_source(record, review):
 
 def reusable(record, review):
     """Called after the full check and again at publication. Never follow historical links."""
-    if (
-        record.get("replay")
-        or "reviewers" in review
-        or not record.get("settings", {}).get("parallel_review")
-    ):
+    settings = record.get("settings", {})
+    separate = settings.get("separate_review_pod")
+    if record.get("replay") or not (separate or settings.get("parallel_review")):
         return None
+    if not separate and "reviewers" in review:
+        return None
+    count = 1 if separate else 2
     source = single_source(record, review)
     if not source:
         return None
@@ -188,7 +190,7 @@ def reusable(record, review):
     if (
         not prior
         or prior.get("role") != "review"
-        or prior.get("reviewers", 2) != 2
+        or _recorded_count(record, prior) != count
         or prior.get("integrated")
         or not prior.get("id")
         or prior.get("sha") != review["sha"]
@@ -198,7 +200,7 @@ def reusable(record, review):
         return None
     targeted = _controlled(prior, "targeted", record)
     full = _controlled(review, "full", record)
-    if not targeted or not full or not _passed(prior, targeted, 2):
+    if not targeted or not full or not _passed(prior, targeted, count):
         return None
     if targeted.get("review_inputs_changed") or full.get("review_inputs_changed"):
         return None
@@ -312,19 +314,20 @@ def _phased(review, command, *, published=False):
 
 def valid_team(record, review, *, published=False):
     peers = review.get("peers", [])
-    try:
-        count = team_size(record, review.get("reviewers"), integrated=True)
-    except ValueError:
+    count = _recorded_count(record, review, integrated=True)
+    if not count:
         return False
     if "reused_review" in review:
         original = reusable(record, review)
         if not original or original["id"] != review["reused_review"]:
             return False
-        if not _passed(review, _controlled(review, "full"), 1):
+        command = _controlled(review, "full", record)
+        if not command or not _passed(review, command, 1):
             return False
         return all(p["executor"]["uid"] != peers[0]["executor"]["uid"] for p in original["peers"])
     if (
-        (count > 1 and "reviewers" in review)
+        record.get("settings", {}).get("separate_review_pod")
+        or (count > 1 and "reviewers" in review)
         or review.get("pipeline")
         or any("reused_check" in c or (peers and "live_checks" in c) for c in review.get("commands", []))
     ):

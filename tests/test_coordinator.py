@@ -24,6 +24,7 @@ def project(tmp_path):
 
 
 def launch(**kw):
+    kw.setdefault("developers", 2)
     return Launch(request_id=uuid4(), project="sample", goal="both fixes", coordinated=True, **kw)
 
 

@@ -109,7 +109,6 @@ class Flow:
     async def start(self, live, team):
         self.permit()
         self.team = verification.ReviewTeam()
-        self.readers = {}
         self.live = live
         root = team.root.with_name(team.root.name + "-review")
         live.callback(shutil.rmtree, root, ignore_errors=True)
@@ -147,7 +146,9 @@ class Flow:
         self.row["pipeline"] = dict(started=timestamp(), independent_probe=True)
         live.push_async_callback(self.close)
         self.permit()
-        self.review = asyncio.create_task(self.run.acceptance.review_team(self.row, self, self.team))
+        self.review = asyncio.create_task(
+            self.run.acceptance.independent_review(self.row, self, self.team)
+        )
         self.tasks.append(self.review)
 
     @asynccontextmanager
@@ -282,11 +283,11 @@ class Flow:
             result.update(ended=timestamp())
             self.run.save()
 
-    def reader(self, index):
-        """Give each reviewer an independent read-only view, including on a cache hit."""
+    def reader(self):
+        """Hide test results until the reviewer has finished the independent probe."""
         self.permit()
         team = self.team
-        root = team.root.with_name(f"{team.root.name}-p{index}")
+        root = team.root.with_name(f"{team.root.name}-p1")
         self.live.callback(shutil.rmtree, root, ignore_errors=True)
         shutil.copytree(
             team.root,
@@ -306,12 +307,12 @@ class Flow:
             team.baseline,
             team.hashes,
         )
-        self.readers[index] = reader
+        self.review_inputs = reader
         return reader
 
     async def deliver(self, actor, hashes):
         info = actor["executor"]
-        team = self.readers[actor["index"]]
+        team = self.review_inputs
         for path in hashes:
             name = path.removeprefix("/tests/")
             target = team.root / name

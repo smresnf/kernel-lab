@@ -8,11 +8,12 @@ const pages = {
 };
 const modeDescriptions = {
   solo: "1 个 Codex 独立完成，不派验收。",
-  layers: "多个开发会话分别探索和提交。",
-  team: "主 Agent 分工、整合并提交验收。",
+  layers: "一个开发 Agent 提交，一个验收 Agent 独立复核。",
+  team: "主 Agent 可并行分派不同任务并整合交付。",
 };
-function harnessFields(h) {
-  const mode = modeOf(h),
+function harnessFields(values) {
+  const h = sessionHarness(values),
+    mode = modeOf(h),
     p = current();
   return `<div class="line"><h3>Harness</h3><span class="engine">${icon("terminal")} Codex</span></div>
     <div class="modes">${Object.entries(titles)
@@ -36,26 +37,26 @@ function harnessFields(h) {
       ${p.check_suites.map((name) => `<option value="${esc(name)}" ${name === h.check_suite ? "selected" : ""}>${esc(name)}</option>`).join("")}</select></label>`
         : ""
     }
-    <p class="note">时限包含排队、开发和验收。留空不限时，可随时排空。${p.parallel_review ? "单项默认 2 人，整合默认 3 人。主 Agent 可延后送验或增加人数。" : ""}</p>`;
+    <p class="note">时限包含排队、开发和验收。留空不限时，可随时排空。每份送验的提交只派一个验收 Agent。并发上限按不同任务计算。</p>`;
 }
-function adjustMode(form, changed = false) {
+function adjustMode(form) {
   const { developers, reviewers, mode } = form.elements;
-  const single = mode.value === "solo";
-  if (changed) {
-    developers.value = single ? 1 : Math.min(cfg.max_agents, Math.max(2, +developers.value));
-    reviewers.value = single ? 0 : Math.max(1, +reviewers.value);
+  const team = mode.value === "team";
+  if (!team) {
+    developers.value = 1;
+    reviewers.value = mode.value === "solo" ? 0 : 1;
+  } else if (+reviewers.value < 1) {
+    reviewers.value = 1;
   }
-  developers.disabled = reviewers.disabled = single;
-  reviewers.min = mode.value === "team" ? 1 : 0;
+  developers.disabled = reviewers.disabled = !team;
+  reviewers.min = team ? 1 : 0;
 }
 $panel.addEventListener("change", (e) => {
-  if (e.target.name === "mode") adjustMode(e.target.form, true);
+  if (e.target.name === "mode") adjustMode(e.target.form);
 });
 function getHarness(form) {
   const { developers, reviewers, slots, per_agent, minutes, check_suite, mode } = form.elements;
   if (+per_agent.value > +slots.value) throw Error("单个 Agent 的沙盒数不能超过本轮总上限");
-  if (mode.value === "layers" && +developers.value === 1 && +reviewers.value === 0)
-    throw Error("1 个开发且无需验收时请选择单会话");
   return {
     coordinated: mode.value === "team",
     developers: +developers.value,
@@ -270,7 +271,7 @@ function sandboxPane() {
       <div class="noJobs">${icon("terminal")}<strong>${run && active(run) ? "正在准备工作区" : "暂无沙盒作业"}</strong><p>会话执行命令后，可在这里查看输出和退出码。</p></div>`;
   const rows = workspaces.flatMap((row) => [
     { row, actor: row, name: row.name + (row.peers ? " · 受控测试" : "") },
-    ...(row.peers || []).map((actor, i) => ({ row, actor, name: row.name + " · 验收人 " + (i + 1) })),
+    ...(row.peers || []).map((actor, i) => ({ row, actor, name: row.name + (row.peers.length > 1 ? " · 验收人 " + (i + 1) : " · 独立验收") })),
     ...auxiliaryPods(row).map((actor) => ({
       row, actor,
       name: row.name + (actor.role === "control" ? " · 基线对照" :

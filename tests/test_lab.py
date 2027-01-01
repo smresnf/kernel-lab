@@ -58,7 +58,9 @@ def configuration(tmp_path):
 
 
 def request(**kwargs):
-    return Launch(**(dict(request_id=uuid4(), project="x", goal="repair", reviewers=2) | kwargs))
+    return Launch(
+        **(dict(request_id=uuid4(), project="x", goal="repair", developers=2, reviewers=2) | kwargs)
+    )
 
 
 async def exercise(settings, directory, prompt, review, handle, event):
@@ -396,6 +398,25 @@ def test_verification_baseline_shares_only_equal_inputs(
         assert sorted(k for version, k in calls if version == b"fixed") == ["d1", "d2"]
 
     asyncio.run(verify())
+
+
+def test_default_task_has_one_developer_and_one_independent_review(configuration, tmp_path):
+    async def run():
+        lab = Lab(configuration, tmp_path / "runs", execute=exercise)
+        spec = Launch(request_id=uuid4(), project="x", goal="repair")
+        record = lab.start(spec)
+        await lab.active[record["id"]].task
+        assert record["state"] == "completed"
+        assert spec.developers == spec.reviewers == 1
+        developer, reviewer = record["agents"]
+        assert (developer["role"], reviewer["role"]) == ("dev", "review")
+        assert developer["thread"] != reviewer["thread"]
+        assert reviewer["candidate_of"] == developer["id"]
+        assert reviewer["sha"] == developer["candidate"]["sha"]
+        assert reviewer["verdict"] == "pass"
+        await lab.close()
+
+    asyncio.run(run())
 
 
 def test_parallel_isolation_review_and_replay(configuration, tmp_path):
@@ -1121,7 +1142,7 @@ def test_candidate_cannot_pass_without_both_checks(configuration, tmp_path, monk
 
 
 @pytest.mark.parametrize("repair,changed", [(True, False), (True, True), (False, False)])
-def test_one_build_per_version_and_one_return_for_both_reviewers(
+def test_one_developer_and_one_independent_reviewer_per_version(
     configuration, tmp_path, monkeypatch, repair, changed
 ):
     fake_pods(configuration, tmp_path, monkeypatch)
@@ -1137,7 +1158,7 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
     replayed = []
     active = {}
     peers = {}
-    counts = {"r1": 2, "r1v2": 2, "r2": 1} if repair else {"r1": 2, "r2": 1}
+    counts = {"r1": 1, "r1v2": 1, "r2": 1} if repair else {"r1": 1, "r2": 1}
     if changed:
         original = continuation.attachments
 
@@ -1148,8 +1169,6 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
             return files
 
         monkeypatch.setattr(continuation, "attachments", attachments)
-        counts["r2"] = 3
-    barriers = {key: asyncio.Barrier(n) for key, n in counts.items()}
 
     @asynccontextmanager
     async def allocate(settings, ttl, volumes, *, role):
@@ -1201,7 +1220,7 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
                 raw = (active[pod] / receipt["path"].removeprefix("/tests/")).read_bytes()
                 assert hashlib.sha256(raw).hexdigest() == receipt["sha256"]
                 assert json.loads(raw)["scope"] == scope
-            assert len(data["probes"]) == 2
+            assert len(data["probes"]) == 1
             assert data["probes"][0]["scenarios"] == ["boundary"]
             assert data["probes"][0]["files"] == ["repro.cpp"]
             assert not any(k in coverage.read_text() for k in ("verdict", "summary", "run-r1-"))
@@ -1209,20 +1228,18 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
             assert not coverage.exists()
         if group == "r2" and not changed:
             if replayed:
-                assert sum(f in prompt for f in agent.REVIEW_FOCUS) == 1
+                assert agent.INTEGRATION_FOCUS in prompt
             else:
                 assert agent.SINGLE_SOURCE_FOCUS in prompt
             if repair:
-                for i in (1, 2):
-                    assert f"run-r1-p{i}" in prompt
-                    file = active[pod] / "prior" / f"review1-p{i}-repro.cpp"
-                    assert file.read_text() == f"r1-p{i}"
+                assert "run-r1-p1" in prompt
+                file = active[pod] / "prior" / "review1-p1-repro.cpp"
+                assert file.read_text() == "r1-p1"
         else:
-            assert sum(f in prompt for f in agent.REVIEW_FOCUS) == 1
+            assert agent.REVIEW_FOCUS in prompt
         event("thread", "thread-" + name)
         event("usage", dict(input_tokens=2, output_tokens=1))
         event("item/started", dict(id="cmd", command=name))
-        await asyncio.wait_for(barriers[group].wait(), 5)
         event("item/completed", dict(id="cmd", command=name, exitCode=0))
         return json.dumps(
             dict(
@@ -1246,11 +1263,10 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
         if row["attempt"] == 2:
             assert row["samples"] == manifest
             assert row["resume"] == "dev-thread"
-            assert len(row["feedback"]) == 1 and len(peers) == 2 and not active
+            assert len(row["feedback"]) == 1 and len(peers) == 1 and not active
             history = run.history[row["lane"]]
-            for i in (1, 2):
-                assert f"run-r1-p{i}" in feedback.message(history)
-                assert feedback.attachments(history)[f"review1-p{i}-repro.cpp"] == f"r1-p{i}".encode()
+            assert "run-r1-p1" in feedback.message(history)
+            assert feedback.attachments(history)["review1-p1-repro.cpp"] == b"r1-p1"
         (work / "version").write_text(row["id"])
         candidate = repo.freeze(work, row["base"], directory / "change.patch", "change")
         row.update(candidate=candidate, thread="dev-thread", samples=manifest)
@@ -1262,11 +1278,14 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
             assert result["task"] == ready[0]
             return "wait"
         if directory.name == "l1":
+            assert "error" in await handle(dict(kind="dispatch", goal="fix", reviewers=2))
             await handle(dict(kind="dispatch", goal="fix"))
         elif repair and directory.name == "l2":
+            assert "error" in await handle(dict(kind="retry", task="d1", reviewers=2))
             assert (await handle(dict(kind="retry", task="d1")))["next"] == "d1v2"
         else:
             integrated = await handle(dict(kind="integrate", tasks=["d1v2" if repair else "d1"]))
+            assert "error" in await handle(dict(kind="verify", task=integrated["id"], reviewers=3))
             await handle(dict(kind="verify", task=integrated["id"]))
         return "wait"
 
@@ -1281,7 +1300,7 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
         lab = Lab(configuration, tmp_path / "runs", execute=lead)
         record = lab.start(
             request(
-                developers=1, reviewers=1, coordinated=True, slots=3, per_agent=1, check_suite="numbered"
+                developers=3, reviewers=3, coordinated=True, slots=3, per_agent=1, check_suite="numbered"
             )
         )
         await asyncio.wait_for(lab.active[record["id"]].task, 20)
@@ -1289,6 +1308,8 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
         assert record.get("integration") == "d2", [
             (r["id"], r.get("error"), r.get("answer")) for r in record["agents"]
         ]
+        assert record["settings"]["separate_review_pod"]
+        assert {a["lane"] for a in agents.values() if a["role"] == "dev"} == {"d1"}
         assert not active and len(peers) == sum(counts.values())
         assert suite_lanes == ["d1"] * (4 if repair else 3)
         if repair:
@@ -1302,7 +1323,7 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
                 assert reviews.valid_team(record, agents["r2"])
                 check = next(c for c in agents["r2"]["commands"] if c.get("results_sha256"))
                 hashes = check["executor"]["input_sha256"]
-                path = "/tests/prior/review1-p2-repro.cpp"
+                path = "/tests/prior/review1-p1-repro.cpp"
                 saved = hashes.pop(path)
                 assert not reviews.valid_team(record, agents["r2"])
                 hashes[path] = saved
@@ -1331,7 +1352,6 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
                     log = lab.root / record["id"] / key / f"cmd-{c['id']}.json"
                     assert json.loads(log.read_text())["command"] == c["peer"]
         if repair and not changed:
-            barriers["r2"] = asyncio.Barrier(3)
             for target in ("delivery", "d2"):
                 replayed.append(target)
                 replay = lab.start(
@@ -1340,7 +1360,7 @@ def test_one_build_per_version_and_one_return_for_both_reviewers(
                 )
                 await asyncio.wait_for(lab.active[replay["id"]].task, 15)
                 integrated = next(a for a in replay["agents"] if a.get("integrated"))
-                assert "reused_review" not in integrated and len(integrated["peers"]) == 3
+                assert "reused_review" not in integrated and len(integrated["peers"]) == 1
                 assert integrated["verdict"] == "pass", integrated.get("answer")
 
     asyncio.run(check())
@@ -1362,8 +1382,8 @@ def check_reuse_evidence(record):
         lambda r: r["r1"].update(verdict="uncertain"),
         lambda r: r["r1"]["peers"].pop(),
         lambda r: r["r1"]["peers"][0].update(verdict="reject"),
-        lambda r: r["r1"]["peers"][1].update(state="skipped"),
-        lambda r: r["r1"]["peers"][1].update(executor=r["r1"]["peers"][0]["executor"]),
+        lambda r: r["r1"]["peers"][0].update(state="skipped"),
+        lambda r: r["r1"]["peers"].append(r["r1"]["peers"][0]),
         lambda r: successful(r["r1"]).update(exit=1),
         lambda r: controlled(r["r1"]).update(results_sha256="other"),
         lambda r: controlled(r["r2"]).update(scope="targeted"),
@@ -1410,7 +1430,7 @@ def test_no_majority_vote(first, second, expected):
 
 
 @pytest.mark.parametrize("problem", ["same-pod", "unavailable", "no-test", "failed-test", "bad-format"])
-def test_one_success_cannot_cover_another_incomplete_reviewer(
+def test_single_reviewer_cannot_pass_without_independent_evidence(
     configuration, tmp_path, monkeypatch, problem
 ):
     fake_pods(configuration, tmp_path, monkeypatch)
@@ -1418,13 +1438,16 @@ def test_one_success_cannot_cover_another_incomplete_reviewer(
         image="tools", command="check", parallel_review=True
     )
     seen = []
+    builder = {}
 
     async def run(settings, check, projection, volumes, candidate, **kwargs):
-        return dict(exit=0, executor=started(kwargs["on_start"]), output="ok")
+        info = started(kwargs["on_start"])
+        builder.update(info)
+        return dict(exit=0, executor=info, output="ok")
 
     @asynccontextmanager
     async def member(self, ttl, started):
-        uid = uuid4().hex if problem != "same-pod" else "repeated"
+        uid = uuid4().hex if problem != "same-pod" else builder["uid"]
         started(dict(uid=uid, sandbox=uid, pod=uid))
         yield
 
@@ -1432,16 +1455,12 @@ def test_one_success_cannot_cover_another_incomplete_reviewer(
         seen.append(member["index"])
         event = pod_events(self.run, row, self.run.directory / row["id"], member)
         event("thread", member["id"])
-        if member["index"] == 2:
-            if problem == "unavailable":
-                raise RuntimeError("lost connection")
-            if problem == "bad-format":
-                return {}
-            if problem == "failed-test":
-                event("item/completed", dict(command="probe", id="1", exitCode=1))
-        else:
-            await asyncio.sleep(0.03)
-            event("item/completed", dict(command="probe", id="1", exitCode=0))
+        if problem == "unavailable":
+            raise RuntimeError("lost connection")
+        if problem == "bad-format":
+            return {}
+        if problem == "failed-test":
+            event("item/completed", dict(command="probe", id="1", exitCode=1))
         return dict(verdict="pass", summary="ok", reproduction="done")
 
     monkeypatch.setattr(verification, "run", run)
@@ -1454,7 +1473,7 @@ def test_one_success_cannot_cover_another_incomplete_reviewer(
         await lab.active[record["id"]].task
         row = record["agents"][-1]
         assert row["verdict"] == "uncertain"
-        assert [p["verdict"] for p in row["peers"]] == ["pass", "uncertain"]
-        assert seen == ([1] if problem == "same-pod" else [1, 2])
+        assert [p["verdict"] for p in row["peers"]] == ["uncertain"]
+        assert seen == ([] if problem == "same-pod" else [1])
 
     asyncio.run(check())

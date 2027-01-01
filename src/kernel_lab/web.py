@@ -55,6 +55,12 @@ class Replay(Strict):
     minutes: Minutes | None = None
 
 
+def check_session_mode(harness: Harness):
+    """Apply the public session modes without changing old run or replay specifications."""
+    if not harness.coordinated and (harness.developers != 1 or harness.reviewers > 1):
+        raise ValueError("普通会话只分配一个开发和至多一个验收 Agent。并行分工请选择主 Agent 协调。")
+
+
 def session_title(record):
     return {
         "id": record["id"],
@@ -330,6 +336,7 @@ def create_app(settings, root, **options):
 
     @app.post("/api/projects/{project}/harness")
     async def save_harness(project: str, values: Harness):
+        check_session_mode(values)
         values.check_limits(app.state.lab.settings, project)
         updated = app.state.harness | {project: values}
         write(harness_file, harnesses.dump_python(updated, mode="json"))
@@ -350,7 +357,10 @@ def create_app(settings, root, **options):
     @app.post("/api/runs")
     async def start(spec: Launch):
         project = app.state.lab.settings.projects.get(spec.project)
-        if project and project.main and spec.request_id.hex not in app.state.lab.records:
+        fresh = spec.request_id.hex not in app.state.lab.records
+        if fresh:
+            check_session_mode(spec)
+        if fresh and project and project.main:
             await asyncio.to_thread(sources.update, project.repo, project.main.location)
             if project is not app.state.lab.settings.projects.get(spec.project):
                 raise ValueError("项目刚刚更新，请刷新后重新启动")

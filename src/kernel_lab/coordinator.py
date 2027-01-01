@@ -249,9 +249,7 @@ class Coordinator:
     async def verify(self, task, reviewers=None):
         r = self.lab_run
         old, a, prior = self.progress.resolve(task)
-        reviews.team_size(
-            r.data, reviewers, integrated=a["role"] == "integration", limit=r.lab.settings.max_agents
-        )
+        reviews.validate_request(reviewers)
         lane = a["lane"]
         if a["role"] == "dev":
             if not a.get("candidate") or a["state"] != "completed":
@@ -308,7 +306,7 @@ class Coordinator:
             reviewers = data.get("reviewers")
             if kind in ("dispatch", "retry"):
                 self.require_slot()
-                reviews.team_size(r.data, reviewers, limit=r.lab.settings.max_agents, defer=True)
+                reviews.validate_request(reviewers, defer=True)
             if kind == "dispatch":
                 result = self.dispatch(
                     data.get("goal"),
@@ -364,7 +362,7 @@ class Coordinator:
 
 {DELIVERY_SKILL}
 并发上限 {r.spec.developers} 项。每次派工只做一版。默认送验，reviewers=0 可先保存提交，以后用 verify 送验。
-工具的 task 和 sources 使用精确版本编号，例如 d1v2。单项和整体默认分别需要 {reviews.minimum(r.data, False)}、{reviews.minimum(r.data, True)} 人。验收不发布。交付工具有两种用法。deliver(task, finish=false) 即 publish(task)，立即发布并继续其他工作，后续整合要包含全部已发布来源。finish() 用最近已发布版本结束。deliver(task) 等同于发布并立即结束。结束会停止剩余工作。
+工具的 task 和 sources 使用精确版本编号，例如 d1v2。每项任务由一个开发 Agent 负责。单项、返工和整体验收每次只派一个独立验收 Agent。验收不发布。交付工具有两种用法。deliver(task, finish=false) 即 publish(task)，立即发布并继续其他工作，后续整合要包含全部已发布来源。finish() 用最近已发布版本结束。deliver(task) 等同于发布并立即结束。结束会停止剩余工作。
 结束回合后有在途任务会在完成时唤醒你，不要轮询。无在途任务则结束本轮。remaining_seconds 为 null 表示不限时。
 当前实际进度
 {json.dumps(initial, ensure_ascii=False)}"""

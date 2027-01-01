@@ -40,6 +40,7 @@ class Acceptance:
 
     async def review(self, row):
         run = self.run
+        reviews.validate_request(row.get("reviewers"))
         if run.project.pod_development and not run.data["replay"]:
             started = time.monotonic()
             if run.projection and run.projection.fixed_dependencies:
@@ -65,7 +66,7 @@ class Acceptance:
             and source.get("feedback")
         ):
             # The integration has its own lane. Restore the exact candidate's
-            # verified counterexamples for both the full check and its reviewers.
+            # verified counterexamples for both the full check and its reviewer.
             run.history[row["lane"]] = await asyncio.to_thread(continuation.read_history, run, source)
         work = run.directory / row["id"] / "work"
         await asyncio.to_thread(repo.branch, origin, work)
@@ -209,98 +210,95 @@ class Acceptance:
             actor["samples_rechecked"] = now()
         return answer
 
-    async def review_team(self, row, result, team):
+    async def independent_review(self, row, result, team):
         run = self.run
-        count = reviews.team_size(run.data, row.get("reviewers"), integrated=row.get("integrated"))
-        focuses = [agent.REVIEW_FOCUS[i % len(agent.REVIEW_FOCUS)] for i in range(count)]
+        focus = agent.INTEGRATION_FOCUS if row.get("integrated") else agent.REVIEW_FOCUS
         if prior := reviews.reusable(run.data, row):
             row["reused_review"] = prior["id"]
             team.add_coverage(reviews.coverage(prior), run.directory)
-            focuses = (agent.SINGLE_SOURCE_FOCUS,)
-        peers = row["peers"] = [
-            dict(
-                id=f"{row['id']}-p{i}",
-                index=i,
-                focus=focus,
-                state="waiting",
-                verdict="uncertain",
-                requested=row["requested"],
-            )
-            for i, focus in enumerate(focuses, 1)
-        ]
+            focus = agent.SINGLE_SOURCE_FOCUS
+        member = dict(
+            id=f"{row['id']}-p1",
+            index=1,
+            focus=focus,
+            state="waiting",
+            verdict="uncertain",
+            requested=row["requested"],
+        )
+        # Keep the existing receipt and attachment format for replay and continuation.
+        row["peers"] = [member]
+        await self.run_reviewer(row, result, team, member)
+        return dict(
+            verdict=member["verdict"],
+            summary=member.get("answer", ""),
+            reproduction=member.get("reproduction", ""),
+        )
 
-        async def review(member):
-            def started(info):
-                if isinstance(result, review_flow.Flow):
-                    result.register(info)
-                else:
-                    run.check_pod(info)
-                member["executor"] = info
-                run.save()
+    async def run_reviewer(self, row, result, team, member):
+        run = self.run
 
-            try:
-                async with run.slots, run.lab.slots:
+        def started(info):
+            if isinstance(result, review_flow.Flow):
+                result.register(info)
+            else:
+                run.check_pod(info)
+            member["executor"] = info
+            run.save()
+
+        try:
+            async with run.slots, run.lab.slots:
+                if run.draining:
+                    member.update(state="skipped", answer="正在排空")
+                    return
+                member.update(state="running", started=now())
+                reader = result.reader() if isinstance(result, review_flow.Flow) else team
+                async with reader.member(run.remaining_seconds, started):
                     if run.draining:
                         member.update(state="skipped", answer="正在排空")
                         return
-                    member.update(state="running", started=now())
-                    reader = (
-                        result.reader(member["index"]) if isinstance(result, review_flow.Flow) else team
+                    report = await self.pod_review(row, result, member)
+                    verdict = report["verdict"]
+                    if verdict not in ("pass", "reject", "uncertain") or not all(
+                        isinstance(report.get(k), str) for k in ("summary", "reproduction")
+                    ):
+                        raise ValueError("验收结论格式不完整")
+                    commands = [c for c in row["commands"] if c.get("peer") == member["id"]]
+                    if isinstance(result, review_flow.Flow):
+                        if verdict == "pass" and not reviews.measured(row, member):
+                            verdict = "uncertain"
+                            report["summary"] = "未取得本人独立探针的成功执行记录。" + report["summary"]
+                        first = member["phases"][1]["first_command"]
+                        commands = [c for c in commands if c["id"] >= first]
+                    if not commands or (
+                        verdict == "pass" and not any(c.get("exit") == 0 for c in commands)
+                    ):
+                        raise ValueError("缺少该验收人独立执行的命令回执")
+                    member.update(
+                        state="completed",
+                        verdict=verdict,
+                        scenarios=[
+                            s[:160] for s in report.get("scenarios", [])[:12] if isinstance(s, str)
+                        ],
+                        answer=report["summary"],
+                        reproduction=report["reproduction"],
                     )
-                    async with reader.member(run.remaining_seconds, started):
-                        if run.draining:
-                            member.update(state="skipped", answer="正在排空")
-                            return
-                        report = await self.pod_review(row, result, member)
-                        verdict = report["verdict"]
-                        if verdict not in ("pass", "reject", "uncertain") or not all(
-                            isinstance(report.get(k), str) for k in ("summary", "reproduction")
-                        ):
-                            raise ValueError("验收结论格式不完整")
-                        commands = [c for c in row["commands"] if c.get("peer") == member["id"]]
-                        if isinstance(result, review_flow.Flow):
-                            if verdict == "pass" and not reviews.measured(row, member):
-                                verdict = "uncertain"
-                                report["summary"] = (
-                                    "未取得本人独立探针的成功执行记录。" + report["summary"]
-                                )
-                            first = member["phases"][1]["first_command"]
-                            commands = [c for c in commands if c["id"] >= first]
-                        if not commands or (
-                            verdict == "pass" and not any(c.get("exit") == 0 for c in commands)
-                        ):
-                            raise ValueError("缺少该验收人独立执行的命令回执")
-                        member.update(
-                            state="completed",
-                            verdict=verdict,
-                            scenarios=[
-                                s[:160] for s in report.get("scenarios", [])[:12] if isinstance(s, str)
-                            ],
-                            answer=report["summary"],
-                            reproduction=report["reproduction"],
-                        )
-            except review_flow.Draining:
-                member.update(state="interrupted", answer="正在排空")
-            except asyncio.CancelledError:
-                member.update(state="interrupted", answer="验收中断")
-                raise
-            except Exception as exc:
-                member.update(state="failed", error=run.error(exc))
-                if member["verdict"] != "reject":
-                    member.update(verdict="uncertain", answer=member["error"])
-            finally:
-                member["ended"] = now()
-                if member.get("executor"):
-                    member["executor"]["released"] = member["ended"]
-                run.save()
-
-        async with asyncio.TaskGroup() as group:
-            for member in peers:
-                group.create_task(review(member))
-        return feedback.combine(peers)
+        except review_flow.Draining:
+            member.update(state="interrupted", answer="正在排空")
+        except asyncio.CancelledError:
+            member.update(state="interrupted", answer="验收中断")
+            raise
+        except Exception as exc:
+            member.update(state="failed", error=run.error(exc))
+            if member["verdict"] != "reject":
+                member.update(verdict="uncertain", answer=member["error"])
+        finally:
+            member["ended"] = now()
+            if member.get("executor"):
+                member["executor"]["released"] = member["ended"]
+            run.save()
 
     async def controlled_command(self, row, source, cmd, meta, stack, keep, library, team):
-        """Preserve only the checked Pod for solo review, or release it before independent peers."""
+        """Preserve only the checked Pod for solo review, or release it before independent review."""
         result = await self.review_environment(
             row,
             source,
@@ -439,7 +437,7 @@ class Acceptance:
             and not run.draining
             and (cases := failure_control.selection(result))
         ):
-            # Release the failed builder and any pending reviewers. Reuse the
+            # Release the failed builder and pending reviewer. Reuse the
             # controlled check's existing slot for the diagnostic, never a developer Pod.
             if team:
                 await owner.aclose()
@@ -541,7 +539,7 @@ class Acceptance:
         if team and team.flow and "pipeline" in row:
             answer = await team.flow.finish(result, team)
         elif team:
-            answer = await self.review_team(row, result, team)
+            answer = await self.independent_review(row, result, team)
         elif run.project.pod_check:
             answer = await self.pod_review(row, result)
         elif run.project.pod_development:

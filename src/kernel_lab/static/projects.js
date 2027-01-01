@@ -89,7 +89,7 @@ function ruleFields(source, values) {
         ? `<div class="podConfig"><h3>Pod 受控测试</h3>
       <p class="note">由独立的验收 Pod 执行服务端脚本，使用 ${review.cpu} 核和 ${review.memory_mb / 1024} GiB 内存。${review.suites.length ? "可在运行方式中追加 " + esc(review.suites.join("、")) + " 测试。" : ""}</p>
       ${field("seconds", "单次测试超时（秒）", values.seconds || review.seconds, 1, review.seconds)}
-      ${review.parallel ? projectCheck("parallel_review", "on", "并行验收", "单项至少 2 人，整合至少 3 人。主 Agent 可增加人数。默认按条件复用两份独立回执，再由 1 人复核。", values.environment === "pod" ? values.parallel_review : source.defaults.parallel_review) : ""}</div>`
+      ${review.parallel ? projectCheck("parallel_review", "on", "独立验收 Pod", "启用后，验收 Agent 在单独的 Pod 中读取受控测试结果。关闭时使用受控测试 Pod。两种方式每次都只派一个验收 Agent。", values.environment === "pod" ? values.parallel_review : source.defaults.parallel_review) : ""}</div>`
         : ""
     }
     ${!checks ? `<p class="note ${review ? "localConfig" : ""}">当前环境没有固定测试，独立验收 Agent 将根据任务自行验证。</p>` : ""}`;

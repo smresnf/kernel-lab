@@ -1,4 +1,4 @@
-"""Run trusted checks once and give independent reviewers the same frozen inputs."""
+"""Run controlled checks and pass frozen inputs to the independent reviewer."""
 
 import asyncio
 import hashlib
@@ -629,7 +629,7 @@ async def run(
 ):
     """A team retains the staged inputs only. A solo reviewer keeps the checked Pod."""
     if team is not None and live is None:
-        raise ValueError("并行验收需要保留只读输入")
+        raise ValueError("独立验收 Pod 需要保留只读输入")
     settings = settings.model_copy(deep=True)
     executor = settings.executor
     if check:

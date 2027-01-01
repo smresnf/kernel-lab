@@ -24,7 +24,9 @@ def configuration(tmp_path):
 
 
 def launch():
-    return Launch(project="sample", coordinated=True, goal="two features", request_id=uuid4())
+    return Launch(
+        project="sample", coordinated=True, developers=2, goal="two features", request_id=uuid4()
+    )
 
 
 @pytest.mark.parametrize("resolve", [False, True])
@@ -223,6 +225,8 @@ def test_restore_uses_only_reviewed_combination_and_keeps_upstream_untouched(tmp
         dict(sha=base),
         dict(verdict="uncertain"),
         dict(peers=[]),
+        dict(peers=check["peers"][:1]),
+        dict(peers=check["peers"][:2]),
         dict(integrated=False),
         dict(state="failed"),
         dict(verdict="reject"),
