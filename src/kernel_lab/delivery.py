@@ -126,6 +126,46 @@ class Delivery:
         repo.git(self.path, "merge-base", "--is-ancestor", base, sha)
         return sha
 
+    def merge_inputs(self, record, selected):
+        """Keep a pending prefix as a real Git ancestor, even if it publishes during review."""
+        ids = [a["id"] for a in selected]
+        directory = self.root / record["id"]
+        parent = latest(record)
+        for row in record["agents"]:
+            if row["role"] != "integration" or row["state"] != "completed" or not row.get("candidate"):
+                continue
+            sources = row["sources"]
+            minimum = len(parent["sources"]) if parent else 0
+            if not minimum < len(sources) < len(ids):
+                continue
+            if sources == ids[: len(sources)] and self.extends_tip(record, row):
+                parent = dict(task=row["id"], sources=sources, sha=row["candidate"]["sha"])
+        inputs = []
+        included = set()
+        if parent:
+            work = directory / parent["task"] / "work"
+            included = set(parent["sources"])
+            # A prefix is useful only if it contains every exact independently accepted source.
+            for a in selected:
+                if a["id"] in included:
+                    repo.git(work, "merge-base", "--is-ancestor", a["candidate"]["sha"], parent["sha"])
+            inputs.append((work, parent["sha"]))
+        inputs.extend(
+            (directory / a["id"] / "work", a["candidate"]["sha"])
+            for a in selected
+            if a["id"] not in included
+        )
+        return inputs
+
+    def check_target(self, record, task):
+        """Reject a stale integration at the tool boundary, before allocating a review."""
+        if not latest(record):
+            return
+        candidate = next((a for a in record["agents"] if a["id"] == task), None)
+        if candidate and candidate["role"] == "integration" and candidate.get("candidate"):
+            if not self.extends_tip(record, candidate):
+                raise ValueError("该版本未继承最新交付，请用全部来源重新整合并独立验收")
+
     def extends_tip(self, record, candidate):
         current = latest(record)
         if not current:

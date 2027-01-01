@@ -477,10 +477,9 @@ class Run:
         current = delivery.latest(self.data)
         if current and current["task"] == task:
             return current
+        self.delivery.check_target(self.data, task)
         sha = await asyncio.to_thread(self.delivery.stage, self.data, task)
         candidate = next(a for a in self.data["agents"] if a["id"] == task)
-        if not self.delivery.extends_tip(self.data, candidate):
-            raise ValueError("新交付必须包含已发布的全部任务并继承其提交，请重新整合并独立验收")
         if self.draining:
             raise ValueError("正在排空，未交付")
         previous = current["sha"] if current else None

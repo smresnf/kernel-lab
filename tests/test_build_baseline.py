@@ -468,3 +468,18 @@ def test_publisher_limits_files_to_build_recipe_and_keeps_required_inputs(config
     config["plan"].pop("files")
     with pytest.raises(FileNotFoundError):
         publisher.profile(config)
+
+
+def test_private_checkout_retains_executable_timestamp_under_strict_umask(source):
+    root, _, _ = source
+    tool = root / "build"
+    tool.write_text("build")
+    tool.chmod(0o755)
+    revision = commit(root)
+    files = {"build": [publisher.sha(b"build"), 0o755, 202]}
+    tool.chmod(0o700)
+    assert git_checkout.source_times(root, files, revision) == 1
+    assert tool.stat().st_mtime == 202
+    assert tool.stat().st_mode & 0o777 == 0o700
+    tool.chmod(0o600)
+    assert git_checkout.source_times(root, files, revision) == 0

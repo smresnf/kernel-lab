@@ -215,13 +215,7 @@ class Coordinator:
                 and r.delivery.extends_tip(r.data, a)
             ):
                 return self.progress.describe(a)
-        # Merge onto the last exact publication BEFORE review. Never re-parent an approved tree.
-        inputs = [(r.directory / current["task"] / "work", current["sha"])] if current else []
-        inputs.extend(
-            (r.directory / a["id"] / "work", a["candidate"]["sha"])
-            for a in selected
-            if not current or a["id"] not in current["sources"]
-        )
+        inputs = await asyncio.to_thread(r.delivery.merge_inputs, r.data, selected)
         self.sequence += 1
         row = r.new("integration", self.sequence)
         row.update(sources=ids, state="running", started=time.time())
@@ -328,6 +322,7 @@ class Coordinator:
             elif kind == "integrate":
                 result = await self.integrate(data["tasks"])
             elif kind == "verify":
+                r.delivery.check_target(r.data, data["task"])
                 result = await self.verify(data["task"], reviewers)
             elif kind in ("publish", "deliver", "finish"):
                 if kind != "finish":

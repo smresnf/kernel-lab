@@ -405,3 +405,63 @@ def test_publish_during_development_and_continue_on_exact_approved_tip(tmp_path,
         assert len([a for a in rows.values() if a.get("candidate_of") == "d3"]) == 1
 
     asyncio.run(run())
+
+
+def test_speculative_integration_preserves_pending_two_task_parent(tmp_path):
+    project = configuration(tmp_path).projects["sample"]
+    root = tmp_path / "runs"
+    store = delivery.Delivery(root, "sample", project)
+    directory = root / "round"
+    base = project.repo
+    selected = []
+    for key in ("a", "b", "c"):
+        work = directory / key / "work"
+        work.parent.mkdir(parents=True)
+        repo.branch(base, work)
+        (work / key).write_text(key)
+        repo.git(work, "add", key)
+        repo.git(work, "commit", "-qm", key)
+        selected.append(dict(id=key, role="dev", candidate=dict(sha=repo.revision(work))))
+    record = dict(
+        id="round",
+        agents=selected.copy(),
+        spec=dict(project="sample", coordinated=True),
+        base=repo.revision(base),
+        publications=[dict(task="a", sources=["a"], sha=selected[0]["candidate"]["sha"])],
+    )
+
+    def assemble(key, sources):
+        folder = directory / key
+        folder.mkdir()
+        inputs = store.merge_inputs(record, sources)
+        candidate = repo.integrate(base, repo.revision(base), inputs, folder)
+        result = dict(
+            id=key,
+            role="integration",
+            state="completed",
+            sources=[s["id"] for s in sources],
+            candidate=candidate,
+        )
+        record["agents"].append(result)
+        return result
+
+    pending = assemble("two", selected[:2])
+    assert not store.approved(record, pending)
+    source = directory / "two/work"
+    assert store.merge_inputs(record, selected)[0] == (source, pending["candidate"]["sha"])
+    assert source not in [
+        p for p, _ in store.merge_inputs(record, [selected[0], selected[2], selected[1]])
+    ]
+    combined = assemble("three", selected)
+    assert not store.approved(record, combined)
+    record["publications"].append(dict(task="two", sources=["a", "b"], sha=pending["candidate"]["sha"]))
+    assert store.extends_tip(record, combined)
+    store.check_target(record, "three")
+    store.check_target(record, "a")
+    stale = dict(combined, id="stale", candidate=selected[-1]["candidate"])
+    repo.branch(directory / "c/work", directory / "stale/work")
+    record["agents"].append(stale)
+    with pytest.raises(ValueError, match="重新整合"):
+        store.check_target(record, "stale")
+    assert repo.git(directory / "three/work", "rev-parse", "HEAD^1") == pending["candidate"]["sha"]
+    assert not store.approved(record, combined)

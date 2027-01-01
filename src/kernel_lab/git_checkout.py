@@ -41,7 +41,8 @@ def source_times(root, files, revision, *, git=None, env=None):
         if not path.is_relative_to(root) or path.resolve() != path or not path.is_file():
             continue
         st = path.stat()
-        if (st.st_mode & 0o111) != (mode & 0o111):
+        # Git tracks the owner execute bit. A restrictive umask can remove group/other bits.
+        if (st.st_mode & 0o100) != (mode & 0o100):
             continue
         os.utime(path, (stamp, stamp), follow_symlinks=False)
         count += 1
