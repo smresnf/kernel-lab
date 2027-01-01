@@ -52,10 +52,14 @@ def source_times(root, files, revision, *, git=None, env=None):
 def workspace_times(work, git, env, volume, revision):
     """Use Git index identities to preserve mtimes only for unchanged regular files."""
     index = subprocess.check_output([*git, "ls-files", "--stage", "-z"], env=env)
+    write_times(work, index, volume, revision, restore=True)
+
+
+def write_times(work, index, volume, revision, *, restore=False):
     record = volume / ".kl-source-times.json"
     if record.is_symlink():
         raise RuntimeError("Invalid workspace metadata")
-    previous = json.loads(record.read_bytes())["files"] if record.exists() else {}
+    previous = json.loads(record.read_bytes())["files"] if restore and record.exists() else {}
     current = {}
     for entry in index.split(b"\0"):
         if not entry.startswith(b"100"):
@@ -92,6 +96,10 @@ def extract(directory, data, dest):
     with archive.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != data["sha256"]:
             raise RuntimeError("Build archive checksum mismatch")
+    # A read-only subPath consumer may have been mounted by kubelet first.
+    # tar must not chmod or set the mtime of this kubelet-owned mount point.
+    if dest.is_symlink() or (dest.exists() and any(dest.iterdir())):
+        raise ValueError("Build destination is not empty")
     if version == 2:
         with archive.open("rb") as stream:
             if not archive.stat().st_size or any(
@@ -101,14 +109,14 @@ def extract(directory, data, dest):
         subprocess.run(
             ["sha256sum", "--strict", "--quiet", "-c", "build.parts"], cwd=directory, check=True
         )
-        dest.mkdir()
+        dest.mkdir(exist_ok=True)
         subprocess.run(
             [
                 "bash",
                 "-eo",
                 "pipefail",
                 "-c",
-                'cut -d " " -f3 build.parts | xargs -r cat -- | tar --no-same-owner --same-permissions -xzf - -C "$1"',
+                'cut -d " " -f3 build.parts | xargs -r cat -- | tar --no-same-owner --no-overwrite-dir --same-permissions -xzf - -C "$1"',
                 "restore",
                 dest.resolve(),
             ],
@@ -116,9 +124,19 @@ def extract(directory, data, dest):
             check=True,
         )
     else:
-        dest.mkdir()
+        dest.mkdir(exist_ok=True)
         subprocess.run(
-            ["tar", "--no-same-owner", "--same-permissions", "-xf", archive, "-C", dest], check=True
+            [
+                "tar",
+                "--no-same-owner",
+                "--no-overwrite-dir",
+                "--same-permissions",
+                "-xf",
+                archive,
+                "-C",
+                dest,
+            ],
+            check=True,
         )
 
 
@@ -228,6 +246,9 @@ def checkout(image, stage, options, revision, baseline=None):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--record-times":
+        write_times(Path("/work"), sys.stdin.buffer.read(), Path("/out"), sys.argv[2])
+        raise SystemExit()
     if sys.argv[1] == "--restore":
         print(
             json.dumps(

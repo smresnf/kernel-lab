@@ -43,7 +43,9 @@ function sandboxIntervals(rows, jobs) {
   function add(actor) {
     const pod = actor.executor;
     if (!pod) return;
-    const interval = {started: pod.created || actor.started, ended: pod.released || actor.ended};
+    const interval = pod.lifetime
+      ? {started: pod.lifetime.created, ended: pod.lifetime.released}
+      : {started: pod.created || actor.started, ended: pod.released || actor.ended};
     if (pod.uid) {
       if (!running.has(pod.uid)) running.set(pod.uid, interval);
     } else local.push(interval);
@@ -495,6 +497,7 @@ function agentDetail(id) {
        ? kv(a.peers ? "受控测试 Pod" : "Kubernetes Pod", mono(a.executor.pod)) +
          (a.executor.node ? kv("Kubernetes 节点", mono(a.executor.node)) : "") +
          kv("Pod UID", mono(a.executor.uid)) +
+         (a.executor.container ? kv("容器", mono(a.executor.container)) + kv("容器 ID", mono(a.executor.container_id)) : "") +
          kv("执行器镜像", mono(a.executor.image)) +
          (a.executor.inputs?.readonly
            ? kv(

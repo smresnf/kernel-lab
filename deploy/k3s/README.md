@@ -82,11 +82,11 @@ release="$conf/${KERNEL_LAB_PROJECT}-cache-$(date +%Y%m%d-%H%M%S).json"
 
 ## 私有工作卷
 
-默认使用 K3s 的 `local-path` 和 `ReadWriteOnce` PVC。设置 `executor.workspace_class = ""` 可停用。K3s 为首次使用的卷选节点，之后按卷的节点亲和性放置 Pod。同节点仍可能有多个挂载者，框架按任务和角色串行交接，等前一个 Pod 删除后再挂载。卷丢失或本地节点不可用时从固定提交重新建立环境。轮次结束或执行服务退出后按归属标签回收。
+默认使用 K3s 的 `local-path` 和 `ReadWriteOnce` PVC。设置 `executor.workspace_class = ""` 可停用。K3s 为首次使用的卷选节点，之后按卷的节点亲和性放置 Pod。启用验收和 Git 镜像缓存的开发任务在一个 Pod 内完成交接。任务 Pod 与旧版按次分配的沙盒不会同时挂载同一个私有卷。详见[工作区寿命](../../README.md#工作区寿命)。轮次结束或执行服务退出后按归属标签回收。
 
-开发卷持有 `/work` 和 `/out`。受控构建卷仅供独立构建 Pod 写入 `/out`。通过运营方提供的 `verifier` 和 `compiler_inputs` 配置 [构建协议](../../README.md#复验时复用哪些内容)，再启用 `pod_check.build_workspace = true`。构建命令接收 `KL_TEST_PHASE=compile`，完成后输出单行 `KL_COMPILER_READY`。只有原生构建工具确认没有重编或重链接时才可额外输出 `KL_BUILD_UNCHANGED`。
+开发卷持有 `/work` 和 `/out`。受控构建卷仅供独立构建容器写入 `/out`。通过运营方提供的 `verifier` 和 `compiler_inputs` 配置 [构建协议](../../README.md#复验时复用哪些内容)，再启用 `pod_check.build_workspace = true`。构建命令接收 `KL_TEST_PHASE=compile`，完成后输出单行 `KL_COMPILER_READY`。只有原生构建工具确认没有重编或重链接时才可额外输出 `KL_BUILD_UNCHANGED`。
 
-下一只受控测试 Pod 只读挂载该卷的 `build` 子目录，路径由 `KL_BUILD_WORKSPACE` 提供。测试报告和测试发现的输出写入这个 Pod 私有的 `/out`。验收 Agent 只读取受控回执和导出的候选产物。没有该变量时，项目脚本仍须能在临时目录独立完成构建和测试。
+受控测试容器只读挂载该卷的 `build` 子目录，路径由 `KL_BUILD_WORKSPACE` 提供。测试报告和测试发现的输出写入该容器私有的 `/out`。验收 Agent 只读取受控回执和导出的候选产物。没有该变量时，项目脚本仍须能在临时目录独立完成构建和测试。
 
 框架不会复制或发布 ccache。项目按需在私有工作卷内设置容量。旧配置中的 `ccache_seed`、`ccache_ref`、`node_ccache`、`build_snapshot` 仅保留读取兼容。旧缓存卷和归档不自动删除。
 
@@ -160,7 +160,9 @@ kubectl -n kube-system rollout status daemonset/kernel-lab-apparmor
 
 ## 并行开发和验收
 
-工作站的 `[executor]` 为开发 Pod 申请 4 核、6144 MiB，`[projects.<ID>.pod_check]` 为验收申请 4 核、10240 MiB。当前三台机器各能同时放下 3 个开发 Pod，开发可以占满 9 个位置。配置中的 `max_agents`、`max_slots` 和 `[pool].capacity` 均为 16，允许多余请求进入 Kubernetes 排队。新 Pod 实验默认启动 2 个开发会话，本轮沙箱总上限默认取 `max_slots`，显式指定的上限仍有效。
+任务 Pod 使用 K3s 1.35 的 Pod 级资源配置。按下述工作站配置，每个任务总计申请 4 核、10240 MiB，返工等待期间继续占用。独立整合和分片仍按各自配置分配。
+
+单独分配沙盒时，工作站的 `[executor]` 为开发 Pod 申请 4 核、6144 MiB，`[projects.<ID>.pod_check]` 为验收申请 4 核、10240 MiB。当前三台机器各能同时放下 3 个开发 Pod，开发可以占满 9 个位置。配置中的 `max_agents`、`max_slots` 和 `[pool].capacity` 均为 16，允许多余请求进入 Kubernetes 排队。新 Pod 实验默认启动 2 个开发会话，本轮沙箱总上限默认取 `max_slots`，显式指定的上限仍有效。
 
 OpenSandbox 1.3.1 传递元数据。K3s 1.35 的[原生准入策略](https://v1-35.docs.kubernetes.io/docs/reference/access-authn-authz/mutating-admission-policy/)只为 OpenSandbox 服务账号在 opensandbox 命名空间新建、标记为 `client=kernel-lab,role=review` 的 BatchSandbox 设置优先级类。开发 Pod 优先级为 0，验收 Pod 为 1000，使用[非抢占式优先级](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-priority-preemption/#non-preempting-priorityclass)。Kubernetes 优先尝试调度验收，不会为它驱逐正在运行的开发 Pod。调度仍受退避、CPU、内存和工作节点约束。使用跨节点镜像卷时，验收等待任一符合条件的节点。仅使用 local-path 时，需要在卷所在节点腾出资源。
 

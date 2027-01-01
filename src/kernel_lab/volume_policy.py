@@ -109,7 +109,7 @@ def policy(projection, developer=False, namespace="opensandbox"):
     )
     patches = [
         f"JSONPatch{{op: 'add', path: '{path}/volumes/-', value: {volume}}}",
-        f"JSONPatch{{op: 'add', path: '{path}/imagePullSecrets', value: variables.secrets + [{{'name': 'kernel-lab-pull'}}]}}",
+        f"JSONPatch{{op: 'add', path: '{path}/imagePullSecrets', value: variables.secrets + [{{'name': '{oci.PULL_SECRET}'}}]}}",
         f"JSONPatch{{op: 'add', path: '{path}/containers/' + string(variables.index) + '/volumeMounts', "
         f"value: {additions} + variables.pod.containers[variables.index].volumeMounts}}",
     ]

@@ -124,18 +124,11 @@ async def develop_in_pod(run, row):
     delta = None
     if row["base"] != run.data["base"]:
         delta = await asyncio.to_thread(repo.delta, parent, run.data["base"], row["base"])
-    token = secrets.token_hex(32)
     event = sessions.pod_events(run, row, directory)
     inputs = run.project.inputs
     settings = settings.development_settings(run.project)
-    async with (
-        run.workspaces.development_inputs(row, run.projection, run.volumes, parent) as (
-            volumes,
-            workspace,
-        ),
-        pods.allocate(settings, run.remaining_seconds, volumes, workspace=workspace) as box,
-    ):
-        run.check_pod(box.info)
+    async with run.workspaces.developer(run, row, parent, settings) as (box, volumes, workspace, token):
+        token = token or secrets.token_hex(32)
         info = row["executor"] = box.info
         if run.projection and run.projection.git_cache:
             row["local_inputs"]["node"] = info["node"]
@@ -153,6 +146,12 @@ async def develop_in_pod(run, row):
             delta=delta,
             project=run.project,
         )
+        if info.get("container"):
+            # Preserve the private draft if the connection drops before submit.
+            # Only collect() can replace it with a candidate tree.
+            workspace.result = dict(
+                pod=info["pod"], node=info["node"], tree=info["tree"], draft=row["base"]
+            )
         if run.draining:
             return
         async with pods.tunnel(settings.executor, info["pod"]) as (url, forward):
@@ -208,7 +207,7 @@ test -z "$(git status --porcelain)" """,
         if mounts := run.project.mount_manifest():
             chosen = await verification.execute(
                 settings.executor,
-                info["pod"],
+                pods.target(info),
                 samples.command(mounts),
                 120,
                 binary_limit=samples.LIMIT,

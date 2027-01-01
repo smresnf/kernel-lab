@@ -171,10 +171,14 @@ def resolve(settings, source, choice, data):
     if choice.seconds and (not check or choice.seconds > check.seconds):
         raise ValueError("验收超时超出配置范围")
     if choice.parallel_review and not (check and check.parallel_review):
-        raise ValueError("当前环境未开放独立验收 Pod")
+        raise ValueError("当前环境未开放独立验收工作区")
     if check:
         check = check.model_copy(
-            update=dict(seconds=choice.seconds or check.seconds, parallel_review=choice.parallel_review)
+            update=dict(
+                seconds=choice.seconds or check.seconds,
+                parallel_review=choice.parallel_review,
+                build_workspace=check.build_workspace and choice.parallel_review,
+            )
         )
     brief = choice.brief
     if choice.acceptance:

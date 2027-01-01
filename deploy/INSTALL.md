@@ -159,7 +159,7 @@ bash install.sh volume --node 10.85.35.4 --share Models --claim project-models \
 
 ### 启用独立 Pod
 
-按[执行器镜像说明](../README.md#独立的开发和验收-pod)准备带有 `codex-exec-server`、Python 3 和项目工具链的非 root 镜像，确保各计算节点都能拉取。首次安装可以直接传入镜像地址。
+按[执行器镜像说明](../README.md#任务-pod-与独立工作区)准备带有 `codex-exec-server`、Python 3 和项目工具链的非 root 镜像，确保各计算节点都能拉取。首次安装可以直接传入镜像地址。
 
 ```bash
 bash install.sh server --wireguard --executor-image registry.example.com/team/kernel-lab-executor:0.177.3

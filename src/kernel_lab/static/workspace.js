@@ -286,6 +286,9 @@ function sandboxPane() {
     rows.at(-1);
   const sel = contextKey(row, actor);
   const env = actor.executor;
+  const life = env?.lifetime;
+  const podState = life && (life.released ? badge("drained", "Pod 已释放")
+    : active(run) ? badge("running", "Pod 驻留") : badge(actor.state));
   const jobs = row.commands.filter((c) => (actor === row ? !c.peer : c.peer === actor.id));
   const isRemote = env || ["shard","probe","control"].includes(actor.role) || jobs.some((j) => ["pool", "pod", "verify"].includes(j.kind));
   const remote = jobs.filter((c) => c.kind === "pool").length;
@@ -298,11 +301,13 @@ function sandboxPane() {
       .join("")}</select></label>
     <div class="environment">
       <div class="line"><b>${isRemote ? (remote && !env ? "本机与 OpenSandbox" : "OpenSandbox") : "本机沙盒"}</b>
-      ${env?.released ? badge("drained", "已释放") : badge(actor.state)}</div>
+      ${podState || (env?.released ? badge("drained", "已释放") : badge(actor.state))}</div>
       ${actor.queued ? kv("等待就绪",dur((env?.created || actor.ended || time()) - actor.queued)) : ""}
       ${env?.created ? kv("运行时间",dur((env.released || actor.ended || time()) - env.created)) : ""}
       ${env?.node ? kv("节点", mono(env.node)) : ""}
       ${env?.pod ? kv("Pod", mono(env.pod)) : ""}
+      ${env?.container ? kv("容器",mono(env.container)) : ""}
+      ${life && env.resources?.limits?.cpu ? kv("Pod 共享 CPU", mono(env.resources.limits.cpu + " 核")) : ""}
       ${env?.image ? kv("镜像", mono(env.image)) : ""}
       ${kv("提交", mono((env?.revision || row.sha || row.base || run.base).slice(0, 12)))}
       ${actor.model ? kv("实际模型", mono([actor.model, actor.effort].filter(Boolean).join(" · "))) : ""}

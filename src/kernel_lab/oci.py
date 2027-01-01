@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from uuid import uuid4
 
+PULL_SECRET = "kernel-lab-pull"
 VOLUME = "kernel-lab-snapshot"
 CHECKOUT = "kernel-lab-checkout"
 BUILD = "oci-build-baseline"

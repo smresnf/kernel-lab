@@ -4,14 +4,14 @@ import asyncio
 import logging
 import re
 from contextlib import asynccontextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
-from . import local_inputs
+from . import baseline, local_inputs, pods, task_pod
 from .oci import ImageInputs
 
-OWNER = "kernel-lab.dev/workspaces"
+OWNER = task_pod.OWNER
 MARKER = ".workspace-owner"
 
 
@@ -48,9 +48,12 @@ async def release(executor, marker: Path):
     if not marker.exists():
         return
     try:
-        owner = marker.read_text()
+        raw = marker.read_text()
+        owner = raw.removeprefix("tasks:")
         if not re.fullmatch("[0-9a-f]{32}", owner):
             raise ValueError("无效的工作卷归属记录")
+        if raw.startswith("tasks:"):
+            await task_pod.remove_group(executor, f"{OWNER}={owner}")
         await local_inputs.kubectl(
             executor, "delete", "pvc", "-l", f"{OWNER}={owner}", "--wait=false", "--ignore-not-found"
         )
@@ -66,9 +69,94 @@ class Round:
         self.owner = uuid4().hex
         self.saved = {}
         self.locks = {}
+        self.tasks = {}
 
     async def close(self):
+        if self.tasks:
+            await asyncio.gather(*(task.stop_renewal() for task in self.tasks.values()))
         await release(self.executor, self.marker)
+        if not self.marker.exists():
+            for task in self.tasks.values():
+                task.released()
+        self.tasks.clear()
+
+    async def finish(self, lane, *, accepted=None):
+        if not (task := self.tasks.get(lane)):
+            return
+        keep = False
+        if accepted:
+            try:
+                keep = await task.preserve_build(accepted)
+            except (RuntimeError, OSError, TimeoutError):
+                logging.getLogger(__name__).exception("无法保留验收构建，整合时重新构建")
+        await task.close(keep_build=keep)
+        del self.tasks[lane]
+        if keep:
+            self.saved["build", lane] = task.build_claim, task.build_prior
+
+    def lock(self, lane):
+        return self.locks.setdefault(("task", lane), asyncio.Lock())
+
+    @asynccontextmanager
+    async def developer(self, run, row, parent, settings):
+        """One task owns the Pod, even when no agent is connected between turns."""
+        pr = run.projection
+        if not (run.spec.reviewers and pr and pr.git_cache and self.executor.workspace_class):
+            async with (
+                self.development_inputs(row, pr, run.volumes, parent) as (volumes, mount),
+                pods.allocate(settings, run.remaining_seconds, volumes, workspace=mount) as box,
+            ):
+                run.check_pod(box.info)
+                yield box, volumes, mount, None
+            return
+        lane = row["lane"]
+        async with self.lock(lane):
+            task = self.tasks.get(lane)
+            if task and not (row.get("resume") and task.dev_prior):
+                # A deliberate restart or redesign never inherits an unrelated working tree.
+                await self.finish(lane)
+                task = None
+            if not task:
+                async with local_inputs.localize(
+                    self.executor,
+                    pr,
+                    run.volumes,
+                    receipt=row,
+                    allow_build=not row.get("port", {}).get("conflicts"),
+                ) as frozen:
+                    task = task_pod.TaskPod(settings, pr, frozen, self.owner)
+                self.marker.write_text("tasks:" + self.owner)
+                self.tasks[lane] = task
+                try:
+                    await task.start(self)
+                    run.check_pod(task.identity)
+                except BaseException:
+                    await self.finish(lane)
+                    raise
+            else:
+                row["local_inputs"] = dict(
+                    image=task.frozen.reference, revision=row["base"], resumed=True
+                )
+            volumes = task.frozen
+            if (
+                volumes.build
+                and row["base"] != volumes.revision
+                and not task.dev_prior
+                and not await asyncio.to_thread(
+                    baseline.incremental,
+                    parent,
+                    volumes.revision,
+                    row["base"],
+                    pr.inputs.baseline.new_sources,
+                )
+            ):
+                volumes = replace(volumes, build=None)
+            try:
+                async with task.development() as (box, mount):
+                    yield box, volumes, mount, task.tokens["developer"]
+            finally:
+                if not task.dev_prior:
+                    await self.finish(lane)
 
     def development(self, row, volumes, *, image=False):
         # Plain checkouts need no helper. The legacy PVC layout has no Git

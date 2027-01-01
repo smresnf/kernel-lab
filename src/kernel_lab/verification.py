@@ -11,7 +11,7 @@ import shutil
 import tempfile
 import time
 import zipfile
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
@@ -26,6 +26,7 @@ from . import (
     review_compiler,
     samples,
     sandbox,
+    task_review,
     timings,
 )
 from .baseline import restore_command
@@ -110,12 +111,23 @@ async def run_checks(
     return dict(result, output="".join(output)[-sandbox.MAX_OUTPUT :], stages=receipts, **evidence)
 
 
-async def build_only(settings, check, volumes, workspace, *, ttl, hashes, on_start, candidate, scope):
+def review_box(settings, ttl, volumes, task, role, workspace=None):
+    if task:
+        if task.revision != volumes.revision:
+            raise RuntimeError("任务容器当前提交不符")
+        return task_review.container(task, role, workspace)
+    options = dict(workspace=workspace) if workspace else {}
+    return pods.allocate(settings, ttl, volumes, role="review", **options)
+
+
+async def build_only(
+    settings, check, volumes, workspace, *, ttl, hashes, on_start, candidate, scope, task=None
+):
     """Only the operator's build phase may write to this lane's private output."""
     executor = settings.executor
     if workspace.prior:
         volumes = replace(volumes, build=None)
-    async with pods.allocate(settings, ttl, volumes, role="review", workspace=workspace) as box:
+    async with review_box(settings, ttl, volumes, task, "builder", workspace) as box:
         info = box.info
         info.update(created=round(time.time(), 3), revision=volumes.revision, baseline=volumes.baseline)
         if on_start:
@@ -126,7 +138,7 @@ async def build_only(settings, check, volumes, workspace, *, ttl, hashes, on_sta
         deadline = time.monotonic() + check.seconds
         result = await run_checks(
             executor,
-            info["pod"],
+            pods.target(info),
             check,
             (("compile", "export KL_TEST_PHASE=compile\n" + check.command),),
             candidate,
@@ -146,7 +158,9 @@ async def build_only(settings, check, volumes, workspace, *, ttl, hashes, on_sta
 async def restore_build(executor, info, volumes):
     if isinstance(volumes, ImageInputs) and volumes.build:
         artifact = volumes.build
-        receipt = await checked(executor, info["pod"], restore_command(artifact, "review"), seconds=180)
+        receipt = await checked(
+            executor, pods.target(info), restore_command(artifact, "review"), seconds=180
+        )
         info["baseline_build"] = dict(reference=artifact.reference, **json.loads(receipt))
 
 
@@ -157,9 +171,19 @@ async def run_live_checks(
     steps = tuple(check.live_checks.items())
     start = time.monotonic()
     fresh = await run_checks(
-        executor, info["pod"], check, steps, candidate, (), ordinary["scope"], None, deadline=deadline
+        executor,
+        pods.target(info),
+        check,
+        steps,
+        candidate,
+        (),
+        ordinary["scope"],
+        None,
+        deadline=deadline,
     )
     fresh.update(seconds=round(time.monotonic() - start, 3), pod=info["pod"], uid=info["uid"])
+    if "container" in info:
+        fresh.update({key: info[key] for key in ("execution", "container", "container_id")})
     data = json.dumps(fresh, ensure_ascii=False).encode()
     if report_dir:
         report_dir.mkdir(parents=True, exist_ok=True)
@@ -223,9 +247,15 @@ def materials(root, project, projection, check, changes, patch, baseline, attach
     return hashes
 
 
-def stage(projection, volumes, check, changes, patch, baseline, attachments, manifest=None):
-    root = projection.root / ("tests-" + uuid4().hex)
-    root.mkdir()
+def stage(
+    projection, volumes, check, changes, patch, baseline, attachments, manifest=None, *, task=None
+):
+    if task:
+        root = task.root
+        task_review.clear(root)
+    else:
+        root = projection.root / ("tests-" + uuid4().hex)
+        root.mkdir()
     hashes = materials(
         root, projection.project, projection, check, changes, patch, baseline, attachments, manifest
     )
@@ -274,9 +304,9 @@ async def temporary_inputs(
 
 
 def exec_args(executor, pod, command):
-    # This is always the verified non-root sandbox container. No local shell.
+    name, container = (pod.pod, pod.container) if isinstance(pod, pods.Target) else (pod, "sandbox")
     return pods.kubectl(
-        executor, "exec", pod, "-c", "sandbox", "--", "bash", "-ec", "cd /work\n" + command
+        executor, "exec", name, "-c", container, "--", "bash", "-ec", "cd /work\n" + command
     )
 
 
@@ -349,7 +379,7 @@ async def archive_timings(box, executor, folder, destination, result, passed=Non
         async with asyncio.timeout(4 if interrupted else 25):
             manifest = await checked(
                 executor,
-                box.info["pod"],
+                pods.target(box.info),
                 rf"find /out -maxdepth 1 -type f -links 1 \( -name 'ctest-*.xml' -o -name 'catch-*.xml' -o -name 'comparison-*.xml'{logs} \) "
                 f"-size -{timings.LIMIT + 1}c -exec sha256sum -- {{}} +",
             )
@@ -373,7 +403,7 @@ async def export_library(box, executor, path, target):
     digest = (
         await checked(
             executor,
-            box.info["pod"],
+            pods.target(box.info),
             f"test -f {source} && test ! -L {source} || exit 1\nsha256sum < {source}",
         )
     ).split()[0]
@@ -391,6 +421,7 @@ class ReviewTeam:
     """A read-only snapshot for one submission. No agent runs in the builder."""
 
     flow = None
+    task = None
 
     def prepare(self, settings, check, volumes, root, revision, baseline, hashes):
         self.revision, self.baseline = revision, baseline
@@ -465,7 +496,11 @@ class ReviewTeam:
 
     @asynccontextmanager
     async def member(self, ttl, on_start, *, live_only=False):
-        async with pods.allocate(self.settings, ttl, self.volumes, role="review") as box:
+        role = "tests" if live_only else "reviewer"
+        if self.task and not live_only:
+            task_review.clear(self.task.peer)
+            shutil.copytree(self.root, self.task.peer, dirs_exist_ok=True, copy_function=os.link)
+        async with review_box(self.settings, ttl, self.volumes, self.task, role) as box:
             info = box.info
             info.update(created=round(time.time(), 3), revision=self.revision, baseline=self.baseline)
             if on_start:
@@ -491,7 +526,7 @@ async def prepare_inputs(executor, info, volumes, check, hashes):
             inputs["/tests/passed-tests.json"] = digest
         if digest := info.get("suite_offers_sha256"):
             inputs["/tests/suite-offers.json"] = digest
-        await checked(executor, info["pod"], validate(info, volumes, check, inputs), seconds=120)
+        await checked(executor, pods.target(info), validate(info, volumes, check, inputs), seconds=120)
     except TimeoutError as exc:
         raise RuntimeError("验收 Pod 读取并校验只读输入超时") from exc
     info.update(readonly=True, input_sha256=hashes, validated=round(time.time(), 3))
@@ -586,6 +621,7 @@ async def run(
     integrated=False,
     snapshot=None,
     workspaces=None,
+    task=None,
     steps=(),
     suite_lanes=(),
     control_cases=(),
@@ -599,13 +635,16 @@ async def run(
         executor.image, executor.cpu, executor.memory_mb = check.image, check.cpu, check.memory_mb
     elif live is None or team or not revision:
         raise ValueError("自主验收需要独立的候选 Pod")
+    if team:
+        team.task = task
     async with AsyncExitStack() as producers, AsyncExitStack() as stack:
         owner = live if team is not None else stack
         if projection:
             root, volumes, hashes = stage(
-                projection, volumes, check, changes, patch, baseline, attachments, manifest
+                projection, volumes, check, changes, patch, baseline, attachments, manifest, task=task
             )
-            owner.callback(shutil.rmtree, root, ignore_errors=True)
+            if not task:
+                owner.callback(shutil.rmtree, root, ignore_errors=True)
             base_sha = projection.revisions["baseline"]
         else:
             project, source, base = snapshot
@@ -672,7 +711,11 @@ async def run(
                 )
                 if added is not None:
                     workspace = await stack.enter_async_context(
-                        workspaces.lease("build", build_lane or candidate, restore=True, added=added)
+                        task_review.build(task, added)
+                        if task
+                        else workspaces.lease(
+                            "build", build_lane or candidate, restore=True, added=added
+                        )
                     )
             if workspace:
                 if team.flow:
@@ -688,11 +731,13 @@ async def run(
                     on_start=on_start,
                     candidate=candidate,
                     scope=scope,
+                    task=task,
                 )
                 if compiled["exit"]:
                     return compiled
                 builder = compiled["executor"]
-                await workspaces.wait_release(builder["pod"])
+                if not task:
+                    await workspaces.wait_release(builder["pod"])
                 builder["released"] = time.time()
                 previous = workspace.prior and workspace.prior["build"]
                 if (
@@ -716,11 +761,12 @@ async def run(
         if team and team.flow:
             team.flow.permit()
         try:
+            role = "reviewer" if task and not check.parallel_review else "tests"
             box = await stack.enter_async_context(
-                pods.allocate(settings, ttl, volumes, role="review", **options)
+                review_box(settings, ttl, volumes, task, role, **options)
             )
             info = box.info
-            pod = info["pod"]
+            pod = pods.target(info)
             info.update(created=round(time.time(), 3), revision=revision)
             if workspace:
                 info["builder"] = builder
@@ -765,7 +811,7 @@ async def run(
             if workspace:
                 result["build_workspace"] = build
                 result["output"] = (compiled["output"] + "\n" + result["output"])[-sandbox.MAX_OUTPUT :]
-                workspace.result = dict(pod=pod, node=info["node"], build=build, added=added)
+                workspace.result = dict(pod=info["pod"], node=info["node"], build=build, added=added)
         finally:
             info["test_ended"] = round(time.time(), 3)
             if check.test_timings and report_dir:
@@ -828,12 +874,18 @@ async def compare_baseline(
     ttl=None,
     on_start=None,
     stopped=None,
+    task=None,
 ):
-    """The candidate's Pod is gone. Use only the original source, verifier and native case names."""
+    """Use only the original source, verifier and native case names."""
     base = projection.revisions["baseline"]
     try:
         volumes = await asyncio.to_thread(projection.verification, projection.base, "baseline")
-        async with local_inputs.localize(settings.executor, projection, volumes) as frozen:
+        context = (
+            nullcontext(await task_review.select(task, "baseline", base))
+            if task
+            else local_inputs.localize(settings.executor, projection, volumes)
+        )
+        async with context as frozen:
 
             async def execute_control():
                 if stopped and stopped():
@@ -848,6 +900,7 @@ async def compare_baseline(
                     report_dir=directory,
                     on_start=on_start,
                     control_cases=cases,
+                    **({"task": task} if task else {}),
                 )
 
             await failure_control.compare(

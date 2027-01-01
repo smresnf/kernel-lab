@@ -87,9 +87,9 @@ function ruleFields(source, values) {
     ${
       review
         ? `<div class="podConfig"><h3>Pod 受控测试</h3>
-      <p class="note">由独立的验收 Pod 执行服务端脚本，使用 ${review.cpu} 核和 ${review.memory_mb / 1024} GiB 内存。${review.suites.length ? "可在运行方式中追加 " + esc(review.suites.join("、")) + " 测试。" : ""}</p>
+      <p class="note">验收环境执行服务端脚本。单独运行时使用 ${review.cpu} 核和 ${review.memory_mb / 1024} GiB 内存。使用任务 Pod 时，开发与验收共用该 Pod 的资源。${review.suites.length ? "可在运行方式中追加 " + esc(review.suites.join("、")) + " 测试。" : ""}</p>
       ${field("seconds", "单次测试超时（秒）", values.seconds || review.seconds, 1, review.seconds)}
-      ${review.parallel ? projectCheck("parallel_review", "on", "独立验收 Pod", "启用后，验收 Agent 在单独的 Pod 中读取受控测试结果。关闭时使用受控测试 Pod。两种方式每次都只派一个验收 Agent。", values.environment === "pod" ? values.parallel_review : source.defaults.parallel_review) : ""}</div>`
+      ${review.parallel ? projectCheck("parallel_review", "on", "独立验收工作区", "启用后，验收 Agent 在自己的容器中读取受控结果。关闭时使用受控测试的工作区。每次只派一个验收 Agent。", values.environment === "pod" ? values.parallel_review : source.defaults.parallel_review) : ""}</div>`
         : ""
     }
     ${!checks ? `<p class="note ${review ? "localConfig" : ""}">当前环境没有固定测试，独立验收 Agent 将根据任务自行验证。</p>` : ""}`;

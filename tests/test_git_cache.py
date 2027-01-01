@@ -443,3 +443,55 @@ def test_two_checkouts_rebuild_only_the_changed_translation_unit(tmp_path):
         assert built.count("cc -c ") == expected
         if index == 1:
             assert "b.c" in built and "a.c" not in built
+
+
+def test_task_pod_private_volumes_and_one_resource_budget(tmp_path, project):
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    from kernel_lab import task_pod
+
+    config, _, _, head = project
+    config.pod_check.parallel_review = True
+    settings = SimpleNamespace(executor=SimpleNamespace(image="dev"), pod_cpu=4, pod_memory_mb=4096)
+    with closing(Projection(config, tmp_path / "round", config.repo, {})) as pr:
+        key, mounts, _ = git_cache.layout(pr, True)
+        image = oci.ImageInputs([], mounts, key, "test@sha256:" + "1" * 64, head)
+        task = task_pod.TaskPod(settings, pr, image, "f" * 32)
+        task.dev_claim, task.build_claim = "dev-pvc", "review-pvc"
+        manifest = task_pod.template(task)
+        assert manifest["spec"]["replicas"] == 1
+        spec = manifest["spec"]["template"]["spec"]
+        assert (
+            spec["resources"]["requests"] == spec["resources"]["limits"] == {"cpu": "4", "memory": "4Gi"}
+        )
+        assert not spec["automountServiceAccountToken"]
+        assert all("resources" not in c for c in spec["containers"])
+        mounts = {c["name"]: {v["mountPath"]: v for v in c["volumeMounts"]} for c in spec["containers"]}
+        assert not mounts["developer"]["/work"]["readOnly"]
+        assert "/tests" not in mounts["developer"]
+        assert not mounts["source"]["/stage"]["readOnly"]
+        assert set(mounts["source"]) == {"/stage", "/base.pack"}
+        assert not mounts["builder"]["/out"]["readOnly"]
+        assert mounts["tests"]["/kl-build"]["readOnly"]
+        assert "/kl-build" not in mounts["reviewer"]
+        for name in ("builder", "tests", "reviewer"):
+            assert mounts[name]["/work"]["readOnly"]
+            assert mounts[name]["/tests"]["readOnly"]
+            assert "development" not in [m["name"] for m in mounts[name].values()]
+        assert task.tokens["developer"] != task.tokens["reviewer"]
+        assert not any(t in json.dumps(manifest) for t in task.tokens.values())
+
+        pod = dict(
+            metadata=dict(ownerReferences=[dict(uid="task", controller=True)]), spec=deepcopy(spec)
+        )
+        task_pod.validate_pod(pod, spec, "task")
+        with pytest.raises(RuntimeError):
+            task_pod.validate_pod(pod, spec, "other")
+        for key, value in (("shareProcessNamespace", True), ("resources", {}), ("hostNetwork", True)):
+            with pytest.raises(RuntimeError):
+                task_pod.validate_pod(dict(pod, spec=dict(spec, **{key: value})), spec, "task")
+        role = next(c for c in pod["spec"]["containers"] if c["name"] == "reviewer")
+        next(m for m in role["volumeMounts"] if m["mountPath"] == "/work")["readOnly"] = False
+        with pytest.raises(RuntimeError):
+            task_pod.validate_pod(pod, spec, "task")

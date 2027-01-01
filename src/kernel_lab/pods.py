@@ -51,6 +51,10 @@ class ForwardLost(RuntimeError):
 
 
 async def run(box, command, *, background=False, seconds=60):
+    if isinstance(getattr(box, "target", None), Target):
+        if background:
+            raise ValueError("任务容器由 Kubernetes 管理后台进程")
+        return await box.run(command, seconds)
     from opensandbox.models.execd import RunCommandOpts
 
     res = await box.commands.run(
@@ -79,6 +83,18 @@ async def install_attachments(box, files):
     await box.files.write_file("/out/.attachments.sha256", manifest.encode(), mode=600)
     await run(box, "cd /out && sha256sum --check --status .attachments.sha256 && rm .attachments.sha256")
     return hashes
+
+
+@dataclass(frozen=True)
+class Target:
+    pod: str
+    container: str
+
+
+def target(info):
+    if info.get("container"):
+        return Target(info["pod"], info["container"])
+    return info["pod"]
 
 
 def kubectl(executor, *args):
@@ -363,6 +379,15 @@ async def prepare(
         volumes = [*volumes.shared, *volumes.mounts]
     if not all(re.fullmatch("[a-f0-9]{40,64}", s) for s in (sha, baseline)):
         raise ValueError("需要固定的 Git 提交")
+    workspace = identity.get("workspace", {})
+    previous = workspace.get("previous")
+    draft = previous and previous.get("draft")
+    if draft and (
+        identity.get("container") != "developer" or previous["pod"] != identity["pod"] or draft != sha
+    ):
+        raise RuntimeError("未提交的现场只能在原任务和原提交上继续")
+    if draft:
+        identity["resumed_draft"] = True
     if delta:
         await box.files.write_file("/tmp/lab-delta.pack", delta, mode=600)
     if not projection:
@@ -378,8 +403,16 @@ async def prepare(
             )
     # Rebuild Git metadata from the controller's pinned objects. Keep source
     # mtimes, ignored files and /out intact so incremental builds stay valid.
-    workspace = identity.get("workspace", {})
-    previous = workspace.get("previous")
+    clean_checkout = (
+        ""
+        if draft
+        else """status=$(git status --porcelain)
+if test -n "$status"; then
+    printf 'Unexpected changes in Pod checkout: %.300s\\n' "$status" >&2
+    exit 1
+fi
+"""
+    )
     reset = ""
     if workspace:
         # Kubelet creates PVC subPath directories as root. Only this Pod's
@@ -414,11 +447,7 @@ git read-tree {sha}
 git config submodule.active .
 {"git update-index --skip-worktree -z --stdin </tmp/lab-lfs" if projection and projection.lfs else ""}
 {"" if previous else "git checkout-index -a"}
-status=$(git status --porcelain)
-if test -n "$status"; then
-    printf 'Unexpected changes in Pod checkout: %.300s\\n' "$status" >&2
-    exit 1
-fi
+{clean_checkout}
 test "$(git rev-parse HEAD)" = {sha}
 uname -n | tee .git/lab-id /out/.lab-id
 """,
@@ -456,14 +485,15 @@ PY""",
     if build and not previous:
         receipt = await run(box, restore_command(build, "developer"), seconds=180)
         identity["baseline_build"] = dict(reference=build.reference, **json.loads(receipt))
-    await run(box, executor_command(token), background=True)
+    if not identity.get("container"):
+        await run(box, executor_command(token), background=True)
     await run(box, WAIT_EXECUTOR)
 
 
-def executor_command(token):
+def executor_command(token, *, port=PORT):
     digest = hashlib.sha256(token.encode()).hexdigest()
     return f"""exec env -i HOME=/home/runner PATH=/usr/local/bin:/usr/bin:/bin SHELL=/bin/bash \
-LANG=C.UTF-8 WORK_OUTPUT=/out codex-exec-server --listen ws://127.0.0.1:{PORT} \
+LANG=C.UTF-8 WORK_OUTPUT=/out codex-exec-server --listen ws://127.0.0.1:{port} \
 --ws-auth capability-token --ws-token-sha256 {digest}"""
 
 

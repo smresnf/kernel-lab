@@ -20,6 +20,7 @@ from . import (
     reviews,
     samples,
     sessions,
+    task_review,
     verification,
 )
 from .inputs import shared_volumes
@@ -41,6 +42,27 @@ class Acceptance:
     async def review(self, row):
         run = self.run
         reviews.validate_request(row.get("reviewers"))
+        lane = row["lane"]
+        if row.get("integrated") or lane not in run.workspaces.tasks:
+            return await self._review(row)
+        async with run.workspaces.lock(lane):
+            await self._review(row)
+            if row.get("verdict") == "pass":
+                await run.workspaces.finish(lane, accepted=row["sha"])
+
+    def task(self, row):
+        if not row.get("integrated"):
+            return self.run.workspaces.tasks.get(row["lane"])
+
+    def identify(self, row, info, roles):
+        task = self.task(row)
+        if task:
+            task.identify(info, roles)
+        else:
+            self.run.check_pod(info)
+
+    async def _review(self, row):
+        run = self.run
         if run.project.pod_development and not run.data["replay"]:
             started = time.monotonic()
             if run.projection and run.projection.fixed_dependencies:
@@ -156,7 +178,7 @@ class Acceptance:
             output = directory / f"p{member['index']}"
             output.mkdir()
         executor = run.lab.settings.executor
-        pod = actor["executor"]["pod"]
+        pod = pods.target(actor["executor"])
         flow = result if isinstance(result, review_flow.Flow) else None
         instruction = (
             agent.prepare_review(run.project, run.spec, row, member)
@@ -173,7 +195,9 @@ class Acceptance:
             run.source / row["candidate_of"] / "work",
             actor=actor,
         )
-        async with verification.reviewer(executor, pod) as (url, forward, token):
+        task = self.task(row)
+        connection = task.reviewer(actor["executor"]) if task else verification.reviewer(executor, pod)
+        async with connection as (url, forward, token):
 
             async def turn(text, *, final):
                 resume = actor.get("thread")
@@ -241,7 +265,7 @@ class Acceptance:
             if isinstance(result, review_flow.Flow):
                 result.register(info)
             else:
-                run.check_pod(info)
+                self.identify(row, info, ("reviewer",))
             member["executor"] = info
             run.save()
 
@@ -349,7 +373,9 @@ class Acceptance:
         is_base = source == run.base
 
         def on_start(info):
-            run.check_pod(info)
+            self.identify(
+                row, info, ("builder", "tests") if check and check.parallel_review else ("reviewer",)
+            )
             if meta is not row:
                 meta["executor"] = info
                 meta["sandbox"] = info["sandbox"]
@@ -365,9 +391,19 @@ class Acceptance:
         else:
             volumes = shared_volumes(run.project)
             inputs["snapshot"] = run.project, source, run.base
-        volumes = await owner.enter_async_context(
-            local_inputs.localize(run.lab.settings.executor, run.projection, volumes, receipt=meta)
-        )
+        task = self.task(row)
+        if task:
+            volumes = await task_review.select(
+                task,
+                "baseline" if is_base else row["id"],
+                run.data["base"] if is_base else row["sha"],
+                meta,
+            )
+            inputs["task"] = task
+        else:
+            volumes = await owner.enter_async_context(
+                local_inputs.localize(run.lab.settings.executor, run.projection, volumes, receipt=meta)
+            )
         if not is_base:
             inputs["changes"] = await asyncio.to_thread(
                 repo.changed_lines, source, run.data["base"], row["sha"]
@@ -437,7 +473,7 @@ class Acceptance:
             item = dict(id="control-0", role="control", index=0, queued=now(), state="waiting")
 
             def capture(info):
-                run.check_pod(info)
+                self.identify(row, info, ("tests",))
                 item.update(state="running", executor=info)
                 row.setdefault("auxiliary", []).append(item)
                 run.save()
@@ -453,6 +489,7 @@ class Acceptance:
                     inputs["origin"],
                     ttl=run.remaining_seconds,
                     on_start=capture,
+                    task=task,
                     stopped=lambda: run.draining or bool(run.data.get("integration")),
                 )
                 item["state"] = "failed" if result["failure_control"].get("error") else "completed"

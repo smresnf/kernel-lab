@@ -57,6 +57,10 @@ def pod_events(run, row, directory, member=None):
                     state="running",
                     sandbox=actor["executor"]["sandbox"],
                 )
+                if "container" in actor["executor"]:
+                    meta.update(
+                        {k: actor["executor"][k] for k in ("container", "container_id", "execution")}
+                    )
                 if member:
                     meta["peer"] = member["id"]
                 active[item["id"]] = meta

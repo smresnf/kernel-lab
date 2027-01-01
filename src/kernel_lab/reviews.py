@@ -18,6 +18,25 @@ def _recorded_count(record, review, *, integrated=False):
     return None
 
 
+def _container(info, role):
+    return (
+        info.get("container") == role and bool(info.get("container_id")) and bool(info.get("execution"))
+    )
+
+
+def _separate(first, second, roles):
+    """A Pod UID alone proves neither execution nor isolation for a resident task."""
+    if first.get("uid") != second.get("uid"):
+        return True
+    return (
+        _container(first, roles[0])
+        and _container(second, roles[1])
+        and first["container_id"] != second["container_id"]
+        and first["execution"] != second["execution"]
+        and all(first.get(k) and first[k] == second.get(k) for k in ("pod", "uid", "sandbox"))
+    )
+
+
 def _controlled(review, scope, record=None, *, ordinary_only=False):
     # Only the candidate command carries the digest distributed to the peers.
     checks = review.get("checks", [])
@@ -28,6 +47,17 @@ def _controlled(review, scope, record=None, *, ordinary_only=False):
         return None
     check, command = checks[0], commands[0]
     info = command.get("executor") or {}
+    if "container" in info and not _container(info, "tests"):
+        return None
+    if "builder" in info and "container" in info:
+        builder = info["builder"]
+        if (
+            builder.get("uid") != info.get("uid")
+            or builder.get("revision") != info.get("revision")
+            or not builder.get("readonly")
+            or not _separate(builder, info, ("builder", "tests"))
+        ):
+            return None
     live = command.get("live_checks")
     # A live failure leaves a completed ordinary receipt. It can supply only
     # those stages to a later attempt, never a passing verdict.
@@ -79,11 +109,29 @@ def _controlled(review, scope, record=None, *, ordinary_only=False):
             or not link.get("key")
             or original.get("check_key") != link["key"]
             or bool(original.get("live_checks")) != bool(live)
-            or (live and live["uid"] == info.get("uid"))
+            or (
+                live
+                and live["uid"] == info.get("uid")
+                and not (
+                    _container(live, "tests")
+                    and _container(info, "tests")
+                    and live["container_id"] == info["container_id"]
+                    and live["execution"] != info["execution"]
+                )
+            )
             or not info.get("uid")
             or any(
                 original["executor"].get(k) != info.get(k)
-                for k in ("uid", "revision", "baseline", "image", "input_sha256")
+                for k in (
+                    "uid",
+                    "revision",
+                    "baseline",
+                    "image",
+                    "input_sha256",
+                    "container",
+                    "container_id",
+                    "execution",
+                )
             )
             or any(
                 original.get(k) != command.get(k)
@@ -106,8 +154,12 @@ def _passed(review, command, count):
     peers = review.get("peers", [])
     if len(peers) != count or review.get("state") != "completed" or review.get("verdict") != "pass":
         return False
+
+    def identity(actor):
+        return tuple(actor.get(k) for k in ("sandbox", "container", "container_id", "execution"))
+
     successful = {
-        (c.get("peer"), c.get("sandbox"))
+        (c.get("peer"), identity(c))
         for c in review["commands"]
         if c.get("kind") == "pod" and c.get("state") == "completed" and c.get("exit") == 0
     }
@@ -118,9 +170,10 @@ def _passed(review, command, count):
             or peer.get("verdict") != "pass"
             or not peer.get("id")
             or not pod.get("sandbox")
-            or (peer["id"], pod["sandbox"]) not in successful
+            or (peer["id"], identity(pod)) not in successful
             or not pod.get("uid")
-            or pod["uid"] == command["executor"].get("uid")
+            or ("container" in pod and not _container(pod, "reviewer"))
+            or not _separate(command["executor"], pod, ("tests", "reviewer"))
             or not pod.get("readonly")
             or pod.get("revision") != review["sha"]
             or pod.get("baseline") != review["base"]
@@ -152,6 +205,15 @@ def accepted(record, dev, review):
     elif review.get("candidate_of") != dev["id"] or review.get("base") != record["base"]:
         return False
     command = _controlled(review, "targeted", record)
+    developer = dev.get("executor") or {}
+    if "container" in developer and command:
+        if not _container(developer, "developer") or not _separate(
+            developer, command["executor"], ("developer", "tests")
+        ):
+            return False
+        for peer in review.get("peers", []):
+            if not _separate(developer, peer.get("executor") or {}, ("developer", "reviewer")):
+                return False
     return bool(command and _passed(review, command, count))
 
 
