@@ -7,6 +7,8 @@ import time
 from contextlib import contextmanager
 from statistics import median
 
+from . import review_findings
+
 
 def rounds(record, records):
     """Only follow explicit continuations, never other runs of the same project."""
@@ -257,8 +259,12 @@ def repair_history(records, lane, *, details=False, measure=None):
     records = list(records)
     roots = design_roots(records)
     goal = roots.get(lane, lane)
-    attempts = tokens = seconds = cached = 0
+    attempts = 0
+    stages = {role: dict(seconds=0, tokens=0, noncached_tokens=0) for role in ("dev", "review")}
     rejected = []
+    timeline = []
+    sizes = []
+    last_paths = None
     for record in reversed(records):
         versions = {}
         # Attribute a full rejection only when this is the sole source.
@@ -297,24 +303,61 @@ def repair_history(records, lane, *, details=False, measure=None):
                 if source:
                     entry["integration"] = row["candidate_of"]
                 rejected.append((record, dev, entry))
+            elapsed = 0
             if row.get("started") and row.get("ended"):
-                seconds += max(0, row["ended"] - row["started"])
+                elapsed = max(0, row["ended"] - row["started"])
             usage = row.get("usage") or {}
-            tokens += usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
-            cached += usage.get("cached_input_tokens", 0)
-    if rejected:
+            tokens = usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
+            cost = dict(
+                seconds=elapsed,
+                tokens=tokens,
+                noncached_tokens=tokens - usage.get("cached_input_tokens", 0),
+            )
+            for key, value in cost.items():
+                stages[row["role"]][key] += value
+            if row["role"] == "dev":
+                paths = (row.get("candidate") or {}).get("files")
+                if paths is not None:
+                    sizes.append(len(paths))
+            if details:
+                item = dict(
+                    role=row["role"],
+                    id=row.get("id"),
+                    run=record.get("id"),
+                    version=row["id"] if row["role"] == "dev" else source or row["candidate_of"],
+                    result=row.get("verdict") or row.get("state"),
+                    **cost,
+                )
+                item["seconds"] = round(elapsed, 1)
+                if row["role"] == "dev" and paths is not None:
+                    current = set(paths)
+                    item["file_count"] = len(current)
+                    if last_paths is not None:
+                        item["new_paths"] = sorted(current - last_paths)[:8]
+                        item["dropped_paths"] = sorted(last_paths - current)[:8]
+                    last_paths = current
+                if row["role"] == "review":
+                    item["observations"] = review_findings.reported(row)
+                    if source:
+                        item["integration"] = row["candidate_of"]
+                timeline.append(item)
+    if rejected or attempts > 1:
         recent = []
         for record, dev, entry in rejected[-(30 if details else 7) :]:
             if measure and dev.get("candidate"):
                 entry["changes"] = measure(record, dev)
             recent.append(entry)
+        totals = {key: sum(s[key] for s in stages.values()) for key in stages["dev"]}
+        for stage in [totals, *stages.values()]:
+            stage["seconds"] = round(stage["seconds"])
         return dict(
             attempts=attempts,
-            tokens=tokens,
-            noncached_tokens=tokens - cached,
-            seconds=round(seconds),
+            **totals,
+            stages=stages,
             rejections=len(rejected),
             recent=recent,
+            file_counts=sizes[-5:],
+            **(dict(timeline=timeline[-60:]) if details else {}),
         )
 
 

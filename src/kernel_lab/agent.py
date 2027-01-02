@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import model_stream, models
+from . import model_stream, models, review_findings
 from .records import now
 from .sandbox import terminate
 
@@ -91,8 +91,9 @@ REVIEW_SCHEMA = {
         "summary": {"type": "string"},
         "reproduction": {"type": "string"},
         "scenarios": {"type": "array", "items": {"type": "string"}},
+        "counterexamples": review_findings.SCHEMA,
     },
-    "required": ["verdict", "summary", "reproduction", "scenarios"],
+    "required": ["verdict", "summary", "reproduction", "scenarios", "counterexamples"],
 }
 
 

@@ -16,6 +16,7 @@ from . import (
     local_inputs,
     pods,
     repo,
+    review_findings,
     review_flow,
     reviews,
     samples,
@@ -291,6 +292,8 @@ class Acceptance:
                         verdict == "pass" and not any(c.get("exit") == 0 for c in commands)
                     ):
                         raise ValueError("缺少该验收人独立执行的命令回执")
+                    if cases := review_findings.collect(report, row, run.history.get(row["lane"], ())):
+                        member["counterexamples"] = cases
                     member.update(
                         state="completed",
                         verdict=verdict,
@@ -578,6 +581,10 @@ class Acceptance:
             answer = json.loads(await sessions.local(run, row, work, row["sha"]))
         if answer.get("verdict") not in ("pass", "reject", "uncertain"):
             raise RuntimeError("验收结论格式不完整")
+        if not team and answer.get("counterexamples"):
+            row["counterexamples"] = review_findings.collect(
+                answer, row, run.history.get(row["lane"], ())
+            )
         row.update(
             answer=answer["summary"], reproduction=answer["reproduction"], assessment=answer["verdict"]
         )

@@ -2,7 +2,7 @@
 
 import time
 
-from . import context, delivery, feedback, reviews
+from . import context, delivery, feedback, review_findings, reviews
 
 
 class Progress:
@@ -61,6 +61,23 @@ class Progress:
         rows = record["agents"] if record else self.lab_run.data["agents"]
         return next((v for v in reversed(rows) if v.get("candidate_of") == a["id"]), None)
 
+    def repair_cost(self, task):
+        if task["role"] != "dev":
+            return {}
+        r = self.lab_run
+        history = feedback.repair_history(feedback.rounds(r.data, r.lab.records), task["lane"])
+        if not history:
+            return {}
+        return {
+            "repair": {
+                "attempts": history["attempts"],
+                "rejections": history["rejections"],
+                "noncached_tokens": history["noncached_tokens"],
+                "seconds": {role: costs["seconds"] for role, costs in history["stages"].items()},
+                "file_counts": history["file_counts"],
+            }
+        }
+
     def brief(self, a, record=None):
         v = self.review(a, record)
         data = {
@@ -89,10 +106,13 @@ class Progress:
                 data[field] = data[field][:200]
         if a["role"] == "dev":
             data["attempt"] = a["attempt"]
+            data.update(self.repair_cost(a))
         if candidate := a.get("candidate"):
             data["sha"] = candidate["sha"]
         if v:
             data["review"] = {k: v[k] for k in ("id", "state", "verdict", "reviewers") if k in v}
+            if counts := review_findings.summary(v):
+                data["review"]["observations"] = counts
             if v.get("verdict") in ("reject", "uncertain") or v.get("error"):
                 data["review"]["summary"] = (v.get("error") or v.get("answer", ""))[:200]
             if v.get("verdict") == "pass" and a["role"] == "dev":
@@ -131,6 +151,8 @@ class Progress:
             data["review"].update(
                 {k: v.get(k) for k in ("sha", "error", "checks", "answer", "reproduction")}
             )
+            if observations := review_findings.reported(v):
+                data["review"]["counterexamples"] = observations
             if v.get("peers") and not v.get("controlled_failure"):
                 data["review"]["peers"] = feedback.peer_reports(v, details=True)
         if data.get("integration_rejections"):
@@ -210,6 +232,7 @@ class Progress:
         for lane in lanes:
             task = latest[lane]
             result = self.review(task) or task
+            observations = review_findings.summary(result)
             finished.append(
                 dict(
                     task=task["id"],
@@ -217,6 +240,8 @@ class Progress:
                     state=result["state"],
                     verdict=result.get("verdict"),
                     error=(result.get("error") or "")[:240],
+                    **self.repair_cost(task),
+                    **(dict(observations=observations) if observations else {}),
                 )
             )
         return dict(
