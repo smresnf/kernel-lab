@@ -18,6 +18,7 @@ from kernel_lab import (
     local_inputs,
     pods,
     repo,
+    review_compiler,
     reviews,
     task_pod,
     task_review,
@@ -322,14 +323,14 @@ def test_failed_build_and_removed_additions_invalidate_resident_workspace():
     task = SimpleNamespace(build_claim="build", build_prior=None, identity=dict(pod="task"))
 
     async def run():
-        async with task_review.build(task, ["new"]) as first:
+        async with task_review.build(task, review_compiler.Additions(("new",), ())) as first:
             assert not first.prior
             first.result = dict(added=["new"], pod="task")
-        async with task_review.build(task, ["new"]) as second:
+        async with task_review.build(task, review_compiler.Additions(("new",), ())) as second:
             assert second.prior == first.result
         assert task.build_prior is None
         task.build_prior = first.result
-        async with task_review.build(task, []) as third:
+        async with task_review.build(task, review_compiler.Additions((), ())) as third:
             assert third.prior is None
 
     asyncio.run(run())
@@ -426,13 +427,13 @@ def test_cross_pod_build_aligns_times_once_and_rejects_missing_input(task, monke
 
     async def run():
         task.build_prior = previous
-        async with task_review.build(task, []) as fresh:
+        async with task_review.build(task, review_compiler.Additions((), ())) as fresh:
             assert not fresh.prior and not aligned
         task.build_prior = previous
-        async with task_review.build(task, ["new.cpp"]) as first:
+        async with task_review.build(task, review_compiler.Additions(("new.cpp",), ())) as first:
             assert first.claim == "build" and first.prior is previous
             first.result = dict(pod="new", build=dict(revision="def"), added=["new.cpp"])
-        async with task_review.build(task, ["new.cpp"]) as second:
+        async with task_review.build(task, review_compiler.Additions(("new.cpp",), ())) as second:
             assert second.prior is first.result
         assert aligned == ["abc"]
 

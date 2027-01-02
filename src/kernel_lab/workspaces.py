@@ -349,7 +349,7 @@ class Round:
                 scope[0] == "build" and origin.get("claim") != name
             ):
                 return None
-        if added is not None and not set(prior["added"]).issubset(added):
+        if added is not None and not added.reusable(prior):
             return None
         if not await self.available(name, prior):
             return None

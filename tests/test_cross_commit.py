@@ -336,3 +336,54 @@ def test_baseline_control_preserves_the_failed_candidate_before_idle_release(
         assert not await task.preserve_build(BASE)
 
     asyncio.run(run())
+
+
+def test_unseen_dependency_rechecks_includes_and_keeps_the_new_producer(tmp_path, monkeypatch):
+    plan = review_compiler.Additions(("inc/new.h",), ("inc/new.h",))
+    task = SimpleNamespace(
+        identity={"pod": "same"}, build_claim="claim", build_prior=dict(added=[], pod="same")
+    )
+    seed = oci.BuildArtifact(IMAGE, BASE, "profile")
+    volume = oci.ImageInputs([], [], "layout", IMAGE, "next", baseline=BASE, build=seed)
+    check = config(tmp_path)
+    commands = []
+
+    @asynccontextmanager
+    async def box(settings, ttl, volumes, task, role, workspace):
+        assert volumes.build is None
+        yield SimpleNamespace(info=dict(pod="same", workspace=dict(resumed=bool(workspace.prior))))
+
+    async def execute(executor, pod, command, remaining):
+        commands.append(command)
+        return dict(exit=0, output="KL_COMPILER_READY\n")
+
+    monkeypatch.setattr(verification, "review_box", box)
+    monkeypatch.setattr(verification, "prepare_inputs", AsyncMock())
+    monkeypatch.setattr(verification, "execute", execute)
+
+    async def run():
+        async with task_review.build(task, plan) as mount:
+            assert mount.prior is None
+            result, _ = await verification.build_only(
+                SimpleNamespace(executor=None),
+                check,
+                volume,
+                mount,
+                ttl=1,
+                hashes={},
+                on_start=None,
+                candidate="d1",
+                scope="targeted",
+                task=task,
+                additions=plan,
+            )
+            assert result["executor"]["workspace"]["dependency_inputs"] == ["inc/new.h"]
+            assert "export CCACHE_NODIRECT=1" in commands[0]
+            mount.result = dict(added=list(plan.paths), pod="same", build=dict(revision="next"))
+        async with task_review.build(task, plan) as next_mount:
+            assert next_mount.prior["build"]["revision"] == "next"
+            next_mount.result = next_mount.prior
+        async with task_review.build(task, review_compiler.Additions((), ())) as removed:
+            assert removed.prior is None
+
+    asyncio.run(run())

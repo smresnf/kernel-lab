@@ -142,7 +142,7 @@ def test_only_declared_plain_compilation_inputs_can_contribute(tmp_path):
     path.write_text("modified")
     safe = commit()
     allow = [r"[a-z]+\.c"]
-    assert review_compiler.changes(tmp_path, start, safe, allow) == []
+    assert review_compiler.changes(tmp_path, start, safe, allow) == review_compiler.Additions((), ())
     assert review_compiler.changes(tmp_path, start, start, allow) is None
     assert list(review_probes.tree(tmp_path, safe)) == [b"ordinary.c"]
     path.chmod(0o755)
@@ -282,7 +282,7 @@ def test_failed_shard_must_match_its_own_xml():
     assert failure_control.selection(result) == (("tests.math", "bad"),)
 
 
-def test_new_translation_unit_is_allowed_but_shadow_header_is_not(tmp_path):
+def test_header_addition_requires_a_new_dependency_graph_only_once(tmp_path):
     repo.git(tmp_path, "init", "-qb", "main")
 
     def commit():
@@ -294,6 +294,16 @@ def test_new_translation_unit_is_allowed_but_shadow_header_is_not(tmp_path):
     base = commit()
     rules = [r".+\.[ch]"]
     (tmp_path / "b.c").write_text("int other() {}")
-    assert review_compiler.changes(tmp_path, base, commit(), rules, [".c"]) == ["b.c"]
+    first = review_compiler.changes(tmp_path, base, commit(), rules, [".c"])
+    assert first.paths == ("b.c",) and first.reusable({"added": []})
     (tmp_path / "stdio.h").write_text("/* shadows a system header */")
-    assert review_compiler.changes(tmp_path, base, commit(), rules, [".c"]) is None
+    second = review_compiler.changes(tmp_path, base, commit(), rules, [".c"])
+    assert second.required == ("stdio.h",)
+    assert not second.reusable({"added": first.paths})
+    (tmp_path / "a.c").write_text("int main() {return 1;}")
+    third = review_compiler.changes(tmp_path, base, commit(), rules, [".c"])
+    assert third.reusable({"added": second.paths})
+    assert not first.reusable({"added": third.paths})
+    (tmp_path / "stdio.h").rename(tmp_path / "stdlib.h")
+    fourth = review_compiler.changes(tmp_path, base, commit(), rules, [".c"])
+    assert not fourth.reusable({"added": third.paths})

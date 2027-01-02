@@ -138,7 +138,7 @@ async def build(task, added):
     from .workspaces import Mount
 
     prior = task.build_prior
-    if prior and not set(prior["added"]).issubset(added):
+    if prior and not added.reusable(prior):
         prior = None
     task.build_prior = None
     if prior and prior["pod"] != task.identity["pod"]:

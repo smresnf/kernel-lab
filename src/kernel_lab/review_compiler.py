@@ -2,17 +2,28 @@
 
 import os
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import repo
 
 
-def eligible(projection, check, volumes, label):
-    """Return added sources, or None for a fresh disposable build.
+@dataclass(frozen=True)
+class Additions:
+    """Added compiler inputs relative to the pinned base, in Git order."""
 
-    Always diff against the pinned base, even for sibling commits. A removed
-    addition must also invalidate an existing workspace (checked by its lease).
-    """
+    paths: tuple[str, ...]
+    # These can shadow a previously resolved input or change a feature probe.
+    # A producer must already have seen them to reuse its dependency graph.
+    required: tuple[str, ...]
+
+    def reusable(self, prior):
+        previous = set(prior["added"])
+        return previous.issubset(self.paths) and previous.issuperset(self.required)
+
+
+def eligible(projection, check, volumes, label):
+    """Authorize the whole patch against the pinned base, even on a warm volume."""
     base, head = volumes.baseline, volumes.revision
     if not base or projection.revisions.get(label) != head or projection.revisions["baseline"] != base:
         return None
@@ -49,7 +60,7 @@ def changes(work, base, head, allowed, new_sources=()):
         ):
             return None
         if kind == b"A":
-            if Path(name).suffix not in new_sources:
-                return None
             added.append(name)
-    return added if fields else None
+    if not fields:
+        return None
+    return Additions(tuple(added), tuple(p for p in added if Path(p).suffix not in new_sources))

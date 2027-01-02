@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from kernel_lab import git_checkout, local_inputs, oci, pods, task_pod, workspaces
+from kernel_lab.review_compiler import Additions
 
 
 def ready(args, owner):
@@ -47,14 +48,16 @@ def test_round_reuses_only_successfully_released_isolated_workspaces(tmp_path, m
             assert producer.claim != first.claim
             assert producer.volumes("review")[0]["mountPath"] == "/out"
             producer.result = dict(added=["a.c"], pod="producer", node="local")
-        async with owner.lease("build", "d1", restore=True, added=["a.c", "b.c"]) as again:
+        async with owner.lease(
+            "build", "d1", restore=True, added=Additions(("a.c", "b.c"), ())
+        ) as again:
             assert again.claim == producer.claim and not again.volumes("review")[0]["readOnly"]
             with pytest.raises(ValueError):
                 again.volumes("developer")
             reader = workspaces.Mount(again.claim, "tests").volumes("review")[0]
             assert reader["readOnly"] and reader["subPath"] == "build"
             again.result = dict(added=["a.c", "b.c"], pod="reader", node="local")
-        async with owner.lease("build", "d1", restore=True, added=["b.c"]) as fresh:
+        async with owner.lease("build", "d1", restore=True, added=Additions(("b.c",), ())) as fresh:
             assert fresh.claim != producer.claim
             assert calls[-1][0][:3] == ("delete", "pvc", producer.claim)
         await owner.close()

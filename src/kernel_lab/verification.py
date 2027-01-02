@@ -122,15 +122,35 @@ def review_box(settings, ttl, volumes, task, role, workspace=None):
 
 
 async def build_only(
-    settings, check, volumes, workspace, *, ttl, hashes, on_start, candidate, scope, task=None
+    settings,
+    check,
+    volumes,
+    workspace,
+    *,
+    ttl,
+    hashes,
+    on_start,
+    candidate,
+    scope,
+    task=None,
+    additions=None,
 ):
     """Only the operator's build phase may write to this lane's private output."""
     executor = settings.executor
+    command = "export KL_TEST_PHASE=compile\n"
     if workspace.prior:
         volumes = replace(volumes, build=None)
+    if additions and additions.required:
+        # An old direct-mode entry cannot know about newly visible headers.
+        # Let the real preprocessor resolve includes, including on subsequent edits.
+        command += "export CCACHE_NODIRECT=1\n"
+        if volumes.build and volumes.build.revision != volumes.revision:
+            volumes = replace(volumes, build=None)
     async with review_box(settings, ttl, volumes, task, "builder", workspace) as box:
         info = box.info
         info.update(created=round(time.time(), 3), revision=volumes.revision, baseline=volumes.baseline)
+        if additions and additions.required:
+            info["workspace"]["dependency_inputs"] = list(additions.required)
         if on_start:
             on_start(info)
         await prepare_inputs(executor, info, volumes, check, hashes)
@@ -141,7 +161,7 @@ async def build_only(
             executor,
             pods.target(info),
             check,
-            (("compile", "export KL_TEST_PHASE=compile\n" + check.command),),
+            (("compile", command + check.command),),
             candidate,
             (),
             scope,
@@ -748,6 +768,7 @@ async def run(
                     check,
                     volumes,
                     workspace,
+                    additions=added,
                     ttl=ttl,
                     hashes=hashes,
                     on_start=on_start,
@@ -833,7 +854,9 @@ async def run(
             if workspace:
                 result["build_workspace"] = build
                 result["output"] = (compiled["output"] + "\n" + result["output"])[-sandbox.MAX_OUTPUT :]
-                workspace.result = dict(pod=info["pod"], node=info["node"], build=build, added=added)
+                workspace.result = dict(
+                    pod=info["pod"], node=info["node"], build=build, added=list(added.paths)
+                )
         finally:
             info["test_ended"] = round(time.time(), 3)
             if check.test_timings and report_dir:
