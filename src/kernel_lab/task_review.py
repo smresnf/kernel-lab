@@ -101,6 +101,10 @@ async def select(task, label, revision, receipt=None):
     if task.revision != revision:
         if revision != base:
             delta = await asyncio.to_thread(repo.delta, source, base, revision)
+        elif task.build_prior:
+            # A baseline control uses the tests container, never the build
+            # volume. Record the candidate's file times before changing /work.
+            await task.preserve_build(task.revision)
         tree = (await asyncio.to_thread(repo.git, source, "rev-parse", revision + "^{tree}")).strip()
         # If transport fails, a retry must explicitly re-select even the old revision.
         task.revision = None

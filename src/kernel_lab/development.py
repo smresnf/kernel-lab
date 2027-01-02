@@ -59,6 +59,9 @@ async def submit(run, row, dev=None, review=None, *, previous=None, redesign=Non
     if row["state"] != "completed" or not row.get("candidate"):
         if row["state"] == "failed" or row.get("redispatchable"):
             await run.workspaces.park(row["lane"])
+        else:
+            # An empty or interrupted turn has no review to start the idle timer.
+            run.workspaces.standby(row["lane"], row["base"])
         return row, None
     reviewers = row.get("reviewers")
     if reviewers == 0:
@@ -157,7 +160,11 @@ async def develop_in_pod(run, row):
             # Preserve the private draft if the connection drops before submit.
             # Only collect() can replace it with a candidate tree.
             workspace.result = dict(
-                pod=info["pod"], node=info["node"], tree=info["tree"], draft=row["base"]
+                pod=info["pod"],
+                node=info["node"],
+                tree=info["tree"],
+                draft=row["base"],
+                claim=workspace.claim,
             )
         if run.draining:
             return

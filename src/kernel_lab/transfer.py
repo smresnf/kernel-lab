@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+from functools import cache
 
 
 class Interrupted(RuntimeError):
@@ -12,6 +13,18 @@ class Incomplete(ValueError):
     """A read did not match its producer's manifest."""
 
 
+@cache
+def read_errors():
+    errors = (Interrupted, Incomplete, ConnectionError, TimeoutError)
+    # The SDK is optional. Its filesystem adapter wraps httpx transport errors
+    # in its own exception hierarchy, including short HTTP response bodies.
+    try:
+        from opensandbox.exceptions.sandbox import SandboxConnectionException, SandboxTimeoutException
+    except ModuleNotFoundError:
+        return errors
+    return (*errors, SandboxConnectionException, SandboxTimeoutException)
+
+
 async def retry_read(receipt, label, operation, *args):
     async with asyncio.timeout(120):
         for attempt in range(3):
@@ -20,7 +33,7 @@ async def retry_read(receipt, label, operation, *args):
                 await asyncio.sleep(0.25 * attempt)
             try:
                 return await operation(*args)
-            except (Interrupted, Incomplete, ConnectionError, TimeoutError):
+            except read_errors():
                 if attempt == 2:
                     raise
 

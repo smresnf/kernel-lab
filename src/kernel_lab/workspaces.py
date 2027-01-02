@@ -125,7 +125,7 @@ class Round:
                 keep = await task.preserve_build(revision)
             except (RuntimeError, OSError, TimeoutError):
                 logging.getLogger(__name__).exception("无法保留验收构建，下次重新构建")
-        keep_dev = bool(parked and task.dev_prior and not task.dev_prior.get("draft"))
+        keep_dev = bool(parked and task.dev_prior and task.dev_prior.get("draft", parked) == parked)
         if keep_dev and task.published_revision != parked:
             task.published_revision = None
         try:
@@ -159,9 +159,8 @@ class Round:
         ) as frozen:
             task = task_pod.TaskPod(settings, run.projection, frozen, self.owner)
         self.marker.write_text("tasks:" + self.owner)
-        self.tasks[lane] = task
+        dev = build = None
         try:
-            dev = build = None
             if resume:
                 dev = await self.take("dev", lane, resume)
                 if run.projection.project.pod_check.build_workspace:
@@ -173,10 +172,19 @@ class Round:
                     build = await self.take("build", lane, resume, node=node)
             await task.start(self, dev=dev, build=build)
             run.check_pod(task.identity)
-            return task
         except BaseException:
-            await self.finish(lane)
+            # No developer or builder has run. Only this attempt's fresh volumes
+            # are disposable. Never offer a claim if Pod deletion is unconfirmed.
+            await task.close(keep_dev=bool(dev), keep_build=bool(build))
+            for mount in (dev, build):
+                if mount:
+                    scope = mount.kind, lane
+                    async with self.locks.setdefault(scope, asyncio.Lock()):
+                        # A concurrent integration may have produced a newer build.
+                        self.saved.setdefault(scope, (mount.claim, mount.prior))
             raise
+        self.tasks[lane] = task
+        return task
 
     @asynccontextmanager
     async def review(self, run, row):
@@ -188,16 +196,16 @@ class Round:
             return
         async with self.lock(lane):
             self.wake(lane)
+            revision = row.get("sha") or run.candidate(row["candidate_of"])["candidate"]["sha"]
             if lane not in self.tasks:
                 # A deferred check or recheck can outlive the original Pod.
-                revision = run.candidate(row["candidate_of"])["candidate"]["sha"]
                 settings = run.lab.settings.development_settings(run.project)
                 await self.start_task(run, row, settings, revision)
             try:
                 yield
             finally:
                 if row.get("verdict") != "pass":
-                    self.standby(lane, row.get("sha"))
+                    self.standby(lane, revision)
             if row.get("verdict") == "pass":
                 await self.finish(lane, accepted=row["sha"])
 

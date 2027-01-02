@@ -2,7 +2,9 @@
 
 import asyncio
 import hashlib
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -10,10 +12,16 @@ from kernel_lab import (
     check_cache,
     failure_control,
     feedback,
+    git_cache,
+    local_inputs,
     oci,
+    repo,
     review_compiler,
+    task_pod,
+    task_review,
     timings,
     verification,
+    workspaces,
 )
 from kernel_lab.config import PodCheck
 
@@ -253,3 +261,78 @@ def test_baseline_recheck_omits_candidate_inputs_and_preserves_rejection(tmp_pat
     assert result["exit"] == 101 and result["output"] == "original"
     asyncio.run(execute(True))
     assert len(seen) == 1 and "排空" in result["failure_control"]["error"]
+
+
+@pytest.mark.parametrize("control_failed", [False, True])
+def test_baseline_control_preserves_the_failed_candidate_before_idle_release(
+    tmp_path, monkeypatch, control_failed
+):
+    owner = workspaces.Round(None, tmp_path)
+    projection = SimpleNamespace(
+        root=tmp_path,
+        base=tmp_path,
+        roots={},
+        snapshot_roots={"baseline": {}},
+        revisions={"baseline": BASE},
+        sources={"baseline": tmp_path},
+        verification=lambda *args: [],
+        results=check_cache.Results(tmp_path),
+    )
+    sha = "b" * 40
+    settings = SimpleNamespace(executor=None)
+    task = task_pod.TaskPod(
+        settings, projection, oci.ImageInputs([], [], "layout", IMAGE, BASE), owner.owner
+    )
+    task.root.mkdir()
+    task.published.mkdir()
+    task.identity = dict(pod="p", lifetime={})
+    task.revision = sha
+    task.dev_claim, task.build_claim = "private", "build"
+    task.dev_prior = dict(pod="p", node="n", tree="candidate")
+    task.build_prior = dict(pod="p", node="n", added=[], build=dict(claim="build", revision=sha))
+    owner.tasks["d1"] = task
+    result = dict(exit=101, executor=dict(revision=sha))
+    task_review.publish(task, result)
+    events = []
+
+    @asynccontextmanager
+    async def use(role):
+        async def command(cmd, **kw):
+            if role == "builder":
+                assert task.revision == sha and kw["data"] == b"candidate index"
+                events.append("save")
+            elif "ls-files" in cmd:
+                return b"candidate index"
+            else:
+                events.append("checkout")
+
+        yield SimpleNamespace(command=command)
+
+    async def replay(*args, **kwargs):
+        assert task.revision == BASE and kwargs["revision"] == BASE
+        events.append("control")
+        if control_failed:
+            raise TimeoutError("control failed")
+        return receipt()
+
+    monkeypatch.setattr(task, "use", use)
+    monkeypatch.setattr(repo, "git", lambda *args: "c" * 40)
+    monkeypatch.setattr(git_cache, "layout", lambda *args: ("layout", [], {}))
+    monkeypatch.setattr(verification, "run", replay)
+    monkeypatch.setattr(task_pod, "remove_group", AsyncMock())
+    monkeypatch.setattr(local_inputs, "remove", AsyncMock())
+
+    async def run():
+        async with owner.review(None, dict(lane="d1", sha=sha, verdict="reject")):
+            await verification.compare_baseline(
+                settings, config(tmp_path), projection, result, CASES, tmp_path, {}, task=task
+            )
+        await owner.park("d1", sha)
+        assert events == ["save", "checkout", "control"]
+        assert result["exit"] == 101 and bool(result["failure_control"].get("error")) == control_failed
+        assert owner.saved["build", "d1"][1]["build"]["revision"] == sha
+        assert (tmp_path / "private-results/failure.json").is_file()
+        assert not (tmp_path / "private-results/results.json").exists()
+        assert not await task.preserve_build(BASE)
+
+    asyncio.run(run())

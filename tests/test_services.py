@@ -482,7 +482,17 @@ def test_each_required_check_has_a_real_exit_even_if_a_suite_exits(monkeypatch, 
     assert "lane=d1" in result["output"] and "lane=d4" in result["output"]
 
 
-@pytest.mark.parametrize("fault", ["partial", "transport", "corrupt", "cancel"])
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "partial",
+        "transport",
+        "corrupt",
+        "cancel",
+        "SandboxConnectionException",
+        "SandboxTimeoutException",
+    ],
+)
 def test_candidate_export_retries_only_the_original_read(tmp_path, monkeypatch, fault):
     data = b"controlled library"
     digest = hashlib.sha256(data).hexdigest()
@@ -499,6 +509,8 @@ def test_candidate_export_retries_only_the_original_read(tmp_path, monkeypatch, 
         if fault == "cancel":
             raise asyncio.CancelledError
         if len(reads) == 1:
+            if fault.startswith("Sandbox"):
+                raise getattr(pytest.importorskip("opensandbox.exceptions.sandbox"), fault)("closed")
             if fault == "transport":
                 raise transfer.Interrupted("remote stream closed")
             return data[:3]

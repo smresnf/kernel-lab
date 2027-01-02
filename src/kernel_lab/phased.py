@@ -8,7 +8,7 @@ import shlex
 import time
 from contextlib import AsyncExitStack
 
-from . import pods, sandbox, timings, verification
+from . import pods, sandbox, timings, transfer, verification
 
 
 def phase(name, command, **env):
@@ -73,7 +73,15 @@ async def shards(team, builder, count, bundle, candidate, deadline, report_dir, 
         if failed and (check.get("timeout") or not team.check.compare_failures):
             return check
         try:
-            data = await verification.read(executor, info["pod"], "/out/partition.xml", timings.LIMIT)
+            data = await transfer.retry_read(
+                step,
+                "/out/partition.xml",
+                verification.read,
+                executor,
+                info["pod"],
+                "/out/partition.xml",
+                timings.LIMIT,
+            )
             if failed:
                 check["failures"] = partition_failures(data, check["output"], index)
         except Exception as exc:

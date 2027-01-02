@@ -1,10 +1,11 @@
 import asyncio
 import os
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
 
-from kernel_lab import git_checkout, local_inputs, oci, pods, workspaces
+from kernel_lab import git_checkout, local_inputs, oci, pods, task_pod, workspaces
 
 
 def ready(args, owner):
@@ -291,3 +292,56 @@ def test_git_times_keep_unchanged_files_and_rebuild_a_revert(tmp_path):
     assert (source / "keep").stat().st_mtime_ns == 999
     assert (source / "revert").stat().st_mtime > 100
     assert (source / "new").stat().st_mtime > 100
+
+
+@pytest.mark.parametrize("fault", ["build_lookup", "policy", "unconfirmed", "fresh_build"])
+def test_failed_resume_preserves_only_released_existing_volumes(tmp_path, monkeypatch, fault):
+    settings = SimpleNamespace(executor=SimpleNamespace(workspace_class="local-path"))
+    owner = workspaces.Round(settings.executor, tmp_path)
+    common = dict(pod="old", node="node")
+    owner.saved["dev", "d1"] = "private", dict(common, revision="abc")
+    if fault != "fresh_build":
+        owner.saved["build", "d1"] = "trusted", dict(common, build=dict(claim="trusted", revision="abc"))
+    original = owner.saved.copy()
+    saved = tmp_path / "private-results"
+    saved.mkdir()
+    (saved / "results.json").write_bytes(b"prior receipt")
+    project = SimpleNamespace(pod_check=SimpleNamespace(build_workspace=True))
+    run = SimpleNamespace(projection=SimpleNamespace(root=tmp_path, project=project), volumes=[])
+    removed = []
+
+    @asynccontextmanager
+    async def localize(*args, **kwargs):
+        yield SimpleNamespace(revision="base")
+
+    async def kubectl(executor, *args, body=None):
+        if fault == "build_lookup" and args[:3] == ("get", "pvc", "trusted"):
+            raise RuntimeError("lookup failed")
+        if args[0] == "create" and body["kind"] == "NetworkPolicy":
+            raise RuntimeError("policy failed")
+        if args[:2] == ("delete", "batchsandbox") and fault == "unconfirmed":
+            raise RuntimeError("cleanup failed")
+        if args[:2] == ("delete", "pvc"):
+            removed.append(args[2])
+        return ready(args, owner)
+
+    monkeypatch.setattr(local_inputs, "localize", localize)
+    monkeypatch.setattr(local_inputs, "kubectl", kubectl)
+    monkeypatch.setattr(
+        task_pod, "template", lambda task: dict(metadata={}, spec=dict(template=dict(spec={})))
+    )
+
+    async def run_check():
+        with pytest.raises(RuntimeError, match="failed"):
+            await owner.start_task(run, {"lane": "d1"}, settings, "abc")
+        assert not owner.tasks
+        assert len(removed) == int(fault == "fresh_build")
+        assert all(name.startswith("kl-build-") for name in removed)
+        if fault == "unconfirmed":
+            assert not owner.saved and owner.marker.exists()
+        else:
+            assert owner.saved == original
+            assert (saved / "results.json").read_bytes() == b"prior receipt"
+            assert (await owner.take("dev", "d1", "abc")).claim == "private"
+
+    asyncio.run(run_check())

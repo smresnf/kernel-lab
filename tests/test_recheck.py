@@ -406,6 +406,45 @@ def test_corruption_forces_real_tests_instead_of_reusing_success(tmp_path, monke
     asyncio.run(test())
 
 
+@pytest.mark.parametrize("stage", ["baseline", "targeted", "full"])
+def test_broken_report_cannot_approve_a_standalone_check(tmp_path, monkeypatch, stage):
+    async def test():
+        run, boxes, review = await simulation(tmp_path, monkeypatch)
+        reads = []
+
+        @asynccontextmanager
+        async def damaged(settings, ttl, volumes, **options):
+            async with boxes.allocate(settings, ttl, volumes, **options) as box:
+                read = box.files.read_bytes
+
+                async def truncated(path, **kwargs):
+                    data = await read(path, **kwargs)
+                    if path.endswith(".xml") and (volumes.revision == volumes.baseline) == (
+                        stage == "baseline"
+                    ):
+                        reads.append(path)
+                        return data[:10]
+                    return data
+
+                box.files.read_bytes = truncated
+                yield box
+
+        monkeypatch.setattr(pods, "allocate", damaged)
+        try:
+            row = await review(11 if stage == "targeted" else 13)
+            assert reads == ["/out/ctest-demo.xml"] * 3
+            assert row["verdict"] == "uncertain" and row["checks"][0]["incomplete"]
+            assert row["commands"][-1]["exit"] == 125
+            assert not row.get("peers") and not run.projection.results.entries
+            assert not reviews.valid_team(run.data, row)
+            assert len(boxes.checks) == (1 if stage == "baseline" else 2)
+        finally:
+            await run.workspaces.close()
+            run.projection.close()
+
+    asyncio.run(test())
+
+
 def test_concurrent_checks_share_only_the_producer(tmp_path, monkeypatch):
     async def test():
         run, boxes, review = await simulation(tmp_path, monkeypatch)
@@ -465,12 +504,33 @@ fi
 )
 
 
-def test_full_combines_real_reports_without_reexecuting_targeted_cases(tmp_path, monkeypatch):
+@pytest.mark.parametrize("broken", [False, True])
+def test_full_combines_real_reports_without_reexecuting_targeted_cases(tmp_path, monkeypatch, broken):
     async def test():
         monkeypatch.setitem(globals(), "COMMAND", PARTIAL)
         run, boxes, review = await simulation(tmp_path, monkeypatch)
         first = await review(11)
+        attempts = []
+
+        @asynccontextmanager
+        async def allocate(*args, **kwargs):
+            async with boxes.allocate(*args, **kwargs) as box:
+                original = box.files.read_bytes
+
+                async def read(path, **kw):
+                    data = await original(path, **kw)
+                    if path == "/out/reused-tests.json":
+                        attempts.append(path)
+                        if broken and len(attempts) == 1:
+                            return data[:3]
+                    return data
+
+                box.files.read_bytes = read
+                yield box
+
+        monkeypatch.setattr(pods, "allocate", allocate)
         full = await review()
+        assert len(attempts) == 1 + int(broken)
         assert full["verdict"] == "pass" and full["reused_review"] == first["id"]
         entry = run.projection.results.entries[check_cache.key(full["sha"], "full")]
         data = json.loads((entry.directory / "results.json").read_bytes())

@@ -310,6 +310,7 @@ class TaskPod:
         self.tokens = {name: secrets.token_hex(32) for name in PORTS}
         self.revision = frozen.revision
         self.dev_prior = self.build_prior = None
+        self._recorded_build = None
         self.renewal = None
         self.identity = None
 
@@ -445,16 +446,16 @@ class TaskPod:
 
     async def preserve_build(self, revision):
         """Keep a trusted build available to the next check, including after a Pod change."""
-        if (
-            not self.build_prior
-            or self.revision != revision
-            or self.build_prior["build"]["revision"] != revision
-        ):
+        if not self.build_prior or self.build_prior["build"]["revision"] != revision:
             return False
-        if self.build_prior["pod"] != self.identity["pod"]:
-            # A result-cache hit skipped the builder. Keep the timestamps of
-            # the actual producer, not the fresh checkout used to read the result.
+        # A diagnostic can switch /work to the baseline while the builder
+        # still owns the candidate. Only the recorded build can survive it.
+        # A reattached volume already has its producer's times. An interrupted
+        # developer or a cache hit may never have run a new builder.
+        if self._recorded_build is self.build_prior or self.build_prior["pod"] != self.identity["pod"]:
             return True
+        if self.revision != revision:
+            return False
         async with self.use("source") as source:
             index = await source.command(
                 "GIT_INDEX_FILE=/stage/index git --git-dir=/stage/repo --work-tree=/stage/work ls-files --stage -z"
@@ -473,6 +474,7 @@ class TaskPod:
                 ),
                 data=index,
             )
+        self._recorded_build = self.build_prior
         return True
 
     async def resume_times(self, revision):
@@ -495,7 +497,9 @@ class TaskPod:
         for name, keep in (("dev_claim", keep_dev), ("build_claim", keep_build)):
             if not keep and (claim := getattr(self, name, None)):
                 await local_inputs.remove(self.executor, "pvc", claim)
-        if keep_dev and self.published_revision and self.published_revision == self.revision:
+        # The owner already matched the receipt to the parked developer commit.
+        # A failed start may still have the baseline in the review container.
+        if keep_dev and self.published_revision:
             self.published.rename(self.projection.root / (self.dev_claim + "-results"))
         for path in self.root, self.published:
             shutil.rmtree(path, ignore_errors=True)

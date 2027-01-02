@@ -382,11 +382,21 @@ async def prepare(
     workspace = identity.get("workspace", {})
     previous = workspace.get("previous")
     draft = previous and previous.get("draft")
-    if draft and (
-        identity.get("container") != "developer" or previous["pod"] != identity["pod"] or draft != sha
-    ):
-        raise RuntimeError("未提交的现场只能在原任务和原提交上继续")
     if draft:
+        # Across Pod changes only a private PVC released by this task can
+        # supply a draft. Also check the original Pod markers and Git tree below.
+        restored = (
+            workspace.get("kind") == "dev"
+            and previous.get("revision") == sha
+            and previous.get("claim")
+            and previous["claim"] == workspace.get("claim")
+        )
+        if (
+            identity.get("container") != "developer"
+            or draft != sha
+            or (previous["pod"] != identity["pod"] and not restored)
+        ):
+            raise RuntimeError("未提交的现场只能在原任务和原提交上继续")
         identity["resumed_draft"] = True
     if delta:
         await box.files.write_file("/tmp/lab-delta.pack", delta, mode=600)

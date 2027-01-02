@@ -588,7 +588,9 @@ def test_cache_hit_cannot_replace_original_build_times(task):
     assert not asyncio.run(task.preserve_build("other"))
 
 
-@pytest.mark.parametrize("action", ["restart", "failed", "defer", "redesign"])
+@pytest.mark.parametrize(
+    "action", ["restart", "failed", "defer", "redesign", "timeout", "interrupted", "empty"]
+)
 def test_developer_outcomes_control_only_their_own_resident_task(monkeypatch, action):
     events = []
 
@@ -597,6 +599,9 @@ def test_developer_outcomes_control_only_their_own_resident_task(monkeypatch, ac
 
     async def run_one(row):
         events.append(("run", row["lane"]))
+        if action in {"empty", "interrupted", "timeout"}:
+            row.update(state="completed" if action == "empty" else action, thread="thread", base="prior")
+            return
         if action in {"failed", "restart"}:
             row.update(
                 state="failed" if action == "failed" else "interrupted",
@@ -623,8 +628,55 @@ def test_developer_outcomes_control_only_their_own_resident_task(monkeypatch, ac
     expected = [("run", "d")]
     if action == "redesign":
         expected.insert(0, ("release", "old", "prior"))
-    expected.append(("release", "d", None) if action in {"failed", "restart"} else ("idle", "d", "new"))
+    if action in {"empty", "interrupted", "timeout"}:
+        expected.append(("idle", "d", "prior"))
+    else:
+        expected.append(
+            ("release", "d", None) if action in {"failed", "restart"} else ("idle", "d", "new")
+        )
     assert events == expected
+
+
+def test_idle_draft_returns_only_to_its_verified_private_claim(task, tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    owner = workspaces.Round(None, tmp_path)
+    sha = "b" * 40
+    task.dev_claim = "private"
+    task.dev_prior = dict(pod="first", node="node", draft=sha, tree="base-tree", claim=task.dev_claim)
+    owner.tasks["d"] = task
+    monkeypatch.setattr(workspaces, "IDLE_SECONDS", 0)
+    monkeypatch.setattr(task_pod, "remove_group", AsyncMock())
+    monkeypatch.setattr(local_inputs, "remove", AsyncMock())
+    monkeypatch.setattr(owner, "available", AsyncMock(return_value=True))
+    monkeypatch.setattr(owner, "wait_release", AsyncMock())
+    monkeypatch.setattr(pods, "run", AsyncMock(side_effect=["next", "base-tree", ""]))
+    pack = tmp_path / "base.pack"
+    pack.write_bytes(b"pack")
+    box = SimpleNamespace(files=SimpleNamespace(write_file=AsyncMock()))
+
+    async def run():
+        owner.standby("d", sha)
+        await owner.idle["d"][1]
+        assert not owner.tasks and not owner.idle
+        assert not await owner.take("dev", "other", sha)
+        assert not await owner.take("dev", "d", "a" * 40)
+        mount = await owner.take("dev", "d", sha)
+        assert mount and mount.claim == "private"
+        for claim in ("wrong", "private"):
+            info = dict(
+                container="developer",
+                pod="next",
+                workspace=dict(kind="dev", claim=claim, previous=mount.prior),
+            )
+            if claim == "wrong":
+                with pytest.raises(RuntimeError, match="未提交"):
+                    await pods.prepare(box, info, sha, pack, "unused")
+            else:
+                await pods.prepare(box, info, sha, pack, "unused")
+                assert info["resumed_draft"] and info["tree"] == "base-tree"
+
+    asyncio.run(run())
 
 
 def test_failed_pod_removal_never_offers_a_busy_claim_or_stopped_executor(tmp_path):

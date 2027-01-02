@@ -130,14 +130,13 @@ async def collect(files, manifest, destination, folder, result, *, passed=None, 
         if offers:
             offers.include(destination, result)
         if count := result.get("reuse_count"):
-            data = await files.read_bytes("/out/reused-tests.json", range_header=f"bytes=0-{available}")
+            path = "/out/reused-tests.json"
+            digests = [line.split("  ", 1)[0] for line in entries if line.endswith("  " + path)]
+            if len(digests) != 1:
+                raise ValueError("缺少唯一的复用用例清单摘要")
+            data = await transfer.verified(files, path, digests[0], available, result)
             selected = json.loads(data)
-            if (
-                not passed
-                or len(data) > available
-                or not isinstance(selected, list)
-                or len(selected) != count
-            ):
+            if not passed or not isinstance(selected, list) or len(selected) != count:
                 raise ValueError("复用用例清单不完整")
             destination.mkdir(parents=True, exist_ok=True)
             passed.include(selected, destination, result)

@@ -379,6 +379,7 @@ async def archive_timings(box, executor, folder, destination, result, passed=Non
     # The Pod disappears on stack exit. Keep completed reports even on cancellation.
     interrupted = "exit" not in result or result.get("timeout")
     logs = " -o -name 'ctest-*.log'" if interrupted else ""
+    reused = " -o -name 'reused-tests.json'" if result.get("reuse_count") else ""
     if interrupted:
         result["timing_error"] = "受控测试中断，仅显示已写出的记录。日志计时不作为验收依据。"
     try:
@@ -389,7 +390,7 @@ async def archive_timings(box, executor, folder, destination, result, passed=Non
                 checked,
                 executor,
                 pods.target(box.info),
-                rf"find /out -maxdepth 1 -type f -links 1 \( -name 'ctest-*.xml' -o -name 'catch-*.xml' -o -name 'comparison-*.xml'{logs} \) "
+                rf"find /out -maxdepth 1 -type f -links 1 \( -name 'ctest-*.xml' -o -name 'catch-*.xml' -o -name 'comparison-*.xml'{logs}{reused} \) "
                 f"-size -{timings.LIMIT + 1}c -exec sha256sum -- {{}} +",
             )
             await timings.collect(
@@ -399,8 +400,10 @@ async def archive_timings(box, executor, folder, destination, result, passed=Non
         result["timing_error"] = (result.get("timing_error", "") + (str(exc) or type(exc).__name__))[
             :300
         ]
-        if (passed or offers or result.get("reuse_count")) and result.get("exit") == 0:
-            result.update(exit=125, error="整体验收的用例证据不完整 " + result["timing_error"])
+    # A required report is part of a successful check, regardless of Pod layout,
+    # review phases or cache use. Preserve the native failure or cancellation.
+    if result.get("timing_error") and result.get("exit") == 0:
+        result.update(exit=125, error="受控测试的用例证据不完整 " + result["timing_error"])
     if "exit" not in result:
         with suppress(OSError):
             destination.mkdir(parents=True, exist_ok=True)
@@ -843,9 +846,6 @@ async def run(
                     passed,
                     offers,
                 )
-        if team and (task or team.flow) and result.get("timing_error") and result.get("exit") == 0:
-            # Never issue a passing receipt to one reader and a failure to the other.
-            result.update(exit=125, error="受控测试的用例证据不完整 " + result["timing_error"])
         result["executor"] = info
         result["scope"] = scope
         if control_cases:
@@ -901,7 +901,7 @@ async def compare_baseline(
     try:
         volumes = await asyncio.to_thread(projection.verification, projection.base, "baseline")
         context = (
-            nullcontext(await task_review.select(task, "baseline", base))
+            nullcontext(task.frozen)
             if task
             else local_inputs.localize(settings.executor, projection, volumes)
         )
@@ -910,11 +910,13 @@ async def compare_baseline(
             async def execute_control():
                 if stopped and stopped():
                     raise RuntimeError("正在排空，跳过基线对照")
+                # An intact cached control needs no change to the candidate checkout.
+                inputs = await task_review.select(task, "baseline", base) if task else frozen
                 return await run(
                     settings,
                     check,
                     projection,
-                    frozen,
+                    inputs,
                     revision=base,
                     ttl=ttl,
                     report_dir=directory,
