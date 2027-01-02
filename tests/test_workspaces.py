@@ -1,4 +1,5 @@
 import asyncio
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -221,3 +222,72 @@ def test_unavailable_local_workspace_starts_clean(tmp_path, monkeypatch, lost):
             assert second.claim != first.claim and not second.prior
 
     asyncio.run(run())
+
+
+def test_repair_can_claim_matching_build_once_with_no_other_writer(tmp_path, monkeypatch):
+    owner = workspaces.Round(SimpleNamespace(workspace_class="local-path"), tmp_path)
+    waits = []
+
+    async def kubectl(_, *args, **kwargs):
+        if args[0] == "wait":
+            waits.append(args)
+        return ready(args, owner)
+
+    monkeypatch.setattr(local_inputs, "kubectl", kubectl)
+
+    async def run():
+        prior = dict(build=dict(claim="saved", revision="old"), added=[], pod="producer", node="n1")
+        owner.saved["build", "d1"] = "saved", prior
+        assert await owner.take("build", "d2", "old") is None
+        assert await owner.take("dev", "d1", "old") is None
+        assert await owner.take("build", "d1", "wrong") is None
+        assert await owner.take("build", "d1", "old", node="n2") is None
+        assert not waits
+        pending = [owner.take("build", "d1", "old") for _ in range(2)]
+        claimed = [v for v in await asyncio.gather(*pending) if v]
+        assert claimed == [workspaces.Mount("saved", "build", prior)]
+        assert waits == [("wait", "--for=delete", "pod/producer", "--timeout=15s")]
+        assert not owner.saved
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("invalid", ["foreign", "lost", "busy"])
+def test_transfer_checks_owner_health_and_previous_pod(tmp_path, monkeypatch, invalid):
+    owner = workspaces.Round(SimpleNamespace(workspace_class="local-path"), tmp_path)
+    prior = dict(build=dict(claim="saved", revision="old"), added=[], pod="producer", node="n1")
+    owner.saved["build", "d1"] = "saved", prior
+
+    async def kubectl(_, *args, **kwargs):
+        if args[0] == "wait":
+            raise RuntimeError("producer still running")
+        answer = ready(args, owner)
+        if args[:2] == ("get", "pvc") and invalid == "foreign":
+            answer["metadata"]["labels"][workspaces.OWNER] = "another"
+        if args[:2] == ("get", "node") and invalid == "lost":
+            return None
+        return answer
+
+    monkeypatch.setattr(local_inputs, "kubectl", kubectl)
+    if invalid == "lost":
+        assert asyncio.run(owner.take("build", "d1", "old")) is None
+    else:
+        with pytest.raises(RuntimeError, match="归属|still running"):
+            asyncio.run(owner.take("build", "d1", "old"))
+    assert owner.saved["build", "d1"] == ("saved", prior)
+
+
+def test_git_times_keep_unchanged_files_and_rebuild_a_revert(tmp_path):
+    source = tmp_path / "work"
+    source.mkdir()
+    for name in ("keep", "revert", "new"):
+        path = source / name
+        path.write_text(name)
+        os.utime(path, (100, 100))
+    # A reverted path can arrive with the old OCI baseline mtime.
+    before = {"keep": ["100644 aa 0", 999], "revert": ["100644 bb 0", 888]}
+    index = b"100644 aa 0\tkeep\x00100644 cc 0\trevert\x00100644 dd 0\tnew\0"
+    git_checkout.align_times(source, index, before)
+    assert (source / "keep").stat().st_mtime_ns == 999
+    assert (source / "revert").stat().st_mtime > 100
+    assert (source / "new").stat().st_mtime > 100

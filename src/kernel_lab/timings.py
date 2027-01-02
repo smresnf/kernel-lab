@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from uuid import uuid4
 
-from . import failure_control
+from . import failure_control, transfer
 
 REPORT = re.compile(r"(ctest|catch|comparison)-([a-zA-Z0-9_.-]{1,140})\.(xml|log)")
 PROGRESS = re.compile(
@@ -104,9 +104,7 @@ async def collect(files, manifest, destination, folder, result, *, passed=None, 
             or any(line.endswith("  " + path[:-4] + ".xml") for line in entries)
         ):
             continue
-        data = await files.read_bytes(path, range_header=f"bytes=0-{available}")
-        if not 0 < len(data) <= available or hashlib.sha256(data).hexdigest() != digest:
-            raise ValueError("测试报告超限或传输不完整")
+        data = await transfer.verified(files, path, digest, available, result)
         available -= len(data)
         destination.mkdir(parents=True, exist_ok=True)
         (destination / name).write_bytes(data)

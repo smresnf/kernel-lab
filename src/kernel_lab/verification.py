@@ -28,6 +28,7 @@ from . import (
     sandbox,
     task_review,
     timings,
+    transfer,
 )
 from .baseline import restore_command
 from .oci import ImageInputs
@@ -322,6 +323,11 @@ async def execute(executor, pod, command, seconds=60, *, binary_limit=0, log_lim
         async with asyncio.timeout(seconds):
             if binary_limit:
                 data, error = await proc.communicate()
+                if (
+                    proc.returncode
+                    and f"command terminated with exit code {proc.returncode}".encode() not in error
+                ):
+                    raise transfer.Interrupted(f"Pod 产物读取连接中断 {error[-300:]!r}")
                 if proc.returncode or len(data) > binary_limit:
                     raise RuntimeError(f"Pod 产物读取失败或超限 {error[-300:]!r}")
                 return data
@@ -336,7 +342,7 @@ async def execute(executor, pod, command, seconds=60, *, binary_limit=0, log_lim
                 )
             code = await proc.wait()
             if code and f"command terminated with exit code {code}" not in error:
-                raise RuntimeError(f"Pod 执行连接中断 {error[-400:]}")
+                raise transfer.Interrupted(f"Pod 执行连接中断 {error[-400:]}")
             if log_limit:
                 return dict(
                     exit=code,
@@ -377,7 +383,10 @@ async def archive_timings(box, executor, folder, destination, result, passed=Non
         result["timing_error"] = "受控测试中断，仅显示已写出的记录。日志计时不作为验收依据。"
     try:
         async with asyncio.timeout(4 if interrupted else 25):
-            manifest = await checked(
+            manifest = await transfer.retry_read(
+                result,
+                "reports",
+                checked,
                 executor,
                 pods.target(box.info),
                 rf"find /out -maxdepth 1 -type f -links 1 \( -name 'ctest-*.xml' -o -name 'catch-*.xml' -o -name 'comparison-*.xml'{logs} \) "
@@ -401,16 +410,20 @@ async def archive_timings(box, executor, folder, destination, result, passed=Non
 async def export_library(box, executor, path, target):
     source = shlex.quote("/out/" + path)
     digest = (
-        await checked(
+        await transfer.retry_read(
+            box.info,
+            "sha256:" + path,
+            checked,
             executor,
             pods.target(box.info),
             f"test -f {source} && test ! -L {source} || exit 1\nsha256sum < {source}",
         )
     ).split()[0]
     limit = 160 * 1024**2
-    data = await box.files.read_bytes("/out/" + path, range_header=f"bytes=0-{limit}")
-    if not 0 < len(data) <= limit or hashlib.sha256(data).hexdigest() != digest:
-        raise RuntimeError("验收库传输校验失败")
+    try:
+        data = await transfer.verified(box.files, "/out/" + path, digest, limit, box.info)
+    except ValueError as exc:
+        raise RuntimeError("验收库传输校验失败") from exc
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(data)
     target.chmod(0o444)

@@ -179,3 +179,22 @@ def test_archive_rejects_bad_transfer_and_untrusted_paths(tmp_path):
     ):
         with pytest.raises(ValueError):
             list(timings.cases(xml, "ctest", "suite"))
+
+
+def test_retry_only_the_interrupted_report_not_the_completed_suite(tmp_path):
+    expected = {"/out/ctest-unit.xml": CTEST, "/out/catch-regression.xml": CATCH}
+    manifest = "\n".join(hashlib.sha256(b).hexdigest() + "  " + n for n, b in expected.items())
+    reads = []
+
+    async def read(path, *, range_header):
+        reads.append(path)
+        if len(reads) == 2:
+            raise ConnectionResetError("connection closed")
+        return expected[path]
+
+    result = dict(exit=0)
+    asyncio.run(timings.collect(SimpleNamespace(read_bytes=read), manifest, tmp_path, None, result))
+    assert reads == [*expected, "/out/catch-regression.xml"]
+    assert result["transfer_retries"] == {"/out/catch-regression.xml": 1}
+    assert len(result["test_timings"]) == 3
+    assert (tmp_path / "catch-regression.xml").read_bytes() == CATCH

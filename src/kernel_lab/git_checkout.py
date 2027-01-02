@@ -60,6 +60,13 @@ def write_times(work, index, volume, revision, *, restore=False):
     if record.is_symlink():
         raise RuntimeError("Invalid workspace metadata")
     previous = json.loads(record.read_bytes())["files"] if restore and record.exists() else {}
+    current = align_times(work, index, previous)
+    # Only a successful builder may release its claim for the next version.
+    record.write_text(json.dumps(dict(revision=revision, files=current)))
+
+
+def align_times(work, index, previous):
+    """Only current Git paths can be touched, never paths supplied by the build volume."""
     current = {}
     for entry in index.split(b"\0"):
         if not entry.startswith(b"100"):
@@ -72,10 +79,13 @@ def write_times(work, index, volume, revision, *, restore=False):
             stamp = prior[1]
             os.utime(path, ns=(stamp, stamp), follow_symlinks=False)
         else:
+            if previous:
+                # A revert to the OCI baseline can have an older timestamp than
+                # the object we are reusing. Make the changed input visible to Ninja.
+                os.utime(path, None, follow_symlinks=False)
             stamp = path.stat().st_mtime_ns
         current[os.fsdecode(name)] = [token, stamp]
-    # Only a successful builder may release its claim for the next version.
-    record.write_text(json.dumps(dict(revision=revision, files=current)))
+    return current
 
 
 def metadata(directory, revision, *, target=None):
@@ -246,6 +256,12 @@ def checkout(image, stage, options, revision, baseline=None):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--resume-times":
+        record = json.loads(Path("/kl-source-times.json").read_bytes())
+        if record["revision"] != sys.argv[2] or not record["files"]:
+            raise RuntimeError("Unexpected workspace revision")
+        align_times(Path("/stage/work"), sys.stdin.buffer.read(), record["files"])
+        raise SystemExit()
     if sys.argv[1] == "--record-times":
         write_times(Path("/work"), sys.stdin.buffer.read(), Path("/out"), sys.argv[2])
         raise SystemExit()

@@ -136,8 +136,10 @@ async def build(task, added):
     prior = task.build_prior
     if prior and not set(prior["added"]).issubset(added):
         prior = None
-    mount = Mount(task.build_claim, "build", prior)
     task.build_prior = None
+    if prior and prior["pod"] != task.identity["pod"]:
+        await task.resume_times(prior["build"]["revision"])
+    mount = Mount(task.build_claim, "build", prior)
     yield mount
     task.build_prior = mount.result
 

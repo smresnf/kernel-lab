@@ -1,6 +1,7 @@
 """Controlled tests and independent review use verified sandboxes, never the host."""
 
 import asyncio
+import hashlib
 import json
 import os
 from contextlib import AsyncExitStack, asynccontextmanager, closing
@@ -10,7 +11,7 @@ from uuid import uuid4
 
 import pytest
 
-from kernel_lab import pods, repo, sandbox, timings, verification
+from kernel_lab import pods, repo, sandbox, timings, transfer, verification
 from kernel_lab.config import PodCheck, Settings
 from kernel_lab.inputs import Projection
 from kernel_lab.sessions import payload_files
@@ -479,3 +480,46 @@ def test_each_required_check_has_a_real_exit_even_if_a_suite_exits(monkeypatch, 
     ]
     assert result["output"].count("build") == 1
     assert "lane=d1" in result["output"] and "lane=d4" in result["output"]
+
+
+@pytest.mark.parametrize("fault", ["partial", "transport", "corrupt", "cancel"])
+def test_candidate_export_retries_only_the_original_read(tmp_path, monkeypatch, fault):
+    data = b"controlled library"
+    digest = hashlib.sha256(data).hexdigest()
+    reads, manifests = [], []
+
+    async def checked(*args, **kwargs):
+        manifests.append(args)
+        return digest + "  -"
+
+    async def read(path, **kw):
+        reads.append(path)
+        if fault == "corrupt":
+            return b"replaced library"
+        if fault == "cancel":
+            raise asyncio.CancelledError
+        if len(reads) == 1:
+            if fault == "transport":
+                raise transfer.Interrupted("remote stream closed")
+            return data[:3]
+        return data
+
+    monkeypatch.setattr(verification, "checked", checked)
+    box = SimpleNamespace(info=dict(pod="task"), files=SimpleNamespace(read_bytes=read))
+    target = tmp_path / "artifact"
+    pending = verification.export_library(box, None, "lib.so", target)
+    if fault == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(pending)
+        assert len(reads) == 1 and not target.exists()
+    elif fault == "corrupt":
+        with pytest.raises(RuntimeError, match="传输校验"):
+            asyncio.run(pending)
+        assert len(reads) == 3 and not target.exists()
+    else:
+        receipt = asyncio.run(pending)
+        assert target.read_bytes() == data
+        assert receipt == dict(sha256=digest, size=len(data))
+        assert reads == ["/out/lib.so"] * 2
+        assert box.info["transfer_retries"] == {"/out/lib.so": 1}
+    assert len(manifests) == 1

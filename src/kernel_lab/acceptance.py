@@ -40,15 +40,9 @@ class Acceptance:
         self.verification = asyncio.Lock()
 
     async def review(self, row):
-        run = self.run
         reviews.validate_request(row.get("reviewers"))
-        lane = row["lane"]
-        if row.get("integrated") or lane not in run.workspaces.tasks:
-            return await self._review(row)
-        async with run.workspaces.lock(lane):
+        async with self.run.workspaces.review(self.run, row):
             await self._review(row)
-            if row.get("verdict") == "pass":
-                await run.workspaces.finish(lane, accepted=row["sha"])
 
     def task(self, row):
         if not row.get("integrated"):

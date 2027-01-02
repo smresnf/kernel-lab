@@ -13,6 +13,8 @@ from .oci import ImageInputs
 
 OWNER = task_pod.OWNER
 MARKER = ".workspace-owner"
+# Keep /tmp for an immediate retry. Pausing only returns compute to K3s.
+IDLE_SECONDS = 120
 
 
 @dataclass
@@ -70,8 +72,13 @@ class Round:
         self.saved = {}
         self.locks = {}
         self.tasks = {}
+        self.idle = {}
 
     async def close(self):
+        # An expiry may already be removing a Pod. Do not race it with group cleanup.
+        for lane in list(self.tasks):
+            async with self.lock(lane):
+                self.wake(lane)
         if self.tasks:
             await asyncio.gather(*(task.stop_renewal() for task in self.tasks.values()))
         await release(self.executor, self.marker)
@@ -80,26 +87,123 @@ class Round:
                 task.released()
         self.tasks.clear()
 
-    async def finish(self, lane, *, accepted=None):
+    def wake(self, lane):
+        pending = self.idle.pop(lane, None)
+        if pending and pending[1] is not asyncio.current_task():
+            pending[1].cancel()
+
+    def standby(self, lane, revision):
+        """An undecided or rejected task is still resumable, even without a running Pod."""
+        self.wake(lane)
+        if lane not in self.tasks:
+            return
+
+        async def expire():
+            await asyncio.sleep(IDLE_SECONDS)
+            await self.park(lane, revision)
+
+        self.idle[lane] = revision, asyncio.create_task(expire())
+
+    async def park(self, lane, revision=None):
+        """Retire this version only. A failed developer without a commit has no resumable checkout."""
+        async with self.lock(lane):
+            pending = self.idle.get(lane)
+            if revision and (not pending or pending[0] != revision):
+                return
+            try:
+                await self.finish(lane, parked=revision)
+            except (OSError, RuntimeError):
+                logging.getLogger(__name__).exception("暂停任务失败，本轮结束时回收 %s", lane)
+
+    async def finish(self, lane, *, accepted=None, parked=None):
+        self.wake(lane)
         if not (task := self.tasks.get(lane)):
             return
         keep = False
-        if accepted:
+        if revision := accepted or parked:
             try:
-                keep = await task.preserve_build(accepted)
+                keep = await task.preserve_build(revision)
             except (RuntimeError, OSError, TimeoutError):
-                logging.getLogger(__name__).exception("无法保留验收构建，整合时重新构建")
-        await task.close(keep_build=keep)
-        del self.tasks[lane]
+                logging.getLogger(__name__).exception("无法保留验收构建，下次重新构建")
+        keep_dev = bool(parked and task.dev_prior and not task.dev_prior.get("draft"))
+        if keep_dev and task.published_revision != parked:
+            task.published_revision = None
+        try:
+            await task.close(keep_build=keep, keep_dev=keep_dev)
+        finally:
+            # close() revokes the executor tokens first. A failed deletion must
+            # never return this Pod or its claims to service. The owner marker remains.
+            del self.tasks[lane]
+        if keep_dev:
+            self.saved["dev", lane] = task.dev_claim, dict(task.dev_prior, revision=parked)
         if keep:
-            self.saved["build", lane] = task.build_claim, task.build_prior
+            scope = "build", lane
+            async with self.locks.setdefault(scope, asyncio.Lock()):
+                old = self.saved.get(scope)
+                self.saved[scope] = task.build_claim, task.build_prior
+                if old and old[0] != task.build_claim:
+                    await self._remove(old[0])
 
     def lock(self, lane):
         return self.locks.setdefault(("task", lane), asyncio.Lock())
 
+    async def start_task(self, run, row, settings, resume):
+        """A new Pod may only attach private claims belonging to this exact lane and revision."""
+        lane = row["lane"]
+        async with local_inputs.localize(
+            self.executor,
+            run.projection,
+            run.volumes,
+            receipt=row,
+            allow_build=not row.get("port", {}).get("conflicts"),
+        ) as frozen:
+            task = task_pod.TaskPod(settings, run.projection, frozen, self.owner)
+        self.marker.write_text("tasks:" + self.owner)
+        self.tasks[lane] = task
+        try:
+            dev = build = None
+            if resume:
+                dev = await self.take("dev", lane, resume)
+                if run.projection.project.pod_check.build_workspace:
+                    node = (
+                        dev.prior["node"]
+                        if dev and self.executor.workspace_class == "local-path"
+                        else None
+                    )
+                    build = await self.take("build", lane, resume, node=node)
+            await task.start(self, dev=dev, build=build)
+            run.check_pod(task.identity)
+            return task
+        except BaseException:
+            await self.finish(lane)
+            raise
+
+    @asynccontextmanager
+    async def review(self, run, row):
+        lane = row["lane"]
+        saved = self.saved.get(("dev", lane))
+        parked = saved and saved[1].get("revision")
+        if row.get("integrated") or (lane not in self.tasks and not parked):
+            yield
+            return
+        async with self.lock(lane):
+            self.wake(lane)
+            if lane not in self.tasks:
+                # A deferred check or recheck can outlive the original Pod.
+                revision = run.candidate(row["candidate_of"])["candidate"]["sha"]
+                settings = run.lab.settings.development_settings(run.project)
+                await self.start_task(run, row, settings, revision)
+            try:
+                yield
+            finally:
+                if row.get("verdict") != "pass":
+                    self.standby(lane, row.get("sha"))
+            if row.get("verdict") == "pass":
+                await self.finish(lane, accepted=row["sha"])
+
     @asynccontextmanager
     async def developer(self, run, row, parent, settings):
-        """One task owns the Pod, even when no agent is connected between turns."""
+        """The developer owns the lane lock until the private checkout is released."""
         pr = run.projection
         if not (run.spec.reviewers and pr and pr.git_cache and self.executor.workspace_class):
             async with (
@@ -111,28 +215,15 @@ class Round:
             return
         lane = row["lane"]
         async with self.lock(lane):
+            self.wake(lane)
             task = self.tasks.get(lane)
             if task and not (row.get("resume") and task.dev_prior):
                 # A deliberate restart or redesign never inherits an unrelated working tree.
                 await self.finish(lane)
                 task = None
             if not task:
-                async with local_inputs.localize(
-                    self.executor,
-                    pr,
-                    run.volumes,
-                    receipt=row,
-                    allow_build=not row.get("port", {}).get("conflicts"),
-                ) as frozen:
-                    task = task_pod.TaskPod(settings, pr, frozen, self.owner)
-                self.marker.write_text("tasks:" + self.owner)
-                self.tasks[lane] = task
-                try:
-                    await task.start(self)
-                    run.check_pod(task.identity)
-                except BaseException:
-                    await self.finish(lane)
-                    raise
+                resume = row["base"] if row.get("resume") and not row.get("continued_task") else None
+                task = await self.start_task(run, row, settings, resume)
             else:
                 row["local_inputs"] = dict(
                     image=task.frozen.reference, revision=row["base"], resumed=True
@@ -237,6 +328,32 @@ class Round:
         await local_inputs.kubectl(self.executor, "create", "-f", "-", body=claim)
         return name
 
+    async def _restore(self, scope, *, added=None, revision=None, node=None):
+        """Transfer exclusive ownership while the caller holds the volume lock."""
+        if not (previous := self.saved.get(scope)):
+            return None
+        name, prior = previous
+        if node and prior["node"] != node:
+            return None
+        if revision is not None:
+            origin = prior.get("build", {}) if scope[0] == "build" else prior
+            if origin.get("revision") != revision or (
+                scope[0] == "build" and origin.get("claim") != name
+            ):
+                return None
+        if added is not None and not set(prior["added"]).issubset(added):
+            return None
+        if not await self.available(name, prior):
+            return None
+        await self.wait_release(prior["pod"])
+        del self.saved[scope]
+        return Mount(name, scope[0], prior)
+
+    async def take(self, kind, lane, revision, *, node=None):
+        scope = kind, lane
+        async with self.locks.setdefault(scope, asyncio.Lock()):
+            return await self._restore(scope, revision=revision, node=node)
+
     @asynccontextmanager
     async def lease(self, kind, key, *, restore, added=None):
         """Only a successfully released producer can supply a later sandbox."""
@@ -245,17 +362,8 @@ class Round:
             return
         scope = kind, key
         async with self.locks.setdefault(scope, asyncio.Lock()):
-            previous = self.saved.get(scope) if restore else None
-            if previous:
-                name, prior = previous
-                if (
-                    added is not None and not set(prior["added"]).issubset(added)
-                ) or not await self.available(name, prior):
-                    previous = None
-            if previous:
-                await self.wait_release(prior["pod"])
-                mount = Mount(name, kind, prior)
-            else:
+            mount = await self._restore(scope, added=added) if restore else None
+            if not mount:
                 mount = Mount(await self.create(kind), kind)
             old = self.saved.pop(scope, None)
             if old and old[0] != mount.claim:

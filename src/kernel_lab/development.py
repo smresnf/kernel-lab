@@ -52,10 +52,17 @@ async def submit(run, row, dev=None, review=None, *, previous=None, redesign=Non
         row.update(state="failed", error=run.error(exc), ended=now())
         run.save()
         return row, None
+    if redesign and redesign[0] is run.data:
+        prior = redesign[1]
+        await run.workspaces.park(prior["lane"], prior["candidate"]["sha"])
     await run.run_one(row)
     if row["state"] != "completed" or not row.get("candidate"):
+        if row["state"] == "failed" or row.get("redispatchable"):
+            await run.workspaces.park(row["lane"])
         return row, None
     reviewers = row.get("reviewers")
+    if reviewers == 0:
+        run.workspaces.standby(row["lane"], row["candidate"]["sha"])
     if run.draining or not run.spec.reviewers or reviewers == 0:
         return row, None
     check = run.new("review", int(row["lane"][1:]), row["id"], row["attempt"], reviewers=reviewers)

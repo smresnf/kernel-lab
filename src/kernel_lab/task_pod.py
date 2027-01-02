@@ -124,16 +124,13 @@ def template(task):
     # The controlled runner owns the only build tree. The developer sees only the
     # exported result, never the writable build, verifier inputs or peer's scratch.
     dev.extend([tests[1]] if check.parallel_review else seed)
-    containers = [
-        container("developer", dev),
-        container(
-            "source",
-            [
-                mount("review-source", "/stage", write=True),
-                mount(oci.CHECKOUT, "/base.pack", "base.pack"),
-            ],
-        ),
+    source = [
+        mount("review-source", "/stage", write=True),
+        mount(oci.CHECKOUT, "/base.pack", "base.pack"),
     ]
+    if task.build_prior:
+        source.append(mount("artifacts", "/kl-source-times.json", ".kl-source-times.json"))
+    containers = [container("developer", dev), container("source", source)]
     compiled = []
     if task.build_claim:
         containers.append(
@@ -319,15 +316,20 @@ class TaskPod:
     async def api(self, *args, body=None):
         return await local_inputs.kubectl(self.executor, *args, body=body)
 
-    async def start(self, workspaces):
-        self.dev_claim = await workspaces.create("dev")
-        self.build_claim = (
-            await workspaces.create("build")
-            if self.projection.project.pod_check.build_workspace
-            else None
-        )
+    async def start(self, workspaces, *, dev=None, build=None):
+        self.dev_claim = dev.claim if dev else await workspaces.create("dev")
+        self.dev_prior = dev.prior if dev else None
+        self.build_claim = None
+        if self.projection.project.pod_check.build_workspace:
+            self.build_claim = build.claim if build else await workspaces.create("build")
+            self.build_prior = build.prior if build else None
         self.root.mkdir()
-        self.published.mkdir()
+        saved = self.projection.root / (self.dev_claim + "-results")
+        if dev and saved.is_dir():
+            saved.rename(self.published)
+            self.published_revision = dev.prior["revision"]
+        else:
+            self.published.mkdir()
         manifest = template(self)
         self.spec = manifest["spec"]["template"]["spec"]
         await self.api(
@@ -442,13 +444,17 @@ class TaskPod:
             await asyncio.gather(self.renewal, return_exceptions=True)
 
     async def preserve_build(self, revision):
-        """Keep an accepted trusted build available to a subsequent full check."""
+        """Keep a trusted build available to the next check, including after a Pod change."""
         if (
             not self.build_prior
             or self.revision != revision
             or self.build_prior["build"]["revision"] != revision
         ):
             return False
+        if self.build_prior["pod"] != self.identity["pod"]:
+            # A result-cache hit skipped the builder. Keep the timestamps of
+            # the actual producer, not the fresh checkout used to read the result.
+            return True
         async with self.use("source") as source:
             index = await source.command(
                 "GIT_INDEX_FILE=/stage/index git --git-dir=/stage/repo --work-tree=/stage/work ls-files --stage -z"
@@ -469,13 +475,28 @@ class TaskPod:
             )
         return True
 
-    async def close(self, *, keep_build=False):
+    async def resume_times(self, revision):
+        # The new review tree starts at the round baseline. Apply the previous
+        # build's times only after the source container has selected the new tree.
+        align = shlex.join(
+            ["python3", "-I", "-c", Path(git_checkout.__file__).read_text(), "--resume-times", revision]
+        )
+        async with self.use("source") as source:
+            await source.command(
+                "set -o pipefail\n"
+                "GIT_INDEX_FILE=/stage/index git --git-dir=/stage/repo --work-tree=/stage/work "
+                "ls-files --stage -z | " + align
+            )
+
+    async def close(self, *, keep_build=False, keep_dev=False):
         await self.stop_renewal()
         await remove_group(self.executor, f"{TASK}={self.name}")
         self.released()
-        for name in ("dev_claim",) if keep_build else ("dev_claim", "build_claim"):
-            if claim := getattr(self, name, None):
+        for name, keep in (("dev_claim", keep_dev), ("build_claim", keep_build)):
+            if not keep and (claim := getattr(self, name, None)):
                 await local_inputs.remove(self.executor, "pvc", claim)
+        if keep_dev and self.published_revision and self.published_revision == self.revision:
+            self.published.rename(self.projection.root / (self.dev_claim + "-results"))
         for path in self.root, self.published:
             shutil.rmtree(path, ignore_errors=True)
 

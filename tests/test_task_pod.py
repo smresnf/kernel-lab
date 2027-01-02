@@ -12,6 +12,8 @@ import pytest
 from kernel_lab import (
     acceptance,
     agent,
+    continuation,
+    development,
     git_checkout,
     local_inputs,
     pods,
@@ -257,8 +259,8 @@ def test_rejection_uncertainty_and_recheck_keep_one_pod_until_pass(tmp_path):
             assert revision == "sha"
             return False
 
-        async def close(self, *, keep_build):
-            assert not keep_build
+        async def close(self, *, keep_build, keep_dev):
+            assert not keep_build and not keep_dev
             events.append("close")
 
     pod = Resident()
@@ -317,12 +319,12 @@ def test_command_target_selects_only_the_assigned_container(tmp_path):
 
 
 def test_failed_build_and_removed_additions_invalidate_resident_workspace():
-    task = SimpleNamespace(build_claim="build", build_prior=None)
+    task = SimpleNamespace(build_claim="build", build_prior=None, identity=dict(pod="task"))
 
     async def run():
         async with task_review.build(task, ["new"]) as first:
             assert not first.prior
-            first.result = dict(added=["new"])
+            first.result = dict(added=["new"], pod="task")
         async with task_review.build(task, ["new"]) as second:
             assert second.prior == first.result
         assert task.build_prior is None
@@ -343,7 +345,8 @@ def test_only_trusted_output_can_survive_acceptance_for_integration(tmp_path):
         async def preserve_build(self, revision):
             return revision == self.build_prior["build"]["revision"]
 
-        async def close(self, *, keep_build):
+        async def close(self, *, keep_build, keep_dev):
+            assert not keep_dev
             retained.append(keep_build)
 
     retained = []
@@ -406,5 +409,241 @@ def test_unexpected_replacement_and_role_mismatch_abort_before_use(tmp_path):
         finally:
             await task.stop_renewal()
         assert not task.tokens
+
+    asyncio.run(run())
+
+
+def test_cross_pod_build_aligns_times_once_and_rejects_missing_input(task, monkeypatch):
+    task.identity = dict(pod="new")
+    task.build_claim = "build"
+    previous = dict(pod="old", build=dict(revision="abc"), added=["new.cpp"])
+    aligned = []
+
+    async def align(revision):
+        aligned.append(revision)
+
+    monkeypatch.setattr(task, "resume_times", align)
+
+    async def run():
+        task.build_prior = previous
+        async with task_review.build(task, []) as fresh:
+            assert not fresh.prior and not aligned
+        task.build_prior = previous
+        async with task_review.build(task, ["new.cpp"]) as first:
+            assert first.claim == "build" and first.prior is previous
+            first.result = dict(pod="new", build=dict(revision="def"), added=["new.cpp"])
+        async with task_review.build(task, ["new.cpp"]) as second:
+            assert second.prior is first.result
+        assert aligned == ["abc"]
+
+    asyncio.run(run())
+
+
+def test_idle_pause_is_exclusive_and_keeps_only_recoverable_work(task, tmp_path, monkeypatch):
+    owner = workspaces.Round(None, tmp_path)
+    task.dev_claim, task.build_claim = "private", "trusted"
+    task.dev_prior = dict(pod="p", node="n", tree="tree")
+    task.build_prior = dict(pod="p", node="n", build=dict(claim="trusted", revision="sha"), added=[])
+    task.published_revision = "sha"
+    (task.published / "results.json").write_text("receipt")
+    removed = []
+
+    async def remove(executor, selector):
+        removed.append(selector)
+
+    async def preserve(revision):
+        return revision == "sha"
+
+    monkeypatch.setattr(task_pod, "remove_group", remove)
+    monkeypatch.setattr(task, "preserve_build", preserve)
+    monkeypatch.setattr(workspaces, "IDLE_SECONDS", 0)
+
+    async def run():
+        owner.tasks["d"] = task
+        async with owner.lock("d"):
+            owner.standby("d", "sha")
+            timer = owner.idle["d"][1]
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not removed
+            owner.wake("d")
+        await asyncio.gather(timer, return_exceptions=True)
+        assert not removed
+        owner.standby("d", "sha")
+        await owner.park("d", "older")
+        assert not removed
+        await owner.idle["d"][1]
+        assert len(removed) == 1 and not owner.tasks and not owner.idle
+        assert owner.saved["build", "d"] == ("trusted", task.build_prior)
+        assert owner.saved["dev", "d"] == ("private", dict(task.dev_prior, revision="sha"))
+        assert (tmp_path / "private-results/results.json").read_text() == "receipt"
+        await owner.close()
+
+    asyncio.run(run())
+
+
+def test_explicit_replacement_frees_resources_before_new_pod(tmp_path):
+    owner = workspaces.Round(None, tmp_path)
+    calls = []
+
+    class Resident:
+        dev_prior = None
+
+        async def preserve_build(self, revision):
+            return False
+
+        async def close(self, *, keep_dev, keep_build):
+            calls.append((keep_dev, keep_build))
+
+    async def run():
+        owner.tasks["d"] = Resident()
+        owner.standby("d", "sha")
+        timer = owner.idle["d"][1]
+        await owner.park("d", "sha")
+        await asyncio.gather(timer, return_exceptions=True)
+        assert timer.cancelled()
+        assert not owner.idle and not owner.tasks and not owner.saved
+        owner.tasks["failed"] = Resident()
+        await owner.park("failed")
+        await owner.close()
+
+    asyncio.run(run())
+    assert calls == [(False, False), (False, False)]
+
+
+def test_deferred_check_reopens_parked_task_only_for_single_review(tmp_path, monkeypatch):
+    owner = workspaces.Round(None, tmp_path)
+    owner.saved["dev", "d"] = ("private", {"revision": "sha"})
+    started = []
+    run = SimpleNamespace(
+        lab=SimpleNamespace(settings=SimpleNamespace(development_settings=lambda project: "settings")),
+        project=None,
+        candidate=lambda key: dict(candidate=dict(sha="sha")),
+    )
+
+    async def start_task(run, row, settings, revision):
+        assert owner.lock(row["lane"]).locked()
+        started.append((row["lane"], settings, revision))
+        owner.tasks["d"] = object()
+
+    monkeypatch.setattr(owner, "start_task", start_task)
+
+    async def check():
+        row = dict(lane="d", candidate_of="d2", sha="sha", verdict="uncertain")
+        async with owner.review(run, dict(row, integrated=True)):
+            assert not started
+        async with owner.review(run, row):
+            assert started == [("d", "settings", "sha")]
+            assert not owner.idle
+        assert "d" in owner.idle
+        async with owner.review(run, row):
+            assert not owner.idle
+        assert len(started) == 1
+        owner.wake("d")
+
+    asyncio.run(check())
+
+
+def test_round_cleanup_waits_for_background_park(tmp_path, monkeypatch):
+    owner = workspaces.Round(None, tmp_path)
+    monkeypatch.setattr(workspaces, "IDLE_SECONDS", 0)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    order = []
+
+    class Resident:
+        dev_prior = None
+
+        async def preserve_build(self, revision):
+            return False
+
+        async def close(self, **options):
+            entered.set()
+            await resume.wait()
+            order.append("pod")
+
+    async def release(executor, marker):
+        order.append("group")
+
+    monkeypatch.setattr(workspaces, "release", release)
+
+    async def check():
+        owner.tasks["d"] = Resident()
+        owner.standby("d", "sha")
+        await asyncio.wait_for(entered.wait(), 1.0)
+        ending = asyncio.create_task(owner.close())
+        await asyncio.sleep(0)
+        assert not ending.done()
+        resume.set()
+        await ending
+        assert not owner.tasks and not owner.idle
+
+    asyncio.run(check())
+    assert order == ["pod", "group"]
+
+
+def test_cache_hit_cannot_replace_original_build_times(task):
+    task.identity = dict(pod="new")
+    task.build_prior = dict(pod="original", build=dict(revision="sha"))
+    assert asyncio.run(task.preserve_build("sha"))
+    assert not asyncio.run(task.preserve_build("other"))
+
+
+@pytest.mark.parametrize("action", ["restart", "failed", "defer", "redesign"])
+def test_developer_outcomes_control_only_their_own_resident_task(monkeypatch, action):
+    events = []
+
+    async def park(lane, revision=None):
+        events.append(("release", lane, revision))
+
+    async def run_one(row):
+        events.append(("run", row["lane"]))
+        if action in {"failed", "restart"}:
+            row.update(
+                state="failed" if action == "failed" else "interrupted",
+                redispatchable=action == "restart",
+            )
+            return
+        row.update(state="completed", candidate=dict(sha="new"))
+
+    run = SimpleNamespace(
+        data={},
+        history={},
+        spec=SimpleNamespace(reviewers=1),
+        draining=False,
+        run_one=run_one,
+        workspaces=SimpleNamespace(
+            park=park, standby=lambda lane, rev: events.append(("idle", lane, rev))
+        ),
+    )
+    monkeypatch.setattr(continuation, "prepare_development", lambda *args, **kwargs: None)
+    redesign = (
+        (run.data, dict(lane="old", candidate=dict(sha="prior")), {}) if action == "redesign" else None
+    )
+    asyncio.run(development.submit(run, dict(lane="d", reviewers=0), redesign=redesign))
+    expected = [("run", "d")]
+    if action == "redesign":
+        expected.insert(0, ("release", "old", "prior"))
+    expected.append(("release", "d", None) if action in {"failed", "restart"} else ("idle", "d", "new"))
+    assert events == expected
+
+
+def test_failed_pod_removal_never_offers_a_busy_claim_or_stopped_executor(tmp_path):
+    owner = workspaces.Round(None, tmp_path)
+
+    class Resident:
+        dev_prior = dict(tree="private")
+        published_revision = "sha"
+
+        async def preserve_build(self, revision):
+            return True
+
+        async def close(self, **options):
+            raise RuntimeError("pod deletion unconfirmed")
+
+    async def run():
+        owner.tasks["d"] = Resident()
+        owner.standby("d", "sha")
+        await owner.park("d", "sha")
+        assert not owner.tasks and not owner.idle and not owner.saved
 
     asyncio.run(run())
