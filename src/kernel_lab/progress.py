@@ -1,8 +1,83 @@
 """Read-only views of native receipts. No copy of task state is maintained here."""
 
 import time
+from collections import Counter, defaultdict
 
 from . import context, delivery, feedback, review_findings, reviews
+
+
+def integration_options(records, versions, checks, accepted):
+    """Project exact checked versions and shared paths, without ranking or selecting work."""
+    record = records[0]
+    published = (delivery.latest(record) or {}).get("sources", [])
+    included = feedback.covered_versions(versions, published)
+    candidates = [key for key in accepted if key not in included]
+    if not candidates:
+        return {}
+
+    # An integration rejection alone is never a rejection of each member.
+    rows = record["agents"]
+    roots = feedback.design_roots(records)
+    rejected = Counter(
+        roots[a["candidate_of"]]
+        for past in records
+        for a in past["agents"]
+        if a["role"] == "review" and a.get("candidate_of") in roots and feedback.has_rejection(a)
+    )
+    options = {}
+    owners = defaultdict(list)
+    for key in [*published, *candidates]:
+        candidate = versions.get(key, {}).get("candidate") or {}
+        paths = candidate.get("files", [])
+        for path in paths:
+            owners[path].append(key)
+        if key in included:
+            continue
+        entry = dict(files=len(paths), stat=candidate.get("stat"), prior_rejections=rejected[roots[key]])
+        if len(paths) >= 120 or "files" not in candidate:
+            entry["paths_incomplete"] = True
+        if ended := checks[key].get("ended"):
+            entry["ready_seconds"] = max(0, int(time.time() - ended))
+        options[key] = entry
+
+    shared = [
+        dict(path=p[:200], versions=keys)
+        for p, keys in owners.items()
+        if len(keys) > 1 and any(key in options for key in keys)
+    ]
+    groups = []
+    for merged in rows:
+        if merged["role"] != "integration" or not merged.get("candidate"):
+            continue
+        keys = merged["sources"]
+        if not options.keys() & set(keys):
+            continue
+        review = checks.get(merged["id"])
+        if not review:
+            continue
+        group = dict(
+            id=merged["id"],
+            sources=keys,
+            review=review["id"],
+            result=review.get("verdict") or review["state"],
+        )
+        if feedback.has_rejection(review):
+            group["reported_failures"] = sorted(
+                {
+                    item["source"]
+                    for item in review_findings.reported(review)
+                    if item.get("source") in keys
+                    and item["candidate"] == "fail"
+                    and item["scope"] in ("goal", "direct_impact")
+                }
+            )
+        groups.append(group)
+    return dict(
+        integration_candidates=options,
+        shared_paths=shared[:10],
+        shared_path_count=len(shared),
+        combinations=groups[-6:],
+    )
 
 
 class Progress:
@@ -210,20 +285,24 @@ class Progress:
             if run.delivery.approved(run.data, a) and run.delivery.extends_tip(run.data, a)
         ]
         coverage = {}
-        if ready:
-            versions = {a["id"]: a for a in rows if a["role"] == "dev"}
-            checks = {a["candidate_of"]: a for a in rows if a["role"] == "review"}
-            accepted = [
-                a["id"] for a in latest.values() if reviews.accepted(run.data, a, checks.get(a["id"]))
-            ]
-            for item in ready:
-                included = feedback.covered_versions(versions, item["sources"])
-                coverage[item["id"]] = dict(
-                    includes=[key for key in versions if key in included],
-                    accepted_not_included=[key for key in accepted if key not in included],
-                )
+        versions = {a["id"]: a for a in rows if a["role"] == "dev"}
+        checks = {a["candidate_of"]: a for a in rows if a["role"] == "review"}
+        accepted = [
+            a["id"] for a in latest.values() if reviews.accepted(run.data, a, checks.get(a["id"]))
+        ]
+        for item in ready:
+            included = feedback.covered_versions(versions, item["sources"])
+            coverage[item["id"]] = dict(
+                includes=[key for key in versions if key in included],
+                accepted_not_included=[key for key in accepted if key not in included],
+            )
         return dict(
-            deliverable=list(coverage), delivery_coverage=coverage, published=delivery.latest(run.data)
+            deliverable=list(coverage),
+            delivery_coverage=coverage,
+            published=delivery.latest(run.data),
+            **integration_options(
+                list(feedback.rounds(run.data, run.lab.records)), versions, checks, accepted
+            ),
         )
 
     def update(self, lanes, available):

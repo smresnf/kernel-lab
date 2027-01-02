@@ -86,12 +86,15 @@ def lead_tools():
     async def tasks() -> dict:
         """List current work, unfinished tasks and the last delivery. For each deliverable,
         delivery_coverage shows included task IDs and accepted tasks outside that version.
+        integration_candidates compares unshipped passes, prior rejections and wait time.
+        shared_paths shows file overlap. combinations reports joint outcomes, with individual
+        failures only where the reviewer identified a source. A shared path is not a conflict.
         """
         return await call(kind="list")
 
     @mcp.tool()
     async def inspect(task: str) -> dict:
-        """Read a current or inherited task's report, review, checks and bounded diff, e.g. d1v2."""
+        """Read a task's report, checks, counterexamples, repair costs by version and bounded diff."""
         return await call(kind="inspect", task=task)
 
     @mcp.tool()

@@ -126,3 +126,66 @@ def test_feedback_uses_stage_usage_and_records_paths_and_resolved_cases():
     assert h["timeline"][-2]["new_paths"] == ["b"]
     assert h["timeline"][-1]["observations"][0]["previous_sha"] == "d1"
     assert rows == before
+
+
+def test_lead_sees_exact_candidate_risks_and_overlapping_paths_before_any_delivery():
+    rows = [
+        dev("d1", "a"),
+        review("d1", "reject"),
+        dev("d1v2", "a", "b", lane="d1", attempt=2),
+        review("d1v2"),
+        dev("d2", "b", "c"),
+        review("d2"),
+        dev("d3", "a"),
+        review("d3", "reject"),
+        dict(id="d4", lane="d4", role="integration", sources=["d1v2", "d2"], candidate=dict(sha="d4")),
+        review(
+            "d4",
+            "reject",
+            integrated=True,
+            counterexamples=[
+                finding(source="d2"),
+                finding(source="d1"),
+                finding(source="d1v2", scope="outside"),
+            ],
+        ),
+    ]
+    untouched = copy.deepcopy(rows)
+    p = view(rows)
+    result = p.update(["d4"], 0)
+    assert not result["deliverable"]
+    candidates = result["integration_candidates"]
+    assert list(candidates) == ["d1v2", "d2"]
+    assert candidates["d1v2"]["prior_rejections"] == 1
+    assert candidates["d2"]["prior_rejections"] == 0
+    assert result["combinations"][0]["reported_failures"] == ["d2"]
+    assert result["shared_paths"] == [dict(path="b", versions=["d1v2", "d2"])]
+    assert rows == untouched
+
+
+def test_delivery_candidates_exclude_published_scope_and_stale_versions():
+    rows = [
+        dev("d1", "x"),
+        review("d1"),
+        dev("d2", "x", "y"),
+        review("d2"),
+        dev("d3", "y"),
+        review("d3"),
+        dev("d4", "z"),
+        review("d4"),
+        dev("d4v2", "z", lane="d4", attempt=2),
+        review("d4v2", "uncertain"),
+        dev("d5", "other"),
+        review("d5"),
+        dev("d6", "y"),
+        review("d6"),
+        dict(id="d7", lane="d7", role="integration", sources=["d3", "d5"], candidate=dict(sha="d7")),
+        review("d7", "reject", integrated=True),
+    ]
+    rows[2]["covers"] = ["d1"]
+    next(row for row in rows if row["id"] == "r5")["sha"] = "wrong"
+    p = view(rows, [dict(task="d8", sha="delivery", sources=["d2"])])
+    result = p.delivery_view(p.latest())
+    assert set(result["integration_candidates"]) == {"d3", "d6"}
+    assert result["shared_paths"] == [dict(path="y", versions=["d2", "d3", "d6"])]
+    assert result["combinations"][0]["reported_failures"] == []
